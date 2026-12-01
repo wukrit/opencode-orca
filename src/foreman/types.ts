@@ -45,6 +45,15 @@ export interface WorkReport {
   }
 }
 
+export interface BaselineEntry {
+  path: string
+  /** Hash of this file's patch at capture time. */
+  hash: string
+  additions: number
+  deletions: number
+  status: string
+}
+
 export interface Baseline {
   capturedAt: number
   /** Changed paths already present when the run started. */
@@ -53,6 +62,8 @@ export interface Baseline {
   untracked: string[]
   /** Stable hash of the baseline diff, for quick "did anything change" checks. */
   diffHash: string
+  /** Per-file evidence, so a file that was already dirty is not attributed to an order. */
+  entries: BaselineEntry[]
 }
 
 export type Verdict = "verified" | "unverified" | "failed"
@@ -124,6 +135,9 @@ export interface OrderView {
   childSessionID?: string
   verdict?: Verdict
   note?: string
+  checks?: CheckResult[]
+  reasons?: string[]
+  returnedAt?: number
 }
 
 export interface DecisionView {
@@ -140,6 +154,7 @@ export interface RunView {
   rootSessionID: string
   revision: number
   updatedAt: number
+  baselineAt?: number
   orders: OrderView[]
   decisions: DecisionView[]
   unattributed: string[]
@@ -216,6 +231,10 @@ export interface StorageLike {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
   remove(key: string): Promise<void>
+  scan?(options: { prefix: string; after?: string; limit?: number }): Promise<{
+    entries: readonly { key: string; value: unknown }[]
+    next?: string
+  }>
 }
 
 export interface LedgerStore {
@@ -223,6 +242,10 @@ export interface LedgerStore {
   get(runID: string): Promise<Run | undefined>
   active(rootSessionID: string): Promise<Run | undefined>
   list(rootSessionID: string): Promise<Run[]>
+  /** Every run that still owes work or has an open decision. */
+  listOpen(): Promise<Run[]>
+  /** The run and order that own a child session, across every run for the root. */
+  findByChild(childSessionID: string): Promise<{ run: Run; order: Order } | undefined>
   update(runID: string, mutate: (run: Run) => void): Promise<Run | undefined>
   setOrder(runID: string, orderID: string, patch: Partial<Order>): Promise<Run | undefined>
   setStage(runID: string, orderID: string, stage: Stage, patch?: Partial<Order>): Promise<Run | undefined>
@@ -250,6 +273,7 @@ export function toView(run: Run): RunView {
     rootSessionID: run.rootSessionID,
     revision: run.revision,
     updatedAt: run.updatedAt,
+    ...(run.baseline ? { baselineAt: run.baseline.capturedAt } : {}),
     orders: run.orders.map((order) => ({
       id: order.id,
       goal: order.goal,
@@ -259,6 +283,9 @@ export function toView(run: Run): RunView {
       childSessionID: order.childSessionID,
       verdict: order.verify?.verdict,
       note: order.note,
+      checks: order.report?.checks ?? [],
+      reasons: order.verify?.reasons ?? [],
+      ...(order.returnedAt !== undefined ? { returnedAt: order.returnedAt } : {}),
     })),
     decisions: run.decisions.map((decision) => ({
       id: decision.id,

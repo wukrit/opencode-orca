@@ -1,6 +1,17 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import type { RunView } from "./foreman/types.ts"
 
+export const checkResultSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    passed: { type: "boolean" },
+    outputTail: { type: "string" },
+  },
+  required: ["name", "passed", "outputTail"],
+  additionalProperties: false,
+} as const
+
 /** JSON Schema for one order row shown in the desktop Run panel. */
 export const orderViewSchema = {
   type: "object",
@@ -16,6 +27,9 @@ export const orderViewSchema = {
     childSessionID: { type: "string" },
     verdict: { type: "string", enum: ["verified", "unverified", "failed"] },
     note: { type: "string" },
+    checks: { type: "array", items: checkResultSchema },
+    reasons: { type: "array", items: { type: "string" } },
+    returnedAt: { type: "number" },
   },
   required: ["id", "goal", "stage", "agent", "files"],
   additionalProperties: false,
@@ -42,6 +56,7 @@ export const runViewSchema = {
     rootSessionID: { type: "string" },
     revision: { type: "number" },
     updatedAt: { type: "number" },
+    baselineAt: { type: "number" },
     orders: { type: "array", items: orderViewSchema },
     decisions: { type: "array", items: decisionViewSchema },
     unattributed: { type: "array", items: { type: "string" } },
