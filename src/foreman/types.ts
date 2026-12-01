@@ -1,0 +1,273 @@
+/**
+ * Shared contracts for the Foreman plugin. Pure data: no OpenCode or Effect imports,
+ * so the ledger, tools, RPC and tests can depend on the same shapes.
+ */
+
+export type Stage =
+  | "queued"
+  | "running"
+  | "returned"
+  | "verifying"
+  | "verified"
+  | "failed"
+  | "needs-input"
+
+export type ReportStatus =
+  | "done"
+  | "blocked"
+  | "needs-decision"
+  | "needs-info"
+  | "needs-review"
+  | "unknown"
+
+export interface CheckResult {
+  name: string
+  passed: boolean
+  outputTail: string
+}
+
+export interface ChangedFile {
+  path: string
+  kind?: "added" | "deleted" | "modified"
+  lines?: number
+}
+
+export interface WorkReport {
+  status: ReportStatus
+  summary: string
+  files: ChangedFile[]
+  checks: CheckResult[]
+  followups: string[]
+  decision?: {
+    question: string
+    options: string[]
+    recommendation?: string
+  }
+}
+
+export interface Baseline {
+  capturedAt: number
+  /** Changed paths already present when the run started. */
+  paths: string[]
+  /** Untracked paths already present when the run started. */
+  untracked: string[]
+  /** Stable hash of the baseline diff, for quick "did anything change" checks. */
+  diffHash: string
+}
+
+export type Verdict = "verified" | "unverified" | "failed"
+
+export interface VerifyResult {
+  verdict: Verdict
+  reasons: string[]
+  checks: CheckResult[]
+  /** Paths the run is allowed to have changed. */
+  attributed: string[]
+  /** Changed paths outside every order's declared files. */
+  unattributed: string[]
+  at: number
+}
+
+export interface Order {
+  id: string
+  goal: string
+  /** Expected write scope. Empty means the order may not write. */
+  files: string[]
+  /** Commands that prove the order. Empty means no proof was declared. */
+  acceptance: string[]
+  agent: string
+  model?: string
+  prompt: string
+
+  stage: Stage
+  childSessionID?: string
+  report?: WorkReport
+  verify?: VerifyResult
+  note?: string
+
+  cost?: number
+  tokens?: number
+  createdAt: number
+  startedAt?: number
+  returnedAt?: number
+}
+
+export interface Decision {
+  id: string
+  question: string
+  options: string[]
+  recommendation?: string
+  status: "open" | "answered"
+  answer?: string
+  at: number
+}
+
+export interface Run {
+  id: string
+  rootSessionID: string
+  createdAt: number
+  updatedAt: number
+  revision: number
+  baseline?: Baseline
+  orders: Order[]
+  decisions: Decision[]
+  /** Keys of notifications already sent, so a stage change never notifies twice. */
+  notified: Record<string, boolean>
+}
+
+export interface OrderView {
+  id: string
+  goal: string
+  stage: Stage
+  agent: string
+  files: string[]
+  childSessionID?: string
+  verdict?: Verdict
+  note?: string
+}
+
+export interface DecisionView {
+  id: string
+  question: string
+  options: string[]
+  recommendation?: string
+  status: "open" | "answered"
+  answer?: string
+}
+
+export interface RunView {
+  id: string
+  rootSessionID: string
+  revision: number
+  updatedAt: number
+  orders: OrderView[]
+  decisions: DecisionView[]
+  unattributed: string[]
+}
+
+export interface DispatchOrderInput {
+  /** Optional; generated when omitted. */
+  id?: string
+  goal: string
+  files?: string[]
+  acceptance?: string[]
+  agent?: string
+  model?: string
+  prompt: string
+}
+
+export interface DispatchInput {
+  orders: DispatchOrderInput[]
+}
+
+export interface DispatchOrderOutput {
+  id: string
+  childSessionID?: string
+  stage: Stage
+}
+
+export interface DispatchOutput {
+  runID: string
+  orders: DispatchOrderOutput[]
+}
+
+export interface VerifyInput {
+  /** Defaults to the active run for the calling session. */
+  runID?: string
+}
+
+export interface VerifyOrderOutput {
+  id: string
+  verdict: Verdict
+  reasons: string[]
+}
+
+export interface VerifyOutput {
+  runID: string
+  verdict: Verdict
+  orders: VerifyOrderOutput[]
+  unattributed: string[]
+  checks: CheckResult[]
+}
+
+export interface ForemanOptions {
+  /** Hard cap on orders per dispatch. Default 8. */
+  maxOrders?: number
+  /** Commands used when an order declares no acceptance checks. */
+  defaultChecks?: string[]
+  /** Agent used when an order omits one. Default "foreman-general". */
+  defaultAgent?: string
+  /** Read-only reviewer agent. Default "foreman-reviewer". */
+  reviewerAgent?: string
+  /** Enable the exact-prefix `/foreman <task>` prompt entry (mobile fallback). */
+  mobilePrefixEntry?: boolean
+  /** Enable the optional `/foreman` command. */
+  command?: boolean
+}
+
+export interface CreateRunInput {
+  rootSessionID: string
+  orders: Order[]
+  baseline?: Baseline
+}
+
+/** The subset of ctx.storage the ledger needs; keeps the ledger unit-testable. */
+export interface StorageLike {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+  remove(key: string): Promise<void>
+}
+
+export interface LedgerStore {
+  create(input: CreateRunInput): Promise<Run>
+  get(runID: string): Promise<Run | undefined>
+  active(rootSessionID: string): Promise<Run | undefined>
+  list(rootSessionID: string): Promise<Run[]>
+  update(runID: string, mutate: (run: Run) => void): Promise<Run | undefined>
+  setOrder(runID: string, orderID: string, patch: Partial<Order>): Promise<Run | undefined>
+  setStage(runID: string, orderID: string, stage: Stage, patch?: Partial<Order>): Promise<Run | undefined>
+  addDecision(
+    runID: string,
+    decision: Omit<Decision, "id" | "at" | "status">,
+  ): Promise<Run | undefined>
+  answerDecision(runID: string, decisionID: string, answer: string): Promise<Run | undefined>
+  /** True the first time this key is marked for the run. */
+  markNotified(runID: string, key: string): Promise<boolean>
+  prune(rootSessionID: string): Promise<void>
+}
+
+export function orderId(index: number): string {
+  return `W${index + 1}`
+}
+
+export function toView(run: Run): RunView {
+  const unattributed = new Set<string>()
+  for (const order of run.orders) {
+    for (const path of order.verify?.unattributed ?? []) unattributed.add(path)
+  }
+  return {
+    id: run.id,
+    rootSessionID: run.rootSessionID,
+    revision: run.revision,
+    updatedAt: run.updatedAt,
+    orders: run.orders.map((order) => ({
+      id: order.id,
+      goal: order.goal,
+      stage: order.stage,
+      agent: order.agent,
+      files: order.files,
+      childSessionID: order.childSessionID,
+      verdict: order.verify?.verdict,
+      note: order.note,
+    })),
+    decisions: run.decisions.map((decision) => ({
+      id: decision.id,
+      question: decision.question,
+      options: decision.options,
+      recommendation: decision.recommendation,
+      status: decision.status,
+      answer: decision.answer,
+    })),
+    unattributed: [...unattributed].sort(),
+  }
+}

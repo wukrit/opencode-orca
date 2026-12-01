@@ -1,0 +1,35 @@
+{
+  "name": "opencode-foreman",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Orchestrator mode for OpenCode: the main session plans, delegates, and verifies",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist",
+    "skill",
+    "README.md"
+  ],
+  "scripts": {
+    "build:gui": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.3",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.3",
+    "@types/node": "24.12.2",
+    "solid-js": "1.9.17",
+    "typescript": "6.0.2",
+    "vite": "7.3.7",
+    "vite-plugin-solid": "2.11.10"
+  }
+}
