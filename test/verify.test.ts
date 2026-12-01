@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
-import { registerVerify } from "../src/foreman/verify.ts"
+import { registerVerify, treeFingerprint } from "../src/foreman/verify.ts"
 import type { ForemanContext } from "../src/foreman/context.ts"
 import type {
   Baseline,
@@ -98,11 +98,20 @@ function makeRun(orders: Order[], overrides: Partial<Run> = {}): Run {
 }
 
 interface FakeOptions {
-  status?: readonly StatusEntry[]
-  diff?: readonly DiffEntry[]
+  status?: readonly StatusEntry[] | ((call: number) => unknown)
+  diff?: readonly DiffEntry[] | ((call: number) => unknown)
   /** Return bare arrays instead of `{ data }` envelopes. */
   bare?: boolean
-  shell?: (input: any) => ShellResult
+  shell?: (input: any) => ShellResult | Promise<ShellResult>
+  vcs?: {
+    /** Defaults to "git"; null simulates a directory with no VCS provider. */
+    provider?: string | null
+    getThrows?: boolean
+    statusThrows?: boolean
+    diffThrows?: boolean
+  }
+  /** Session directory and project root for path-prefix tests. */
+  location?: { directory: string; canonical: string }
 }
 
 function makeContext(options: FakeOptions = {}) {
@@ -110,10 +119,16 @@ function makeContext(options: FakeOptions = {}) {
   const shellCalls: Array<{ name: string; input: any }> = []
   const shell = options.shell ?? (() => shellOk())
   const wrap = (value: unknown) => (options.bare ? value : { data: value })
+  const provider = options.vcs?.provider === undefined ? "git" : options.vcs.provider
+  const valueAt = (source: readonly unknown[] | ((call: number) => unknown) | undefined, call: number) =>
+    typeof source === "function" ? source(call) : source ?? []
+  let statusCalls = 0
+  let diffCalls = 0
 
   const toolCall = (name: string, input: any) => {
     shellCalls.push({ name, input })
-    return Effect.succeed(shell(input))
+    // Async so a shell can mutate the ledger mid-check (for example, a resumed child).
+    return Effect.tryPromise(async () => shell(input))
   }
 
   const context = {
@@ -131,12 +146,36 @@ function makeContext(options: FakeOptions = {}) {
       call: toolCall,
     },
     vcs: {
-      status: async () => wrap(options.status ?? []),
-      diff: async () => wrap(options.diff ?? []),
+      get: async () => {
+        if (options.vcs?.getThrows) throw new Error("vcs get failed")
+        return provider ? { provider, branch: {} } : { branch: {} }
+      },
+      status: async () => {
+        statusCalls += 1
+        if (options.vcs?.statusThrows) throw new Error("vcs status failed")
+        return wrap(valueAt(options.status, statusCalls))
+      },
+      diff: async () => {
+        diffCalls += 1
+        if (options.vcs?.diffThrows) throw new Error("vcs diff failed")
+        return wrap(valueAt(options.diff, diffCalls))
+      },
     },
     session: {
       get: async () => undefined,
     },
+    ...(options.location
+      ? {
+          location: {
+            directory: options.location.directory,
+            project: {
+              id: "project",
+              directory: options.location.canonical,
+              canonical: options.location.canonical,
+            },
+          },
+        }
+      : {}),
   }
 
   return {
@@ -242,10 +281,9 @@ describe("foreman_verify evidence", () => {
   test("verifies a declared change when its acceptance check passes", async () => {
     const run = makeRun([makeOrder("W1")])
     const harness = makeStore(run)
-    const tool = await captureTool(harness.store, {
-      status: [statusEntry("src/a.ts")],
-      diff: [diffEntry("src/a.ts", "@@ src/a.ts @@\n+changed")],
-    })
+    const status = [statusEntry("src/a.ts")]
+    const diff = [diffEntry("src/a.ts", "@@ src/a.ts @@\n+changed")]
+    const tool = await captureTool(harness.store, { status, diff })
 
     const output = await runVerify(tool)
 
@@ -256,6 +294,7 @@ describe("foreman_verify evidence", () => {
     expect(harness.run!.orders[0]!.stage).toBe("verified")
     expect(harness.run!.orders[0]!.verify?.verdict).toBe("verified")
     expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["src/a.ts"])
+    expect(harness.run!.orders[0]!.verify?.fingerprint).toBe(treeFingerprint(status, diff))
     expect(harness.run!.orders[0]!.verify?.checks.map((check) => check.name)).toEqual([
       "bun test",
     ])
@@ -508,6 +547,201 @@ describe("foreman_verify evidence", () => {
     expect(harness.run!.orders.map((order) => order.stage)).toEqual(["verified", "verified"])
     expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["src/a.ts"])
     expect(harness.run!.orders[1]!.verify?.attributed).toEqual(["src/b.ts"])
+  })
+
+  test("is unverified with no VCS evidence when there is no provider", async () => {
+    const run = makeRun([
+      makeOrder("W1", {
+        stage: "verified",
+        verify: {
+          verdict: "verified",
+          reasons: [],
+          checks: [],
+          attributed: ["src/a.ts"],
+          unattributed: [],
+          fingerprint: "old",
+          at: 1,
+        },
+      }),
+    ])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      vcs: { provider: null },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "unverified", reasons: ["no VCS evidence"] },
+    ])
+    expect(output.checks).toEqual([])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.calls.update).toEqual(["run_test"])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+    expect(harness.run!.orders[0]!.verify?.verdict).toBe("unverified")
+    expect(harness.run!.orders[0]!.verify?.fingerprint).toBeUndefined()
+  })
+
+  test("is unverified with no VCS evidence when the VCS probe throws", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, { vcs: { getThrows: true } })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["no VCS evidence"])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+  })
+
+  test("is unverified with no baseline evidence when the run has no baseline", async () => {
+    const run = makeRun([makeOrder("W1")], { baseline: undefined })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["no baseline evidence"])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+    expect(harness.run!.orders[0]!.verify?.verdict).toBe("unverified")
+  })
+
+  test("fails closed when a VCS response is not an array or envelope", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: () => "not-an-array",
+      diff: [diffEntry("src/a.ts")],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["no VCS evidence"])
+    expect(output.checks).toEqual([])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+  })
+
+  test("is unverified when acceptance checks change the working tree", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const original = diffEntry("src/a.ts", "@@ a @@\n+original")
+    const rewritten = diffEntry("src/a.ts", "@@ a @@\n+rewritten")
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: (call) => [call === 1 ? original : rewritten],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["acceptance checks changed the working tree"])
+    expect(output.checks.map((check) => check.name)).toEqual(["bun test"])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+    expect(harness.run!.orders[0]!.verify?.verdict).toBe("unverified")
+    expect(harness.run!.orders[0]!.verify?.fingerprint).toBe(
+      treeFingerprint([statusEntry("src/a.ts")], [rewritten]),
+    )
+  })
+
+  test("is unverified when an order resumes during acceptance checks", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      shell: async () => {
+        await harness.store.update("run_test", (next) => {
+          next.orders[0]!.stage = "running"
+        })
+        return shellOk()
+      },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["orders resumed during verification"])
+    expect(harness.run!.orders[0]!.stage).toBe("running")
+    expect(harness.run!.orders[0]!.verify?.verdict).toBe("unverified")
+  })
+
+  test("treats a background shell as incomplete, not failed", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      shell: () => ({ output: { shellID: "sh_1", output: "started" } }) as any,
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.checks[0]).toMatchObject({ name: "bun test", passed: false, incomplete: true })
+    expect(output.orders[0]!.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["check did not finish: bun test"])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+    expect(harness.run!.orders[0]!.verify?.checks[0]?.incomplete).toBe(true)
+  })
+
+  test("treats a check that cannot start as incomplete, not failed", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      shell: () => {
+        throw new Error("permission denied")
+      },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.checks[0]).toMatchObject({ name: "bun test", passed: false, incomplete: true })
+    expect(output.checks[0]!.outputTail.startsWith("check could not start:")).toBe(true)
+    expect(output.orders[0]!.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["check did not finish: bun test"])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+  })
+
+  test("prefixes order scopes with the session's repository-relative directory", async () => {
+    const run = makeRun([makeOrder("W1", { files: ["src/a.ts"] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("packages/app/src/a.ts")],
+      diff: [diffEntry("packages/app/src/a.ts")],
+      location: { directory: "/repo/packages/app", canonical: "/repo" },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(output.unattributed).toEqual([])
+    expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["packages/app/src/a.ts"])
+    expect(harness.run!.orders[0]!.stage).toBe("verified")
+  })
+
+  test("rejects a session directory outside the project root", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      location: { directory: "/tmp/elsewhere", canonical: "/repo" },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["unsupported session location"])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
   })
 })
 

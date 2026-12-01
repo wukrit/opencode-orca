@@ -5,6 +5,7 @@ import type { ForemanContext } from "./foreman/context.ts"
 import { StorageLedger } from "./foreman/ledger.ts"
 import { registerDispatch } from "./foreman/dispatch.ts"
 import { registerVerify } from "./foreman/verify.ts"
+import { currentTreeFingerprint } from "./foreman/verify.ts"
 import { syncRunSummary } from "./foreman/summary.ts"
 import { trackSessions } from "./foreman/track.ts"
 import type { ForemanOptions, Run, StorageLike } from "./foreman/types.ts"
@@ -29,7 +30,8 @@ export default Plugin.define({
       state: async (input) => {
         const { rootSessionID } = input as { rootSessionID: string }
         const runs = await store.list(rootSessionID)
-        return { runs: runs.map(toView) }
+        const fingerprint = await currentTreeFingerprint(ctx as ForemanContext)
+        return { runs: runs.map((run) => toView(run, fingerprint)) }
       },
     })
 

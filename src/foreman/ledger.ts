@@ -246,7 +246,26 @@ export class StorageLedger implements LedgerStore {
     return this.update(id, (run) => {
       const order = run.orders.find((candidate) => candidate.id === orderID)
       if (!order) return
+
+      // A new child or a move out of `verified` means any stored verdict was
+      // computed for different work. An explicit `verify` in the patch wins.
+      const childChanged =
+        Object.hasOwn(patch, "childSessionID") &&
+        patch.childSessionID !== order.childSessionID
+      const stageLeftVerified =
+        Object.hasOwn(patch, "stage") &&
+        patch.stage !== undefined &&
+        patch.stage !== "verified"
+
       Object.assign(order, patch)
+
+      if (
+        order.verify !== undefined &&
+        !Object.hasOwn(patch, "verify") &&
+        (childChanged || stageLeftVerified)
+      ) {
+        order.verify = undefined
+      }
     })
   }
 
@@ -262,6 +281,10 @@ export class StorageLedger implements LedgerStore {
 
       if (patch) Object.assign(order, patch)
       order.stage = stage
+
+      // Verification is only valid for the tree and report it was computed
+      // from. Any later stage (resume, new report, failure) invalidates it.
+      if (stage !== "verified") order.verify = undefined
 
       const now = Date.now()
       if (stage === "running" && order.startedAt === undefined) order.startedAt = now

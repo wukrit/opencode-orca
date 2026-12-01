@@ -8,6 +8,7 @@
  */
 
 import { createHash } from "node:crypto"
+import { isAbsolute, relative } from "node:path"
 import { Effect } from "effect"
 import type { ForemanContext } from "./context.ts"
 import type {
@@ -44,6 +45,7 @@ const checkSchema = {
     name: { type: "string" },
     passed: { type: "boolean" },
     outputTail: { type: "string" },
+    incomplete: { type: "boolean" },
   },
   required: ["name", "passed", "outputTail"],
   additionalProperties: false,
@@ -95,10 +97,16 @@ interface DiffEntry {
   status?: string
 }
 
-function collectEntries<T>(value: unknown): T[] {
-  if (Array.isArray(value)) return value as T[]
-  const data = (value as { data?: unknown } | null | undefined)?.data
-  return Array.isArray(data) ? (data as T[]) : []
+interface TreeEvidence {
+  status: StatusEntry[]
+  diff: DiffEntry[]
+  fingerprint: string
+}
+
+interface OrderOutcome {
+  verdict: Verdict
+  reasons: string[]
+  checks: CheckResult[]
 }
 
 function normalizePath(value: string): string {
@@ -134,14 +142,146 @@ function messageText(result: any): string {
   return ""
 }
 
+/** Read a bare array or an OpenCode `{ data }` envelope. Anything else is malformed. */
+function entryList(value: unknown): unknown[] | undefined {
+  if (Array.isArray(value)) return value
+  if (value !== null && typeof value === "object") {
+    const data = (value as { data?: unknown }).data
+    if (Array.isArray(data)) return data
+  }
+  return undefined
+}
+
+function readStatus(value: unknown): StatusEntry[] | undefined {
+  const entries = entryList(value)
+  if (!entries) return undefined
+  const status: StatusEntry[] = []
+  for (const entry of entries) {
+    if (entry === null || typeof entry !== "object") return undefined
+    const file = (entry as { file?: unknown }).file
+    if (typeof file !== "string" || file.length === 0) return undefined
+    const state = (entry as { status?: unknown }).status
+    if (state !== undefined && typeof state !== "string") return undefined
+    status.push({ file, ...(state !== undefined ? { status: state } : {}) })
+  }
+  return status
+}
+
+function readDiff(value: unknown): DiffEntry[] | undefined {
+  const entries = entryList(value)
+  if (!entries) return undefined
+  const diff: DiffEntry[] = []
+  for (const entry of entries) {
+    if (entry === null || typeof entry !== "object") return undefined
+    const raw = entry as { file?: unknown; patch?: unknown; status?: unknown }
+    if (typeof raw.file !== "string" || raw.file.length === 0) return undefined
+    if (typeof raw.patch !== "string") return undefined
+    if (raw.status !== undefined && typeof raw.status !== "string") return undefined
+    diff.push({
+      file: raw.file,
+      patch: raw.patch,
+      ...(raw.status !== undefined ? { status: raw.status } : {}),
+    })
+  }
+  return diff
+}
+
+/**
+ * A stable hash of the tree evidence: sorted `{file,status}` status entries plus
+ * `{file,sha1(patch)}` diff entries. Returns undefined for malformed responses so any
+ * caller fails closed instead of treating garbage as a clean tree.
+ */
+export function treeFingerprint(statusValue: unknown, diffValue: unknown): string | undefined {
+  const status = readStatus(statusValue)
+  const diff = readDiff(diffValue)
+  if (!status || !diff) return undefined
+  const parts = [
+    ...status.map((entry) => `status ${normalizePath(entry.file)} ${entry.status ?? ""}`),
+    ...diff.map((entry) => `diff ${normalizePath(entry.file)} ${sha1(entry.patch)}`),
+  ].sort()
+  return sha1(parts.join("\n"))
+}
+
+async function readTree(ctx: ForemanContext): Promise<TreeEvidence | undefined> {
+  try {
+    const [statusValue, diffValue] = await Promise.all([
+      ctx.vcs.status(),
+      ctx.vcs.diff({ mode: "working", context: 3, untracked: "files" } as any),
+    ])
+    const status = readStatus(statusValue)
+    const diff = readDiff(diffValue)
+    if (!status || !diff) return undefined
+    const fingerprint = treeFingerprint(statusValue, diffValue)
+    if (!fingerprint) return undefined
+    return { status, diff, fingerprint }
+  } catch {
+    return undefined
+  }
+}
+
+/** The current working-tree fingerprint, or undefined when the VCS response is unusable. */
+export async function currentTreeFingerprint(ctx: ForemanContext): Promise<string | undefined> {
+  const tree = await readTree(ctx)
+  return tree?.fingerprint
+}
+
+/**
+ * A repository-relative prefix for the session directory, or undefined when the session
+ * lives outside the project root. Orders declare paths relative to their session, while VCS
+ * reports paths relative to the repository root, so attribution must translate between them.
+ */
+function scopePrefix(ctx: ForemanContext): string | undefined {
+  const location = (ctx as { location?: any }).location
+  if (!location) return ""
+  const directory = location?.directory
+  const canonical = location?.project?.canonical
+  if (
+    typeof directory !== "string" ||
+    directory.length === 0 ||
+    typeof canonical !== "string" ||
+    canonical.length === 0
+  ) {
+    return ""
+  }
+  const rel = relative(canonical, directory)
+  if (rel === "" || rel === ".") return ""
+  const normalized = normalizePath(rel)
+  if (isAbsolute(rel) || normalized === ".." || normalized.startsWith("../")) return undefined
+  return normalized
+}
+
+function orderScope(scope: string, prefix: string): string {
+  const path = normalizePath(scope)
+  if (prefix.length === 0) return path
+  return path.length === 0 ? prefix : `${prefix}/${path}`
+}
+
+async function hasVcsProvider(ctx: ForemanContext): Promise<boolean> {
+  try {
+    if (typeof (ctx.vcs as { get?: unknown }).get !== "function") return false
+    const info = (await (ctx.vcs as any).get()) as any
+    const data = info?.data
+    const provider =
+      data !== null && typeof data === "object" ? data?.provider : undefined
+    const value = provider ?? info?.provider
+    return typeof value === "string" && value.length > 0
+  } catch {
+    return false
+  }
+}
+
 function checkResult(result: any, command: string): CheckResult {
   const exitCode = result?.output?.exitCode
-  const running = typeof result?.output?.shellID === "string"
-  const passed = !running && exitCode === 0
+  const running =
+    result?.output?.shellID !== undefined && result?.output?.shellID !== null
+  // A background shell or a tool response without an exit code is incomplete evidence.
+  const incomplete = running || typeof exitCode !== "number"
+  const passed = !incomplete && exitCode === 0
   const output = messageText(result)
   return {
     name: command,
     passed,
+    incomplete,
     outputTail: tail(running ? `still running in the background\n${output}` : output),
   }
 }
@@ -161,6 +301,7 @@ function attribute(
   run: Run,
   current: readonly DiffEntry[],
   currentStatus: readonly StatusEntry[],
+  prefix: string,
 ): { attributed: Attribution[]; unattributed: string[] } {
   const baselinePaths = new Set((run.baseline?.paths ?? []).map(normalizePath))
   const baselineHashes = new Map(
@@ -188,7 +329,7 @@ function attribute(
     if (!changedNow) continue
 
     const owners = run.orders.filter((order) =>
-      order.files.some((scope) => pathInScope(path, normalizePath(scope))),
+      order.files.some((scope) => pathInScope(path, orderScope(scope, prefix))),
     )
 
     if (owners.length === 0) {
@@ -228,7 +369,8 @@ async function runCheck(
     return {
       name: command,
       passed: false,
-      outputTail: tail(`check failed to run: ${String(error)}`),
+      incomplete: true,
+      outputTail: tail(`check could not start: ${String(error)}`),
     }
   }
 }
@@ -244,13 +386,16 @@ function verdictFor(
   attributed: readonly Attribution[],
   unattributed: readonly string[],
   defaults: readonly string[],
-): { verdict: Verdict; reasons: string[]; checks: CheckResult[] } {
+  prefix: string,
+): OrderOutcome {
   const reasons: string[] = []
   const ownChecks = orderChecks(order, checks, defaults)
 
   if (order.stage === "failed") reasons.push("order failed")
   if (order.stage === "needs-input") reasons.push("order needs input")
-  if (order.stage === "running" || order.stage === "queued") reasons.push("order is still running")
+  if (order.stage === "running" || order.stage === "queued" || order.stage === "verifying") {
+    reasons.push("order is still running")
+  }
 
   const ambiguous = attributed.filter((entry) => entry.order?.id === order.id && entry.ambiguous)
   for (const entry of ambiguous) reasons.push(`${entry.path}: ${entry.ambiguous}`)
@@ -258,32 +403,91 @@ function verdictFor(
   const outOfScope = attributed.filter(
     (entry) =>
       entry.order?.id === order.id &&
-      !order.files.some((scope) => pathInScope(entry.path, normalizePath(scope))),
+      !order.files.some((scope) => pathInScope(entry.path, orderScope(scope, prefix))),
   )
   for (const entry of outOfScope) reasons.push(`${entry.path}: outside the order's scope`)
 
   if (ownChecks.length === 0) reasons.push("no acceptance checks")
   for (const check of ownChecks) {
-    if (!check.passed) reasons.push(`check failed: ${check.name}`)
+    if (check.incomplete) reasons.push(`check did not finish: ${check.name}`)
+    else if (!check.passed) reasons.push(`check failed: ${check.name}`)
   }
   if (unattributed.length > 0) reasons.push("run has unattributed changes")
 
-  const failed = order.stage === "failed" || ownChecks.some((check) => !check.passed)
+  // Only a completed non-zero exit is a failure. An incomplete check is missing evidence.
+  const failed =
+    order.stage === "failed" || ownChecks.some((check) => !check.incomplete && !check.passed)
   if (failed) return { verdict: "failed", reasons: unique(reasons), checks: ownChecks }
   if (reasons.length > 0) return { verdict: "unverified", reasons: unique(reasons), checks: ownChecks }
   return { verdict: "verified", reasons: [], checks: ownChecks }
 }
 
-function resultFor(run: Run, perOrder: Map<string, { verdict: Verdict; reasons: string[]; checks: CheckResult[] }>, unattributed: string[], checks: CheckResult[]): VerifyOutput {
+function resultFor(
+  run: Run,
+  perOrder: Map<string, OrderOutcome>,
+  unattributed: string[],
+  checks: CheckResult[],
+): VerifyOutput {
   const orders = run.orders.map((order) => ({
     id: order.id,
     verdict: perOrder.get(order.id)?.verdict ?? "unverified",
     reasons: perOrder.get(order.id)?.reasons ?? ["not evaluated"],
   }))
   const failed = orders.some((order) => order.verdict === "failed")
-  const verified = !failed && orders.every((order) => order.verdict === "verified") && unattributed.length === 0
+  const verified =
+    !failed && orders.every((order) => order.verdict === "verified") && unattributed.length === 0
   const verdict: Verdict = failed ? "failed" : verified ? "verified" : "unverified"
   return { runID: run.id, verdict, orders, unattributed, checks }
+}
+
+function isOpenStage(stage: Order["stage"]): boolean {
+  return stage === "queued" || stage === "running" || stage === "verifying"
+}
+
+function unverifiedOutcomes(run: Run, reason: string): Map<string, OrderOutcome> {
+  const perOrder = new Map<string, OrderOutcome>()
+  for (const order of run.orders) {
+    if (order.stage === "failed") {
+      perOrder.set(order.id, { verdict: "failed", reasons: ["order failed"], checks: [] })
+    } else {
+      perOrder.set(order.id, { verdict: "unverified", reasons: [reason], checks: [] })
+    }
+  }
+  return perOrder
+}
+
+/** One revision of evidence: each order gets its verdict, checks, attribution and fingerprint. */
+async function persistVerdicts(
+  store: LedgerStore,
+  runID: string,
+  perOrder: Map<string, OrderOutcome>,
+  attributed: readonly Attribution[],
+  unattributed: readonly string[],
+  fingerprint: string | undefined,
+): Promise<void> {
+  await store.update(runID, (next) => {
+    for (const order of next.orders) {
+      const outcome = perOrder.get(order.id)
+      if (!outcome) continue
+      const attributedPaths = attributed
+        .filter((entry) => entry.order?.id === order.id)
+        .map((entry) => entry.path)
+      const verify: VerifyResult = {
+        verdict: outcome.verdict,
+        reasons: outcome.reasons,
+        checks: outcome.checks,
+        attributed: unique(attributedPaths),
+        unattributed: [...unattributed],
+        ...(fingerprint !== undefined ? { fingerprint } : {}),
+        at: Date.now(),
+      }
+      order.verify = verify
+      if (outcome.verdict === "verified") order.stage = "verified"
+      else if (outcome.verdict === "failed") order.stage = "failed"
+      else if (order.stage !== "needs-input" && !isOpenStage(order.stage)) order.stage = "returned"
+      if (outcome.reasons.length > 0) order.note = tail(outcome.reasons.join(" · "))
+    }
+  })
 }
 
 export async function registerVerify(
@@ -292,6 +496,26 @@ export async function registerVerify(
   options: ForemanOptions = {},
 ): Promise<void> {
   const defaults = (options.defaultChecks ?? []).filter((command) => command.trim().length > 0)
+
+  /**
+   * Fail closed: no order may keep an old `verified` verdict when the evidence needed to
+   * verify is missing. Returns the unverified output and persists the same evidence once.
+   */
+  async function failClosed(
+    run: Run,
+    reason: string,
+    checks: CheckResult[] = [],
+    fingerprint: string | undefined = undefined,
+  ): Promise<VerifyOutput> {
+    const perOrder = unverifiedOutcomes(run, reason)
+    // Keep each order's own checks in evidence when checks already ran.
+    for (const order of run.orders) {
+      const outcome = perOrder.get(order.id)
+      if (outcome) outcome.checks = orderChecks(order, checks, defaults)
+    }
+    await persistVerdicts(store, run.id, perOrder, [], [], fingerprint)
+    return resultFor(run, perOrder, [], checks)
+  }
 
   await ctx.tool.transform((editor) => {
     editor.add({
@@ -323,9 +547,7 @@ export async function registerVerify(
         }
 
         // Do not run checks while children are still writing.
-        const openOrders = run.orders.filter(
-          (order) => order.stage === "queued" || order.stage === "running" || order.stage === "verifying",
-        )
+        const openOrders = run.orders.filter((order) => isOpenStage(order.stage))
         if (openOrders.length > 0) {
           const failed = run.orders.some((order) => order.stage === "failed")
           const output: VerifyOutput = {
@@ -342,11 +564,29 @@ export async function registerVerify(
           return { output }
         }
 
-        const status = collectEntries<StatusEntry>(await ctx.vcs.status())
-        const diff = collectEntries<DiffEntry>(
-          await ctx.vcs.diff({ mode: "working", context: 3 } as any),
-        )
-        const { attributed, unattributed } = attribute(run, diff, status)
+        // Orders name paths relative to the session, VCS names them relative to the repo.
+        const prefix = scopePrefix(ctx)
+        if (prefix === undefined) {
+          return { output: await failClosed(run, "unsupported session location") }
+        }
+
+        // OpenCode reports an empty diff when no VCS provider exists; that is not evidence.
+        if (!(await hasVcsProvider(ctx))) {
+          return { output: await failClosed(run, "no VCS evidence") }
+        }
+
+        if (
+          !run.baseline ||
+          !Array.isArray(run.baseline.entries) ||
+          !Array.isArray(run.baseline.paths)
+        ) {
+          return { output: await failClosed(run, "no baseline evidence") }
+        }
+
+        const pre = await readTree(ctx)
+        if (!pre) {
+          return { output: await failClosed(run, "no VCS evidence") }
+        }
 
         const commands = unique(
           run.orders.flatMap((order) =>
@@ -358,37 +598,60 @@ export async function registerVerify(
           checks.push(await runCheck(context as any, command))
         }
 
-        const perOrder = new Map<string, { verdict: Verdict; reasons: string[]; checks: CheckResult[] }>()
-        for (const order of run.orders) {
-          perOrder.set(order.id, verdictFor(order, checks, attributed, unattributed, defaults))
+        // A child can resume during a long check. Re-read the run before trusting anything.
+        const latest = await store.get(run.id)
+        if (!latest) {
+          return { output: await failClosed(run, "run is no longer available", checks, pre.fingerprint) }
+        }
+        if (latest.orders.some((order) => isOpenStage(order.stage))) {
+          return {
+            output: await failClosed(
+              latest,
+              "orders resumed during verification",
+              checks,
+              pre.fingerprint,
+            ),
+          }
         }
 
-        const result = resultFor(run, perOrder, unattributed, checks)
-
-        // Persist evidence once, in one revision. A verified order is done; failed fails;
-        // unverified stays returned so nothing can mistake it for accepted work.
-        await store.update(run.id, (next) => {
-          for (const order of next.orders) {
-            const verdict = perOrder.get(order.id)
-            if (!verdict) continue
-            const attributedPaths = attributed
-              .filter((entry) => entry.order?.id === order.id)
-              .map((entry) => entry.path)
-            const verify: VerifyResult = {
-              verdict: verdict.verdict,
-              reasons: verdict.reasons,
-              checks: verdict.checks,
-              attributed: unique(attributedPaths),
-              unattributed,
-              at: Date.now(),
-            }
-            order.verify = verify
-            if (verdict.verdict === "verified") order.stage = "verified"
-            else if (verdict.verdict === "failed") order.stage = "failed"
-            else if (order.stage !== "needs-input") order.stage = "returned"
-            if (verdict.reasons.length > 0) order.note = tail(verdict.reasons.join(" · "))
+        // Checks can modify fixtures, snapshots or source. Both the tree and the run must be
+        // unchanged between the pre-check capture and the post-check capture.
+        const post = await readTree(ctx)
+        if (!post) {
+          return { output: await failClosed(latest, "no VCS evidence", checks) }
+        }
+        if (post.fingerprint !== pre.fingerprint) {
+          return {
+            output: await failClosed(
+              latest,
+              "acceptance checks changed the working tree",
+              checks,
+              post.fingerprint,
+            ),
           }
-        })
+        }
+
+        const { attributed, unattributed } = attribute(latest, post.diff, post.status, prefix)
+
+        const perOrder = new Map<string, OrderOutcome>()
+        for (const order of latest.orders) {
+          perOrder.set(
+            order.id,
+            verdictFor(order, checks, attributed, unattributed, defaults, prefix),
+          )
+        }
+
+        const result = resultFor(latest, perOrder, unattributed, checks)
+
+        // Persist evidence once, in one revision, with the fingerprint it was computed from.
+        await persistVerdicts(
+          store,
+          latest.id,
+          perOrder,
+          attributed,
+          unattributed,
+          post.fingerprint,
+        )
 
         return { output: result }
       },

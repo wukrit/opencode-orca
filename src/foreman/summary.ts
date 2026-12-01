@@ -23,6 +23,9 @@ const MAX_LENGTH = 240
 /** The first open decision's question, kept short enough for voice. */
 const QUESTION_MAX = 80
 
+/** The first failure signal, kept short enough for voice. */
+const ISSUE_MAX = 60
+
 /** Stage order and the human label used in the summary. */
 const STAGE_LABELS: ReadonlyArray<[Stage, string]> = [
   ["queued", "queued"],
@@ -67,8 +70,30 @@ function ordersText(run: Run): string {
   return stages.length > 0 ? `${total} (${stages.join(", ")})` : total
 }
 
-function summaryBody(run: Run, questionMax: number): string {
+/**
+ * The single most useful failure signal: the first check that actually failed,
+ * else the first verification reason. Incomplete checks are not failures.
+ */
+function firstIssue(run: Run): string | undefined {
+  for (const order of run.orders) {
+    const checks = order.verify?.checks ?? order.report?.checks ?? []
+    const failed = checks.find((check) => !check.passed && check.incomplete !== true)
+    if (failed?.name) return failed.name
+  }
+
+  for (const order of run.orders) {
+    const reason = order.verify?.reasons?.[0]
+    if (reason) return reason
+  }
+
+  return undefined
+}
+
+function summaryBody(run: Run, questionMax: number, issueMax = ISSUE_MAX): string {
   const clauses = [`Foreman run ${run.id}: ${ordersText(run)}`]
+
+  const issue = firstIssue(run)
+  if (issue) clauses.push(`issue: ${truncate(issue, issueMax)}`)
 
   const open = run.decisions.filter((decision) => decision.status === "open")
   if (open.length > 0) {
@@ -90,13 +115,19 @@ function summaryBody(run: Run, questionMax: number): string {
  */
 export function runSummaryText(run: Run): string {
   // A question already carries its own terminal punctuation; don't double it.
-  const finish = (body: string): string =>
-    /[.!?]$/.test(body) ? `${body} ${TAIL}` : `${body}. ${TAIL}`
+  const finish = (body: string): string => {
+    const tail = /[.!?]$/.test(body) ? ` ${TAIL}` : `. ${TAIL}`
+    // Never cut the closing instruction: shrink the body if it overflows.
+    const room = MAX_LENGTH - tail.length
+    const trimmed =
+      body.length <= room ? body : `${body.slice(0, Math.max(0, room - 1)).trimEnd()}…`
+    return `${trimmed}${tail}`
+  }
 
   let text = finish(summaryBody(run, QUESTION_MAX))
 
-  // A long run id or question can still overflow. Give the question the
-  // remaining room first so the closing instruction is never cut.
+  // A long run id, question, or issue can still overflow. Give the question
+  // the remaining room first, then the issue, so the tail is never cut.
   if (text.length > MAX_LENGTH) {
     const overflow = text.length - MAX_LENGTH
     const questionMax = Math.max(12, QUESTION_MAX - overflow)
@@ -104,27 +135,53 @@ export function runSummaryText(run: Run): string {
   }
 
   if (text.length > MAX_LENGTH) {
-    text = `${text.slice(0, MAX_LENGTH - 1).trimEnd()}…`
+    const overflow = text.length - MAX_LENGTH
+    const issueMax = Math.max(12, ISSUE_MAX - overflow)
+    text = finish(summaryBody(run, QUESTION_MAX, issueMax))
   }
 
   return text
 }
+
+/** Latest revision seen per run, so a debounced write never regresses. */
+const latestRevision = new Map<string, number>()
+
+/** Tail of the summary write queue per root session. */
+const queues = new Map<string, Promise<void>>()
 
 /**
  * Mirror the run summary into the root session's instruction entries, where it
  * is replayed as a `<context>` block after compaction.
  *
  * Best effort by design: this runs from a ledger callback, so a failure must
- * never break the write that triggered it.
+ * never break the write that triggered it. Writes are debounced per run (a
+ * stale revision is dropped) and serialized per root (two runs never race).
  */
 export async function syncRunSummary(ctx: ForemanContext, run: Run): Promise<void> {
-  try {
-    await ctx.session.instructions.entry.put({
-      sessionID: run.rootSessionID,
-      key: "foreman.run",
-      value: runSummaryText(run),
-    })
-  } catch (error) {
-    console.error("foreman: failed to update the run summary", error)
+  const seen = latestRevision.get(run.id)
+  if (seen !== undefined && run.revision < seen) return
+  latestRevision.set(run.id, run.revision)
+
+  const previous = queues.get(run.rootSessionID) ?? Promise.resolve()
+  const task = async (): Promise<void> => {
+    // A newer revision was queued while this one waited: let that one write.
+    if (latestRevision.get(run.id) !== run.revision) return
+    try {
+      await ctx.session.instructions.entry.put({
+        sessionID: run.rootSessionID,
+        key: `foreman.run.${run.id}`,
+        value: runSummaryText(run),
+      })
+    } catch (error) {
+      console.error("foreman: failed to update the run summary", error)
+    }
   }
+
+  const next = previous.then(task, task)
+  // Keep the tail settled so one failed write cannot poison the queue.
+  queues.set(
+    run.rootSessionID,
+    next.catch(() => undefined),
+  )
+  await next
 }

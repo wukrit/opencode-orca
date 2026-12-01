@@ -115,6 +115,8 @@ export function applySubagentReport(
   const patch = subagentReportPatch(text, state)
   order.stage = patch.stage
   order.note = patch.note
+  // A new report describes new work; the previous verdict no longer applies.
+  order.verify = undefined
   if (patch.returnedAt !== undefined) order.returnedAt = patch.returnedAt
   return true
 }
@@ -156,6 +158,7 @@ export async function flushPendingReports(
   const patch = subagentReportPatch(pending.text, pending.state)
   await store.setStage(found.run.id, found.order.id, patch.stage, {
     note: patch.note,
+    verify: undefined,
     ...(patch.returnedAt !== undefined ? { returnedAt: patch.returnedAt } : {}),
   })
   pendingReports.delete(childSessionID)
@@ -172,6 +175,7 @@ async function applyReport(
   const patch = subagentReportPatch(text, state)
   await store.setStage(runID, orderID, patch.stage, {
     note: patch.note,
+    verify: undefined,
     ...(patch.returnedAt !== undefined ? { returnedAt: patch.returnedAt } : {}),
   })
 }
@@ -387,6 +391,7 @@ export async function trackSessions(
       await store.setStage(found.run.id, found.order.id, "running", {
         note: "resumed",
         returnedAt: undefined,
+        verify: undefined,
       })
       return
     }

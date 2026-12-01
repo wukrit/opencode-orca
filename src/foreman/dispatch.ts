@@ -407,7 +407,7 @@ export async function registerDispatch(
         }
 
         const status = await ctx.vcs.status()
-        const diff = await ctx.vcs.diff({ mode: "working", context: 3 })
+        const diff = await ctx.vcs.diff({ mode: "working", context: 3, untracked: "files" })
         const baseline = makeBaseline(
           collectEntries<StatusEntry>(status),
           collectEntries<DiffEntry>(diff),

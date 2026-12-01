@@ -39,6 +39,17 @@ function run(orders: Order[], id = "run_test"): Run {
   }
 }
 
+function verifiedResult(): Order["verify"] {
+  return {
+    verdict: "verified",
+    reasons: [],
+    checks: [],
+    attributed: [],
+    unattributed: [],
+    at: 1,
+  }
+}
+
 function sleep(ms = 0): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -245,6 +256,15 @@ describe("applySubagentReport", () => {
     expect(target.orders[3]!.stage).toBe("returned")
   })
 
+  test("clears a previous verification when a report is applied", () => {
+    const target = run([order("W1", "ses_child_1")])
+    target.orders[0]!.stage = "verified"
+    target.orders[0]!.verify = verifiedResult()
+
+    expect(applySubagentReport(target, "ses_child_1", "Done again")).toBe(true)
+    expect(target.orders[0]!.verify).toBeUndefined()
+  })
+
   test("returns false for an unknown child and leaves the run alone", () => {
     const target = run([order("W1", "ses_child_1")])
     const before = structuredClone(target)
@@ -443,6 +463,46 @@ describe("trackSessions reports", () => {
       expect(needsInput.returnedAt).toBeUndefined()
       expect(returned.note).toBe("resumed")
       expect(returned.returnedAt).toBeUndefined()
+    } finally {
+      stop()
+    }
+  })
+
+  test("a new report drops a previous verification", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    targetOrder.stage = "verified"
+    targetOrder.verify = verifiedResult()
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_child_1", "More work landed"))
+      await waitFor(() => targetOrder.stage === "returned", "report after verify")
+
+      expect(targetOrder.verify).toBeUndefined()
+      expect(targetOrder.note).toBe("More work landed")
+    } finally {
+      stop()
+    }
+  })
+
+  test("resuming a child drops a previous verification", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    targetOrder.stage = "needs-input"
+    targetOrder.verify = verifiedResult()
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({ type: "session.execution.started", data: { sessionID: "ses_child_1" } })
+      await waitFor(() => targetOrder.stage === "running", "resumed child")
+
+      expect(targetOrder.verify).toBeUndefined()
+      expect(targetOrder.note).toBe("resumed")
     } finally {
       stop()
     }

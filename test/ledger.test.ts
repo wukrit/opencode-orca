@@ -96,6 +96,17 @@ function input(rootSessionID: string, orders: Order[] = [order("W1")]) {
   return { rootSessionID, orders }
 }
 
+function verifiedResult(): Order["verify"] {
+  return {
+    verdict: "verified",
+    reasons: [],
+    checks: [],
+    attributed: [],
+    unattributed: [],
+    at: 1,
+  }
+}
+
 function runAt(storage: MemoryStorage, run: Run, updatedAt: number, stage?: Order["stage"]): void {
   const next: Run = {
     ...run,
@@ -175,6 +186,77 @@ describe("StorageLedger", () => {
     const needsInput = await ledger.setStage(run.id, "W1", "needs-input")
     expect(needsInput?.orders[0]!.stage).toBe("needs-input")
     expect(typeof needsInput?.orders[0]!.returnedAt).toBe("number")
+  })
+
+  test("setStage clears verify on later work and keeps it on verified", async () => {
+    const ledger = new StorageLedger(new MemoryStorage())
+    const run = await ledger.create(input("ses_root"))
+
+    const laterStages: Order["stage"][] = [
+      "queued",
+      "running",
+      "returned",
+      "needs-input",
+      "verifying",
+      "failed",
+    ]
+
+    for (const stage of laterStages) {
+      const verified = await ledger.setStage(run.id, "W1", "verified", {
+        verify: verifiedResult(),
+      })
+      expect(verified?.orders[0]!.verify?.verdict).toBe("verified")
+
+      const moved = await ledger.setStage(run.id, "W1", stage)
+      expect(moved?.orders[0]!.stage).toBe(stage)
+      expect(moved?.orders[0]!.verify).toBeUndefined()
+    }
+
+    // Staying verified, with or without a fresh result, leaves verify alone.
+    const kept = await ledger.setStage(run.id, "W1", "verified", {
+      verify: verifiedResult(),
+    })
+    expect(kept?.orders[0]!.verify?.verdict).toBe("verified")
+
+    const again = await ledger.setStage(run.id, "W1", "verified")
+    expect(again?.orders[0]!.verify?.verdict).toBe("verified")
+  })
+
+  test("setOrder clears verify on a new child or a non-verified stage", async () => {
+    const ledger = new StorageLedger(new MemoryStorage())
+    const run = await ledger.create(
+      input("ses_root", [
+        order("W1", {
+          stage: "verified",
+          childSessionID: "ses_child_a",
+          verify: verifiedResult(),
+        }),
+      ]),
+    )
+
+    // Rebinding to the same child is not a change.
+    const same = await ledger.setOrder(run.id, "W1", { childSessionID: "ses_child_a" })
+    expect(same?.orders[0]!.verify?.verdict).toBe("verified")
+
+    const rebound = await ledger.setOrder(run.id, "W1", { childSessionID: "ses_child_b" })
+    expect(rebound?.orders[0]!.verify).toBeUndefined()
+
+    await ledger.setStage(run.id, "W1", "verified", { verify: verifiedResult() })
+    const left = await ledger.setOrder(run.id, "W1", { stage: "running" })
+    expect(left?.orders[0]!.verify).toBeUndefined()
+
+    // An explicit verify in the patch wins over the invalidation guard.
+    await ledger.setStage(run.id, "W1", "verified", { verify: verifiedResult() })
+    const explicit = await ledger.setOrder(run.id, "W1", {
+      childSessionID: "ses_child_c",
+      verify: verifiedResult(),
+    })
+    expect(explicit?.orders[0]!.verify?.verdict).toBe("verified")
+
+    // A patch that merely restates `verified` keeps the result.
+    await ledger.setStage(run.id, "W1", "verified", { verify: verifiedResult() })
+    const stillVerified = await ledger.setOrder(run.id, "W1", { stage: "verified" })
+    expect(stillVerified?.orders[0]!.verify?.verdict).toBe("verified")
   })
 
   test("adds and answers decisions", async () => {

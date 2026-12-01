@@ -16,6 +16,7 @@ export default Plugin.define({
       openChild: "Open child",
       changedFiles: "Changed files",
       diff: "Open diff",
+      reviewUnavailable: "Review is not available for this session.",
     },
   },
   setup(ctx) {

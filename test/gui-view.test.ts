@@ -69,6 +69,11 @@ describe("runSummary", () => {
     )
   })
 
+  test("does not count a stale verified order as verified", () => {
+    const stale = { ...order("1", "verified"), stale: true }
+    expect(runSummary(run([stale]))).toBe("1 order · 1 stale")
+  })
+
   test("only counts open decisions as needing input", () => {
     expect(runSummary(run([order("1", "verified")], [decision("d1", "answered")]))).toBe(
       "1 order · 1 verified",
@@ -138,8 +143,25 @@ describe("evidenceLines", () => {
     expect(lines).toEqual([
       "Pass · bun test",
       "Fail · bunx tsc --noEmit",
+      "  error",
       "acceptance check failed",
       "unattributed edit",
+    ])
+  })
+
+  test("marks incomplete checks and keeps their tail", () => {
+    const lines = evidenceLines({
+      ...order("1", "returned"),
+      checks: [
+        { name: "bun test", passed: false, outputTail: "still running", incomplete: true },
+        { name: "lint", passed: false, outputTail: "bad" },
+      ],
+    })
+    expect(lines).toEqual([
+      "Incomplete · bun test",
+      "  still running",
+      "Fail · lint",
+      "  bad",
     ])
   })
 

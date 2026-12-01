@@ -32,12 +32,14 @@ export function runSummary(run: RunView): string {
   const needsInput =
     run.orders.filter((order) => order.stage === "needs-input").length +
     run.decisions.filter((decision) => decision.status === "open").length
-  const verified = run.orders.filter((order) => order.stage === "verified").length
+  const verified = run.orders.filter((order) => order.stage === "verified" && !order.stale).length
+  const stale = run.orders.filter((order) => order.stale).length
   const failed = run.orders.filter((order) => order.stage === "failed").length
 
   const parts = [`${orders} ${orders === 1 ? "order" : "orders"}`]
   if (needsInput > 0) parts.push(`${needsInput} needs input`)
   if (verified > 0) parts.push(`${verified} verified`)
+  if (stale > 0) parts.push(`${stale} stale`)
   if (failed > 0) parts.push(`${failed} failed`)
 
   return parts.join(" · ")
@@ -62,7 +64,9 @@ export function openDecisions(run: RunView): DecisionView[] {
 export function evidenceLines(order: OrderView): string[] {
   const lines: string[] = []
   for (const check of order.checks ?? []) {
-    lines.push(`${check.passed ? "Pass" : "Fail"} · ${check.name}`)
+    const label = check.incomplete ? "Incomplete" : check.passed ? "Pass" : "Fail"
+    lines.push(`${label} · ${check.name}`)
+    if (!check.passed && check.outputTail) lines.push(`  ${check.outputTail.slice(0, 240)}`)
   }
   for (const reason of order.reasons ?? []) lines.push(reason)
   return lines
@@ -189,7 +193,9 @@ export function RunPanel(props: { session: MountedSession }) {
                           {(order) => (
                             <li class="flex flex-col gap-0.5">
                               <span class="font-medium">{order.goal}</span>
-                              <span class="opacity-60">{stageLabel(order.stage)}</span>
+                              <span class="opacity-60">
+                                {order.stale ? `${stageLabel(order.stage)} · tree changed` : stageLabel(order.stage)}
+                              </span>
                               <span class="opacity-60">{order.agent}</span>
                               <Show when={order.files.length > 0}>
                                 <span class="break-all opacity-60">{order.files.join(", ")}</span>
@@ -237,6 +243,7 @@ export function RunPanel(props: { session: MountedSession }) {
                                             onClick={() => {
                                               const live = changes()
                                               if (live.status === "active") live.value.focus(props.session, path)
+                                              else plugin.toast.show({ title: plugin.t("reviewUnavailable") })
                                             }}
                                           >
                                             {path} · {plugin.t("diff")}
