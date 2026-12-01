@@ -24,6 +24,8 @@ export interface CheckResult {
   name: string
   passed: boolean
   outputTail: string
+  /** The check did not finish (timeout, background shell, permission); not a failure. */
+  incomplete?: boolean
 }
 
 export interface ChangedFile {
@@ -76,6 +78,8 @@ export interface VerifyResult {
   attributed: string[]
   /** Changed paths outside every order's declared files. */
   unattributed: string[]
+  /** Hash of the tree evidence the verdict was computed from. */
+  fingerprint?: string
   at: number
 }
 
@@ -140,6 +144,8 @@ export interface OrderView {
   returnedAt?: number
   /** Paths attribution placed on this order; used for the native Review action. */
   changedFiles?: string[]
+  /** The tree changed after this order was verified. */
+  stale?: boolean
 }
 
 export interface DecisionView {
@@ -265,7 +271,7 @@ export function orderId(index: number): string {
   return `W${index + 1}`
 }
 
-export function toView(run: Run): RunView {
+export function toView(run: Run, currentFingerprint?: string): RunView {
   const unattributed = new Set<string>()
   for (const order of run.orders) {
     for (const path of order.verify?.unattributed ?? []) unattributed.add(path)
@@ -276,20 +282,30 @@ export function toView(run: Run): RunView {
     revision: run.revision,
     updatedAt: run.updatedAt,
     ...(run.baseline ? { baselineAt: run.baseline.capturedAt } : {}),
-    orders: run.orders.map((order) => ({
-      id: order.id,
-      goal: order.goal,
-      stage: order.stage,
-      agent: order.agent,
-      files: order.files,
-      childSessionID: order.childSessionID,
-      verdict: order.verify?.verdict,
-      note: order.note,
-      checks: order.verify?.checks ?? order.report?.checks ?? [],
-      reasons: order.verify?.reasons ?? [],
-      changedFiles: order.verify?.attributed ?? [],
-      ...(order.returnedAt !== undefined ? { returnedAt: order.returnedAt } : {}),
-    })),
+    orders: run.orders.map((order) => {
+      const stale =
+        order.verify !== undefined &&
+        currentFingerprint !== undefined &&
+        order.verify.fingerprint !== currentFingerprint
+      return {
+        id: order.id,
+        goal: order.goal,
+        stage: order.stage,
+        agent: order.agent,
+        files: order.files,
+        childSessionID: order.childSessionID,
+        verdict: stale ? undefined : order.verify?.verdict,
+        note: order.note,
+        checks: order.verify?.checks ?? order.report?.checks ?? [],
+        reasons: [
+          ...(order.verify?.reasons ?? []),
+          ...(stale ? ["tree changed since verification"] : []),
+        ],
+        changedFiles: order.verify?.attributed ?? [],
+        ...(stale ? { stale } : {}),
+        ...(order.returnedAt !== undefined ? { returnedAt: order.returnedAt } : {}),
+      }
+    }),
     decisions: run.decisions.map((decision) => ({
       id: decision.id,
       question: decision.question,
