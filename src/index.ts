@@ -4,6 +4,7 @@ import { registerAgents, registerSkill } from "./foreman/agents.ts"
 import type { ForemanContext } from "./foreman/context.ts"
 import { StorageLedger } from "./foreman/ledger.ts"
 import { registerDispatch } from "./foreman/dispatch.ts"
+import { registerVerify } from "./foreman/verify.ts"
 import { trackSessions } from "./foreman/track.ts"
 import type { ForemanOptions, Run, StorageLike } from "./foreman/types.ts"
 import { toView } from "./foreman/types.ts"
@@ -21,6 +22,7 @@ export default Plugin.define({
     await registerAgents(ctx as ForemanContext, options)
     await registerSkill(ctx as ForemanContext, options)
     await registerDispatch(ctx as ForemanContext, store, options)
+    await registerVerify(ctx as ForemanContext, store)
 
     const rpc = await ctx.rpc.register(Foreman, {
       state: async (input) => {

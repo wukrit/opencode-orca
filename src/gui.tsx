@@ -10,6 +10,10 @@ export default Plugin.define({
       orders: "Orders",
       decisions: "Needs input",
       unattributed: "Unattributed changes",
+      evidence: "Evidence",
+      baseline: "Baseline",
+      returnedAt: "Returned at",
+      openChild: "Open child",
     },
   },
   setup(ctx) {

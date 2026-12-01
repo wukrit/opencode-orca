@@ -99,6 +99,18 @@ function makeContext() {
 
 const ROSTER_IDS = ["foreman-builder", "foreman-general", "foreman-reviewer", "foreman-researcher"]
 
+const BASE_FOREMAN_PERMISSIONS: Permission[] = [
+  { action: "question", resource: "*", effect: "allow" },
+  { action: "edit", resource: "*", effect: "deny" },
+  { action: "subagent", resource: "*", effect: "deny" },
+  { action: "subagent", resource: "foreman-*", effect: "allow" },
+  { action: "shell", resource: "*", effect: "allow" },
+  { action: "skill", resource: "foreman", effect: "allow" },
+]
+
+const READ_ONLY_SENTENCE =
+  "Shell commands must be read-only. Never use shell to modify files, install packages, change git state, or start background processes. If a check would modify anything, report it instead."
+
 function find(permissions: Permission[], action: string, resource: string): Permission | undefined {
   return permissions.find((permission) => permission.action === action && permission.resource === resource)
 }
@@ -125,6 +137,9 @@ describe("registerAgents", () => {
       expect(instructions.selected).toContain("foreman_dispatch")
       expect(instructions.selected).toContain("foreman_verify")
       expect(instructions.selected).toContain("plain chat")
+      expect(instructions.selected).toContain(
+        "Load the `foreman` skill with the skill tool when you need the full doctrine.",
+      )
       expect(instructions.unselected).toContain("no longer the Foreman agent")
       expect(instructions.unselected).toContain("Do not dispatch new work")
     }
@@ -133,14 +148,7 @@ describe("registerAgents", () => {
     expect(foreman.system).toBeUndefined()
     expect(foreman.model).toBeUndefined()
 
-    expect(foreman.permissions).toEqual([
-      { action: "question", resource: "*", effect: "allow" },
-      { action: "edit", resource: "*", effect: "deny" },
-      { action: "subagent", resource: "*", effect: "deny" },
-      { action: "subagent", resource: "foreman-*", effect: "allow" },
-      { action: "shell", resource: "*", effect: "allow" },
-      { action: "skill", resource: "foreman", effect: "allow" },
-    ])
+    expect(foreman.permissions).toEqual(BASE_FOREMAN_PERMISSIONS)
   })
 
   test("registers the four roster agents as hidden subagents with the worker contract", async () => {
@@ -217,6 +225,28 @@ describe("registerAgents", () => {
     }
   })
 
+  test("gives reviewer and researcher a read-only shell contract, writers the worker contract", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, {})
+    env.apply()
+
+    for (const id of ["foreman-reviewer", "foreman-researcher"]) {
+      const instructions = env.agents.get(id)?.instructions
+      expect(typeof instructions).toBe("string")
+      if (typeof instructions !== "string") continue
+      expect(instructions).toContain(READ_ONLY_SENTENCE)
+      expect(instructions).toContain("You are a Foreman worker.")
+    }
+
+    for (const id of ["foreman-builder", "foreman-general"]) {
+      const instructions = env.agents.get(id)?.instructions
+      expect(typeof instructions).toBe("string")
+      if (typeof instructions !== "string") continue
+      expect(instructions).not.toContain(READ_ONLY_SENTENCE)
+      expect(instructions).toContain("You are a Foreman worker.")
+    }
+  })
+
   test("registers custom defaultAgent and reviewerAgent ids without rewriting natives", async () => {
     const env = makeContext()
     const options: ForemanOptions = {
@@ -240,6 +270,62 @@ describe("registerAgents", () => {
     })
     // The canonical roster is still present for native per-id overrides.
     for (const id of ROSTER_IDS) expect(env.agents.has(id)).toBe(true)
+  })
+
+  test("grants the Foreman agent exact subagent access to custom roster ids", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, {
+      defaultAgent: "acme-general",
+      reviewerAgent: "acme-reviewer",
+    })
+    env.apply()
+
+    const permissions = env.agents.get("foreman")?.permissions ?? []
+    const wildcardIndex = permissions.findIndex(
+      (permission) => permission.action === "subagent" && permission.resource === "foreman-*",
+    )
+    expect(wildcardIndex).toBeGreaterThanOrEqual(0)
+
+    // Exact grants follow the existing foreman-* allow, one per custom id.
+    expect(permissions[wildcardIndex + 1]).toEqual({
+      action: "subagent",
+      resource: "acme-general",
+      effect: "allow",
+    })
+    expect(permissions[wildcardIndex + 2]).toEqual({
+      action: "subagent",
+      resource: "acme-reviewer",
+      effect: "allow",
+    })
+
+    // Custom ids are not granted twice when both options name the same agent.
+    const shared = makeContext()
+    await registerAgents(shared.ctx, {
+      defaultAgent: "acme-general",
+      reviewerAgent: "acme-general",
+    })
+    shared.apply()
+    const sharedPermissions = shared.agents.get("foreman")?.permissions ?? []
+    expect(
+      sharedPermissions.filter(
+        (permission) => permission.action === "subagent" && permission.resource === "acme-general",
+      ),
+    ).toHaveLength(1)
+  })
+
+  test("does not duplicate grants for canonical defaultAgent and reviewerAgent ids", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, {
+      defaultAgent: "foreman-general",
+      reviewerAgent: "foreman-reviewer",
+    })
+    env.apply()
+
+    const permissions = env.agents.get("foreman")?.permissions ?? []
+    expect(permissions).toEqual(BASE_FOREMAN_PERMISSIONS)
+    for (const id of ["foreman-general", "foreman-reviewer"]) {
+      expect(permissions.some((permission) => permission.resource === id)).toBe(false)
+    }
   })
 })
 

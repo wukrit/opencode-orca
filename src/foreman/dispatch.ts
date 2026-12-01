@@ -7,9 +7,11 @@
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
 import type { ForemanContext } from "./context.ts"
+import { flushPendingReports } from "./track.ts"
 import { orderId } from "./types.ts"
 import type {
   Baseline,
+  BaselineEntry,
   DispatchInput,
   DispatchOrderInput,
   DispatchOutput,
@@ -40,7 +42,8 @@ const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
 const DISPATCH_DESCRIPTION = [
   "Dispatch work to Foreman subagents. Each order runs in its own child session, in parallel.",
-  "Write orders must declare disjoint files; an order with no files is read-only and may overlap.",
+  "Write orders must declare disjoint files; an order with no files is read-only, may overlap,",
+  "and must use a read-only agent (foreman-reviewer or foreman-researcher).",
   "Roster agents: foreman-builder (small mechanical edits), foreman-general (multi-step work and tests),",
   "foreman-reviewer (read-only review), foreman-researcher (long investigation).",
   "Returns the run id and the per-order stage once every child has been spawned.",
@@ -110,22 +113,32 @@ export function makeBaseline(
   diff: readonly { file: string; patch: string; additions: number; deletions: number; status: string }[],
 ): Baseline {
   const paths = unique(status.map((entry) => entry.file))
+  // `status: "added"` is the VCS's best-effort untracked marker. Phase 2 must verify
+  // whether it truly means untracked before relying on it for attribution.
   const untracked = unique(
     status.filter((entry) => entry.status === "added").map((entry) => entry.file),
   )
+  const sorted = [...diff].sort((left, right) =>
+    left.file < right.file ? -1 : left.file > right.file ? 1 : 0,
+  )
   const stable = JSON.stringify(
-    [...diff]
-      .sort((left, right) => (left.file < right.file ? -1 : left.file > right.file ? 1 : 0))
-      .map((entry) => ({
-        file: entry.file,
-        patch: entry.patch,
-        additions: entry.additions,
-        deletions: entry.deletions,
-        status: entry.status,
-      })),
+    sorted.map((entry) => ({
+      file: entry.file,
+      patch: entry.patch,
+      additions: entry.additions,
+      deletions: entry.deletions,
+      status: entry.status,
+    })),
   )
   const diffHash = createHash("sha1").update(stable).digest("hex")
-  return { capturedAt: Date.now(), paths, untracked, diffHash }
+  const entries: BaselineEntry[] = sorted.map((entry) => ({
+    path: entry.file,
+    hash: createHash("sha1").update(entry.patch).digest("hex"),
+    additions: entry.additions,
+    deletions: entry.deletions,
+    status: entry.status,
+  }))
+  return { capturedAt: Date.now(), paths, untracked, diffHash, entries }
 }
 
 function normalizeText(value: unknown): string | undefined {
@@ -134,14 +147,30 @@ function normalizeText(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
-/** Trimmed, forward-slashed, without a leading "./" or trailing "/". */
-function normalizePath(value: unknown): string | undefined {
-  const text = normalizeText(value)
-  if (!text) return undefined
-  let path = text.replace(/\\/g, "/")
-  while (path.startsWith("./")) path = path.slice(2)
-  path = path.replace(/\/+$/, "")
-  return path.length > 0 && path !== "." ? path : undefined
+/** Trimmed, forward-slashed, canonical project-relative path, or an error reason. */
+function normalizePath(value: string): { path: string } | { error: string } {
+  const text = value.trim()
+  const slashed = text.replace(/\\/g, "/")
+
+  if (/^[A-Za-z]:/.test(slashed)) {
+    return { error: "drive-letter paths are not allowed" }
+  }
+  if (slashed.startsWith("/")) {
+    return { error: "absolute paths are not allowed" }
+  }
+  if (slashed.startsWith("~")) {
+    return { error: "home-relative (~) paths are not allowed" }
+  }
+
+  const segments: string[] = []
+  for (const segment of slashed.split("/")) {
+    if (segment === "" || segment === ".") continue
+    if (segment === "..") return { error: '".." segments are not allowed' }
+    segments.push(segment)
+  }
+
+  if (segments.length === 0) return { error: "path is empty" }
+  return { path: segments.join("/") }
 }
 
 function pathsOverlap(left: string, right: string): boolean {
@@ -155,11 +184,20 @@ function normalizePathList(value: unknown, label: string, errors: string[]): str
     return []
   }
   const paths: string[] = []
-  for (const entry of value) {
-    if (typeof entry !== "string") continue
-    const path = normalizePath(entry)
-    if (path && !paths.includes(path)) paths.push(path)
-  }
+  value.forEach((entry, index) => {
+    if (typeof entry !== "string") {
+      errors.push(`${label}[${index}] must be a string path.`)
+      return
+    }
+    const result = normalizePath(entry)
+    if ("error" in result) {
+      errors.push(
+        `${label}[${index}] "${entry.trim()}" is not a canonical project-relative path: ${result.error}.`,
+      )
+      return
+    }
+    if (!paths.includes(result.path)) paths.push(result.path)
+  })
   return paths
 }
 
@@ -206,6 +244,8 @@ export function validateDispatch(
   }
 
   const defaultAgent = normalizeText(options.defaultAgent) ?? DEFAULT_AGENT
+  const reviewerAgent = normalizeText(options.reviewerAgent) ?? "foreman-reviewer"
+  const readOnlyAgents = new Set(["foreman-reviewer", "foreman-researcher", reviewerAgent])
   const createdAt = Date.now()
   const usedIds = new Set<string>()
   const orders: Order[] = []
@@ -266,6 +306,14 @@ export function validateDispatch(
     const files = normalizePathList(raw.files, `${label}.files`, errors)
     const acceptance = normalizeStringList(raw.acceptance, `${label}.acceptance`, errors)
 
+    // An empty scope is read-only in behaviour, so it must not run on a writing agent.
+    if (files.length === 0 && !readOnlyAgents.has(agent)) {
+      errors.push(
+        `${label} (${id}): An order with no files is read-only; ` +
+          "use a read-only agent or declare its files.",
+      )
+    }
+
     orders.push({
       id,
       goal: goal ?? "",
@@ -312,7 +360,7 @@ function collectEntries<T>(value: unknown): T[] {
   return Array.isArray(data) ? (data as T[]) : []
 }
 
-function childSessionIDFrom(result: unknown): string | undefined {
+export function childSessionIDFrom(result: unknown): string | undefined {
   const value = result as
     | { metadata?: { sessionID?: unknown }; output?: { sessionID?: unknown } | string }
     | null
@@ -383,12 +431,20 @@ export async function registerDispatch(
                 }) as any,
               )
               const childSessionID = childSessionIDFrom(result)
-              await store.setStage(
-                run.id,
-                order.id,
-                "running",
-                childSessionID ? { childSessionID } : {},
-              )
+              if (!childSessionID) {
+                await store.setStage(run.id, order.id, "failed", {
+                  note: "subagent returned no session id",
+                })
+                return
+              }
+              await store.setStage(run.id, order.id, "running", { childSessionID })
+              // A fast child can report before the ledger binds the id; replay any
+              // report that arrived while the order had no child.
+              try {
+                await flushPendingReports(childSessionID, store)
+              } catch (error) {
+                console.warn("[foreman] failed to flush pending reports", error)
+              }
             } catch (error) {
               await store.setStage(run.id, order.id, "failed", {
                 note: String(error).slice(0, 500),

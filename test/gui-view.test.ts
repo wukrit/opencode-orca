@@ -10,13 +10,16 @@ mock.module("solid-js/jsx-dev-runtime", () => ({
   Fragment: Symbol("fragment"),
 }))
 
-const { decisionLines, runSummary, stageLabel } = await import("../src/gui/panel.tsx")
+const { decisionLines, evidenceLines, openDecisions, runSummary, stageLabel } = await import(
+  "../src/gui/panel.tsx"
+)
 
 describe("stageLabel", () => {
   test("maps every stage to its user-facing label", () => {
     expect(stageLabel("queued")).toBe("Queued")
     expect(stageLabel("running")).toBe("Running")
-    expect(stageLabel("returned")).toBe("Returned")
+    // A finished child is not a verified result.
+    expect(stageLabel("returned")).toBe("Unverified")
     expect(stageLabel("verifying")).toBe("Verifying")
     expect(stageLabel("verified")).toBe("Verified")
     expect(stageLabel("failed")).toBe("Failed")
@@ -75,6 +78,19 @@ describe("runSummary", () => {
   test("an empty run still has a summary", () => {
     expect(runSummary(run([]))).toBe("0 orders")
   })
+
+  test("still reads correctly with baseline, checks, reasons and timestamps", () => {
+    const rich: OrderView = {
+      ...order("1", "returned"),
+      childSessionID: "ses_child",
+      note: "first pass",
+      checks: [{ name: "bun test", passed: true, outputTail: "ok" }],
+      reasons: ["no diff for declared files"],
+      returnedAt: 1_700_000_000_000,
+    }
+    const summary = runSummary({ ...run([rich, order("2", "failed")]), baselineAt: 1_699_000_000_000 })
+    expect(summary).toBe("2 orders · 1 failed")
+  })
 })
 
 describe("decisionLines", () => {
@@ -93,5 +109,42 @@ describe("decisionLines", () => {
     expect(
       decisionLines({ id: "d2", question: "Ship it?", options: ["Yes", "No"], status: "open" }),
     ).toEqual(["1. Yes", "2. No"])
+  })
+})
+
+describe("openDecisions", () => {
+  test("keeps only decisions still waiting on the user", () => {
+    const pending = openDecisions(
+      run([], [decision("d1", "open"), decision("d2", "answered"), decision("d3", "open")]),
+    )
+    expect(pending.map((item) => item.id)).toEqual(["d1", "d3"])
+  })
+
+  test("an answered-only run needs no section", () => {
+    expect(openDecisions(run([], [decision("d1", "answered")]))).toEqual([])
+  })
+})
+
+describe("evidenceLines", () => {
+  test("lists each check as pass or fail, then the reviewer's reasons", () => {
+    const lines = evidenceLines({
+      ...order("1", "verified"),
+      checks: [
+        { name: "bun test", passed: true, outputTail: "ok" },
+        { name: "bunx tsc --noEmit", passed: false, outputTail: "error" },
+      ],
+      reasons: ["acceptance check failed", "unattributed edit"],
+    })
+    expect(lines).toEqual([
+      "Pass · bun test",
+      "Fail · bunx tsc --noEmit",
+      "acceptance check failed",
+      "unattributed edit",
+    ])
+  })
+
+  test("is empty when the view has no evidence", () => {
+    expect(evidenceLines(order("1", "running"))).toEqual([])
+    expect(evidenceLines({ ...order("1", "running"), checks: [], reasons: [] })).toEqual([])
   })
 })

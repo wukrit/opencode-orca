@@ -1,4 +1,4 @@
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import { Foreman } from "../rpc.ts"
 import type { DecisionView, OrderView, RunView } from "../foreman/types.ts"
@@ -7,7 +7,8 @@ import type { DecisionView, OrderView, RunView } from "../foreman/types.ts"
 const stageLabels: Record<string, string> = {
   queued: "Queued",
   running: "Running",
-  returned: "Returned",
+  // A child finished its turn, but nothing has verified the work yet.
+  returned: "Unverified",
   verifying: "Verifying",
   verified: "Verified",
   failed: "Failed",
@@ -16,6 +17,9 @@ const stageLabels: Record<string, string> = {
 
 /** The order the stages list in: earliest first, outcomes last. */
 const stageOrder = ["queued", "running", "returned", "verifying", "needs-input", "verified", "failed"]
+
+/** Event bursts from a dispatch or a verification collapse into one refetch. */
+const REFRESH_COALESCE_MS = 50
 
 export function stageLabel(stage: string): string {
   return stageLabels[stage] ?? stage
@@ -45,6 +49,28 @@ export function decisionLines(decision: DecisionView): string[] {
   return lines
 }
 
+/** Only decisions still waiting on the user; answered ones stay in the run history. */
+export function openDecisions(run: RunView): DecisionView[] {
+  return run.decisions.filter((decision) => decision.status === "open")
+}
+
+/**
+ * The order's evidence as short lines: one per acceptance check, then the reviewer's reasons.
+ * Fields are guarded because a runtime view may predate them.
+ */
+export function evidenceLines(order: OrderView): string[] {
+  const lines: string[] = []
+  for (const check of order.checks ?? []) {
+    lines.push(`${check.passed ? "Pass" : "Fail"} · ${check.name}`)
+  }
+  for (const reason of order.reasons ?? []) lines.push(reason)
+  return lines
+}
+
+function formatTime(at: number): string {
+  return new Date(at).toLocaleString()
+}
+
 function groupByStage(orders: readonly OrderView[]): Array<[string, OrderView[]]> {
   const groups = new Map<string, OrderView[]>()
   for (const order of orders) {
@@ -69,36 +95,59 @@ export function RunPanel(props: { session: MountedSession }) {
   const [error, setError] = createSignal("")
   const [loading, setLoading] = createSignal(false)
 
-  let generation = 0
+  // Every request takes a sequence number; a response that a newer request overtook is dropped.
+  let requestSeq = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
 
   async function refresh() {
-    const current = ++generation
+    const seq = ++requestSeq
+    // Read the session's daemon each time: the desktop can be talking to a remote server.
+    const session = props.session
     setLoading(true)
     try {
       // The RPC's JSON Schema output reaches the client as `unknown`; narrow at this boundary.
-      const state = (await plugin.client.rpc(Foreman).state({
-        rootSessionID: props.session.id,
-      })) as { runs: RunView[] }
-      if (current !== generation) return
-      setRuns(state.runs)
+      const state = (await session.server.client.rpc(Foreman).state({
+        rootSessionID: session.id,
+      })) as { runs?: RunView[] }
+      if (seq !== requestSeq) return
+      setRuns(state?.runs ?? [])
       setError("")
     } catch (cause) {
-      if (current !== generation) return
+      if (seq !== requestSeq) return
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      if (current === generation) setLoading(false)
+      if (seq === requestSeq) setLoading(false)
     }
   }
 
-  onMount(() => {
+  /** One timer at a time; a burst of events costs a single refetch. */
+  function scheduleRefresh() {
+    if (timer !== undefined) return
+    timer = setTimeout(() => {
+      timer = undefined
+      void refresh()
+    }, REFRESH_COALESCE_MS)
+  }
+
+  // Follow the mounted session's own server. A restarted or re-authenticated daemon hands out a
+  // new client, so subscribe from a reactive read rather than capturing one at mount.
+  createEffect(() => {
+    const session = props.session
+    const client = session.server.client
     void refresh()
 
-    const unsubscribe = plugin.client.rpc(Foreman).events.on("changed", (event) => {
-      const data = event.data as { rootSessionID: string }
-      if (data.rootSessionID === props.session.id) void refresh()
+    const unsubscribe = client.rpc(Foreman).events.on("changed", (event) => {
+      const data = event.data as { rootSessionID?: string }
+      if (data?.rootSessionID === session.id) scheduleRefresh()
     })
-
     onCleanup(unsubscribe)
+  })
+
+  onCleanup(() => {
+    // Drop any in-flight response and the pending coalesced refetch.
+    requestSeq++
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
   })
 
   return (
@@ -119,6 +168,11 @@ export function RunPanel(props: { session: MountedSession }) {
             <header class="flex flex-col gap-0.5">
               <h1 class="text-base font-medium">{plugin.t("panel.title")}</h1>
               <p class="opacity-60">{runSummary(run)}</p>
+              <Show when={run.baselineAt !== undefined && Number.isFinite(run.baselineAt)}>
+                <p class="text-xs opacity-60">
+                  {plugin.t("baseline")} · {formatTime(run.baselineAt as number)}
+                </p>
+              </Show>
             </header>
 
             <Show when={run.orders.length > 0}>
@@ -139,13 +193,39 @@ export function RunPanel(props: { session: MountedSession }) {
                                 <span class="break-all opacity-60">{order.files.join(", ")}</span>
                               </Show>
                               <Show when={order.childSessionID}>
-                                <span class="break-all opacity-60">{order.childSessionID}</span>
+                                <button
+                                  type="button"
+                                  class="self-start underline opacity-60 hover:opacity-100"
+                                  title={order.childSessionID}
+                                  onClick={() => {
+                                    const child = order.childSessionID
+                                    if (!child) return
+                                    plugin.tabs.open({ server: props.session.server.id, id: child }, { focus: true })
+                                  }}
+                                >
+                                  {plugin.t("openChild")}
+                                </button>
                               </Show>
                               <Show when={order.verdict}>
                                 <span class="opacity-60">{order.verdict}</span>
                               </Show>
                               <Show when={order.note}>
                                 <span class="opacity-60">{order.note}</span>
+                              </Show>
+                              <Show when={evidenceLines(order).length > 0}>
+                                <div class="flex flex-col gap-0.5">
+                                  <h4 class="text-xs font-medium opacity-60">{plugin.t("evidence")}</h4>
+                                  <ul class="flex flex-col gap-0.5">
+                                    <For each={evidenceLines(order)}>
+                                      {(line) => <li class="break-all opacity-60">{line}</li>}
+                                    </For>
+                                  </ul>
+                                </div>
+                              </Show>
+                              <Show when={order.returnedAt !== undefined && Number.isFinite(order.returnedAt)}>
+                                <span class="text-xs opacity-60">
+                                  {plugin.t("returnedAt")} · {formatTime(order.returnedAt as number)}
+                                </span>
                               </Show>
                             </li>
                           )}
@@ -157,20 +237,16 @@ export function RunPanel(props: { session: MountedSession }) {
               </div>
             </Show>
 
-            <Show when={run.decisions.length > 0}>
+            <Show when={openDecisions(run).length > 0}>
               <div class="flex flex-col gap-2">
                 <h2 class="text-sm font-medium">{plugin.t("decisions")}</h2>
-                <For each={run.decisions}>
+                <For each={openDecisions(run)}>
                   {(decision) => (
                     <div class="flex flex-col gap-1">
                       <span class="font-medium">{decision.question}</span>
                       <ul class="ms-4 flex flex-col gap-0.5">
                         <For each={decisionLines(decision)}>{(line) => <li>{line}</li>}</For>
                       </ul>
-                      <span class="opacity-60">{decision.status}</span>
-                      <Show when={decision.answer}>
-                        <span class="opacity-60">{decision.answer}</span>
-                      </Show>
                     </div>
                   )}
                 </For>

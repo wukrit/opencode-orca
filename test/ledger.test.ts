@@ -18,6 +18,66 @@ class MemoryStorage implements StorageLike {
   }
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Storage with artificial latency. A small `set` delay makes two creates
+ * interleave between reading and writing the root index; a `get` delay makes
+ * prune's index read slow enough for a concurrent create to land in between.
+ */
+class SlowStorage extends MemoryStorage {
+  constructor(
+    private readonly setDelayMs = 0,
+    private readonly getDelayMs = 0,
+  ) {
+    super()
+  }
+
+  override async get(key: string): Promise<unknown> {
+    if (this.getDelayMs > 0) await delay(this.getDelayMs)
+    return super.get(key)
+  }
+
+  override async set(key: string, value: unknown): Promise<void> {
+    if (this.setDelayMs > 0) await delay(this.setDelayMs)
+    return super.set(key, value)
+  }
+}
+
+/**
+ * Storage implementing the optional `scan`, with a tiny page size so paging is
+ * exercised without creating hundreds of runs.
+ */
+class ScanStorage extends MemoryStorage {
+  scans = 0
+
+  constructor(private readonly pageSize = 2) {
+    super()
+  }
+
+  async scan(options: { prefix: string; after?: string; limit?: number }): Promise<{
+    entries: { key: string; value: unknown }[]
+    next?: string
+  }> {
+    this.scans += 1
+    const limit = Math.min(this.pageSize, options.limit ?? this.pageSize)
+    const keys = [...this.values.keys()]
+      .filter((key) => key.startsWith(options.prefix))
+      .filter((key) => options.after === undefined || key > options.after)
+      .sort()
+    const page = keys.slice(0, limit)
+    const last = page[page.length - 1]
+    const next = keys.length > page.length && last !== undefined ? last : undefined
+
+    return {
+      entries: page.map((key) => ({ key, value: this.values.get(key) })),
+      ...(next !== undefined ? { next } : {}),
+    }
+  }
+}
+
 function order(id: string, overrides: Partial<Order> = {}): Order {
   return {
     id,
@@ -234,5 +294,184 @@ describe("StorageLedger", () => {
 
     expect(await ledger.get(open.id)).toBeDefined()
     expect((await ledger.list("ses_root")).map((run) => run.id)).toContain(open.id)
+  })
+
+  test("concurrent creates for one root keep both runs in the index", async () => {
+    const storage = new SlowStorage(4)
+    const ledger = new StorageLedger(storage)
+
+    const [first, second] = await Promise.all([
+      ledger.create(input("ses_root", [order("W1")])),
+      ledger.create(input("ses_root", [order("W1")])),
+    ])
+
+    const listed = await ledger.list("ses_root")
+    expect(listed).toHaveLength(2)
+    expect(listed.map((run) => run.id).sort()).toEqual([first.id, second.id].sort())
+
+    const index = storage.values.get("foreman/index/ses_root") as string[]
+    expect([...new Set(index)].sort()).toEqual([first.id, second.id].sort())
+
+    // The later create (second in call order) is the newest and wins active.
+    expect(second.createdAt).toBeGreaterThanOrEqual(first.createdAt)
+    expect((await ledger.active("ses_root"))?.id).toBe(second.id)
+  })
+
+  test("create racing prune does not lose the new run", async () => {
+    const storage = new SlowStorage(1, 3)
+    const ledger = new StorageLedger(storage)
+
+    for (let i = 0; i < 14; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, i * 1_000, "verified")
+    }
+
+    const [created] = await Promise.all([
+      ledger.create(input("ses_root", [order("Wnew")])),
+      ledger.prune("ses_root"),
+    ])
+
+    expect(await ledger.get(created.id)).toBeDefined()
+    expect((await ledger.list("ses_root")).map((run) => run.id)).toContain(created.id)
+    expect((await ledger.active("ses_root"))?.id).toBe(created.id)
+
+    const index = storage.values.get("foreman/index/ses_root") as string[]
+    expect(index).toContain(created.id)
+  })
+
+  test("findByChild resolves across runs and misses unknown children", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+
+    const first = await ledger.create(input("ses_root", [order("W1")]))
+    await ledger.setStage(first.id, "W1", "running", {
+      childSessionID: "ses_child_a",
+    })
+
+    const second = await ledger.create(input("ses_root", [order("W1")]))
+    await ledger.setStage(second.id, "W1", "running", {
+      childSessionID: "ses_child_b",
+    })
+
+    // The second run is active, but the first run's child still resolves.
+    expect((await ledger.active("ses_root"))?.id).toBe(second.id)
+
+    const a = await ledger.findByChild("ses_child_a")
+    expect(a?.run.id).toBe(first.id)
+    expect(a?.order.id).toBe("W1")
+
+    const b = await ledger.findByChild("ses_child_b")
+    expect(b?.run.id).toBe(second.id)
+    expect(b?.order.id).toBe("W1")
+
+    expect(await ledger.findByChild("ses_unknown")).toBeUndefined()
+    expect(storage.values.get("foreman/child/ses_child_a")).toEqual({
+      runID: first.id,
+      orderID: "W1",
+    })
+  })
+
+  test("setStage and setOrder keep the child index pointing at the live child", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root", [order("W1")]))
+
+    await ledger.setStage(run.id, "W1", "running", {
+      childSessionID: "ses_child_one",
+    })
+    expect(storage.values.get("foreman/child/ses_child_one")).toEqual({
+      runID: run.id,
+      orderID: "W1",
+    })
+
+    await ledger.setStage(run.id, "W1", "running", {
+      childSessionID: "ses_child_two",
+    })
+    expect(storage.values.has("foreman/child/ses_child_one")).toBe(false)
+    expect(storage.values.get("foreman/child/ses_child_two")).toEqual({
+      runID: run.id,
+      orderID: "W1",
+    })
+
+    await ledger.setOrder(run.id, "W1", { childSessionID: "ses_child_three" })
+    expect(storage.values.has("foreman/child/ses_child_two")).toBe(false)
+    expect((await ledger.findByChild("ses_child_three"))?.order.id).toBe("W1")
+
+    await ledger.setOrder(run.id, "W1", { childSessionID: undefined })
+    expect(storage.values.has("foreman/child/ses_child_three")).toBe(false)
+    expect(await ledger.findByChild("ses_child_three")).toBeUndefined()
+  })
+
+  test("prune removes child index keys for dropped runs", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+
+    const old = await ledger.create(input("ses_root", [order("W1")]))
+    await ledger.setStage(old.id, "W1", "running", {
+      childSessionID: "ses_child_old",
+    })
+    runAt(storage, (await ledger.get(old.id))!, 0, "verified")
+
+    for (let i = 0; i < 14; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 1_000, "verified")
+    }
+
+    expect(storage.values.has("foreman/child/ses_child_old")).toBe(true)
+    await ledger.prune("ses_root")
+
+    expect(await ledger.get(old.id)).toBeUndefined()
+    expect(storage.values.has("foreman/child/ses_child_old")).toBe(false)
+  })
+
+  test("an open decision protects a run from prune", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+
+    const decided = await ledger.create(input("ses_root", [order("W1")]))
+    await ledger.addDecision(decided.id, { question: "Proceed?", options: ["yes", "no"] })
+    // Every order is finished; only the open decision keeps the run alive.
+    runAt(storage, (await ledger.get(decided.id))!, 0, "verified")
+
+    for (let i = 0; i < 14; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 10_000, "verified")
+    }
+
+    await ledger.prune("ses_root")
+
+    const kept = await ledger.get(decided.id)
+    expect(kept).toBeDefined()
+    expect(kept?.decisions[0]?.status).toBe("open")
+    expect((await ledger.list("ses_root")).map((run) => run.id)).toContain(decided.id)
+  })
+
+  test("listOpen pages through scan and returns only open runs, newest first", async () => {
+    const storage = new ScanStorage(2)
+    const ledger = new StorageLedger(storage)
+
+    const running = await ledger.create(input("ses_root", [order("W1")]))
+    runAt(storage, running, 100, "running")
+
+    const decided = await ledger.create(input("ses_root", [order("W1")]))
+    await ledger.addDecision(decided.id, { question: "Ship?", options: ["yes", "no"] })
+    runAt(storage, (await ledger.get(decided.id))!, 900, "verified")
+
+    for (let i = 0; i < 3; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 1_000, "verified")
+    }
+
+    const open = await ledger.listOpen()
+    expect(open.map((run) => run.id)).toEqual([decided.id, running.id])
+    // Five run keys at two per page means more than one scan call.
+    expect(storage.scans).toBeGreaterThan(1)
+  })
+
+  test("listOpen is empty when storage cannot scan", async () => {
+    const ledger = new StorageLedger(new MemoryStorage())
+    await ledger.create(input("ses_root", [order("W1")]))
+
+    expect(await ledger.listOpen()).toEqual([])
   })
 })
