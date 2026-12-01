@@ -1,17 +1,17 @@
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
-import { registerVerify, treeFingerprint } from "../src/foreman/verify.ts"
-import type { ForemanContext } from "../src/foreman/context.ts"
+import { registerVerify, treeFingerprint } from "../src/orca/verify.ts"
+import type { OrcaContext } from "../src/orca/context.ts"
 import type {
   Baseline,
-  ForemanOptions,
+  OrcaOptions,
   LedgerStore,
   Order,
   Run,
   VerifyInput,
   VerifyOutput,
-} from "../src/foreman/types.ts"
+} from "../src/orca/types.ts"
 
 interface DiffEntry {
   file: string
@@ -31,7 +31,7 @@ interface ShellResult {
 }
 
 const VERIFY_DESCRIPTION = [
-  "Check a Foreman run against its baseline and acceptance checks.",
+  "Check a Orca run against its baseline and acceptance checks.",
   "Captures the working tree, subtracts the run baseline, attributes changed paths to orders",
   "by their declared files, and runs the acceptance commands. Returns verified, unverified,",
   "or failed with reasons. Never call an order done without this.",
@@ -63,7 +63,7 @@ function makeOrder(id: string, overrides: Partial<Order> = {}): Order {
     goal: `Goal ${id}`,
     files: ["src/a.ts"],
     acceptance: ["bun test"],
-    agent: "foreman-general",
+    agent: "orca-general",
     prompt: `Do ${id}`,
     stage: "returned",
     createdAt: 1,
@@ -179,7 +179,7 @@ function makeContext(options: FakeOptions = {}) {
   }
 
   return {
-    context: context as unknown as ForemanContext,
+    context: context as unknown as OrcaContext,
     toolCall,
     tools,
     shellCalls,
@@ -189,12 +189,12 @@ function makeContext(options: FakeOptions = {}) {
 async function captureTool(
   store: LedgerStore,
   options: FakeOptions = {},
-  foreman: ForemanOptions = {},
+  orca: OrcaOptions = {},
 ) {
   const captured = makeContext(options)
-  await registerVerify(captured.context, store, foreman)
+  await registerVerify(captured.context, store, orca)
   const tool = captured.tools[0]
-  if (!tool) throw new Error("foreman_verify was not registered")
+  if (!tool) throw new Error("orca_verify was not registered")
   return { ...captured, tool }
 }
 
@@ -247,7 +247,7 @@ async function runVerify(
   sessionID = "root",
 ): Promise<VerifyOutput> {
   const result = await captured.tool.execute(input, {
-    agent: "foreman",
+    agent: "orca",
     sessionID,
     tool: captured.toolCall,
   })
@@ -255,11 +255,11 @@ async function runVerify(
 }
 
 describe("registerVerify", () => {
-  test("registers a direct tool named foreman_verify", async () => {
+  test("registers a direct tool named orca_verify", async () => {
     const { store } = makeStore(makeRun([makeOrder("W1")]))
     const tool = await captureTool(store)
 
-    expect(tool.tool.name).toBe("foreman_verify")
+    expect(tool.tool.name).toBe("orca_verify")
     expect(tool.tool.options).toEqual({ codemode: false })
     expect(tool.tool.description).toBe(VERIFY_DESCRIPTION)
     expect(tool.tool.input).toEqual({
@@ -277,7 +277,7 @@ describe("registerVerify", () => {
   })
 })
 
-describe("foreman_verify evidence", () => {
+describe("orca_verify evidence", () => {
   test("verifies a declared change when its acceptance check passes", async () => {
     const run = makeRun([makeOrder("W1")])
     const harness = makeStore(run)
@@ -506,7 +506,7 @@ describe("foreman_verify evidence", () => {
     const tool = await captureTool(harness.store)
 
     await expect(runVerify(tool, { runID: "run_other" })).rejects.toThrow(
-      "Foreman run belongs to another session.",
+      "Orca run belongs to another session.",
     )
     expect(harness.calls.update).toEqual([])
   })
@@ -745,14 +745,14 @@ describe("foreman_verify evidence", () => {
   })
 })
 
-describe("foreman_verify guards", () => {
-  test("refuses to run for any agent other than foreman", async () => {
+describe("orca_verify guards", () => {
+  test("refuses to run for any agent other than orca", async () => {
     const harness = makeStore(makeRun([makeOrder("W1")]))
     const tool = await captureTool(harness.store)
 
     await expect(
-      tool.tool.execute({}, { agent: "foreman-general", sessionID: "root" }),
-    ).rejects.toThrow("foreman_verify is only available to the Foreman agent.")
+      tool.tool.execute({}, { agent: "orca-general", sessionID: "root" }),
+    ).rejects.toThrow("orca_verify is only available to the Orca agent.")
     expect(harness.calls.get).toEqual([])
     expect(harness.calls.active).toEqual([])
     expect(harness.calls.setStage).toBe(0)
@@ -763,7 +763,7 @@ describe("foreman_verify guards", () => {
     const tool = await captureTool(harness.store)
 
     await expect(runVerify(tool)).rejects.toThrow(
-      "No active Foreman run to verify for this session.",
+      "No active Orca run to verify for this session.",
     )
     expect(harness.calls.active).toEqual(["root"])
     expect(harness.calls.update).toEqual([])
@@ -774,7 +774,7 @@ describe("foreman_verify guards", () => {
     const tool = await captureTool(harness.store)
 
     await expect(runVerify(tool, { runID: "run_missing" })).rejects.toThrow(
-      "Foreman run not found: run_missing",
+      "Orca run not found: run_missing",
     )
     expect(harness.calls.get).toEqual(["run_missing"])
     expect(harness.calls.active).toEqual([])

@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test"
-import type { DecisionView, OrderView, RunView } from "../src/foreman/types.ts"
+import type { DecisionView, OrderView, RunView } from "../src/orca/types.ts"
 
 // Bun has no Solid JSX transform (the GUI is built by vite-plugin-solid), so stub the JSX runtime
 // to load the component module and test only its pure helpers.
@@ -32,7 +32,7 @@ describe("stageLabel", () => {
 })
 
 function order(id: string, stage: OrderView["stage"]): OrderView {
-  return { id, goal: `goal ${id}`, stage, agent: "foreman-general", files: [] }
+  return { id, goal: `goal ${id}`, stage, agent: "orca-general", files: [] }
 }
 
 function decision(id: string, status: DecisionView["status"]): DecisionView {

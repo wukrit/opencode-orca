@@ -1,8 +1,8 @@
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import { Changes } from "@opencode/plugin/gui/review"
-import { Foreman } from "../rpc.ts"
-import type { DecisionView, OrderView, RunView } from "../foreman/types.ts"
+import { Orca } from "../rpc.ts"
+import type { DecisionView, OrderView, RunView } from "../orca/types.ts"
 
 /** Human labels for the ledger's stages; the panel never shows an internal stage name. */
 const stageLabels: Record<string, string> = {
@@ -112,7 +112,7 @@ export function RunPanel(props: { session: MountedSession }) {
     setLoading(true)
     try {
       // The RPC's JSON Schema output reaches the client as `unknown`; narrow at this boundary.
-      const state = (await session.server.client.rpc(Foreman).state({
+      const state = (await session.server.client.rpc(Orca).state({
         rootSessionID: session.id,
       })) as { runs?: RunView[] }
       if (seq !== requestSeq) return
@@ -142,7 +142,7 @@ export function RunPanel(props: { session: MountedSession }) {
     const client = session.server.client
     void refresh()
 
-    const unsubscribe = client.rpc(Foreman).events.on("changed", (event) => {
+    const unsubscribe = client.rpc(Orca).events.on("changed", (event) => {
       const data = event.data as { rootSessionID?: string }
       if (data?.rootSessionID === session.id) scheduleRefresh()
     })

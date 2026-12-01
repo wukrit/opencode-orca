@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test"
-import { runSummaryText, syncRunSummary } from "../src/foreman/summary.ts"
-import type { ForemanContext } from "../src/foreman/context.ts"
-import type { Decision, Order, Run, Stage } from "../src/foreman/types.ts"
+import { runSummaryText, syncRunSummary } from "../src/orca/summary.ts"
+import type { OrcaContext } from "../src/orca/context.ts"
+import type { Decision, Order, Run, Stage } from "../src/orca/types.ts"
 
 function makeOrder(stage: Stage, id = "W1"): Order {
   return {
@@ -9,7 +9,7 @@ function makeOrder(stage: Stage, id = "W1"): Order {
     goal: `goal ${id}`,
     files: [],
     acceptance: [],
-    agent: "foreman-general",
+    agent: "orca-general",
     prompt: `do ${id}`,
     stage,
     createdAt: 0,
@@ -42,15 +42,15 @@ describe("runSummaryText", () => {
       }),
     )
 
-    expect(text).toContain("Foreman run run_x: 3 orders (1 running, 1 unverified, 1 verified earlier)")
-    expect(text).toContain("Re-read the foreman skill after compaction.")
+    expect(text).toContain("Orca run run_x: 3 orders (1 running, 1 unverified, 1 verified earlier)")
+    expect(text).toContain("Re-read the orca skill after compaction.")
   })
 
   test("uses the singular for one order and handles zero", () => {
     expect(runSummaryText(makeRun({ orders: [makeOrder("verified")] }))).toContain(
-      "Foreman run run_x: 1 order (1 verified earlier)",
+      "Orca run run_x: 1 order (1 verified earlier)",
     )
-    expect(runSummaryText(makeRun())).toContain("Foreman run run_x: 0 orders")
+    expect(runSummaryText(makeRun())).toContain("Orca run run_x: 0 orders")
   })
 
   test("names failed and needs-input stages the way the user reads them", () => {
@@ -85,7 +85,7 @@ describe("runSummaryText", () => {
 
     expect(text).toContain("1 open decision: ")
     expect(text).not.toContain(question)
-    expect(text.endsWith("Re-read the foreman skill after compaction.")).toBe(true)
+    expect(text.endsWith("Re-read the orca skill after compaction.")).toBe(true)
     expect(text.length).toBeLessThanOrEqual(240)
 
     const asked = text.slice(text.indexOf("1 open decision: ") + "1 open decision: ".length, text.indexOf(". Re-read"))
@@ -111,7 +111,7 @@ describe("runSummaryText", () => {
     expect(text).toContain("issue: bun test")
     expect(text).not.toContain("bunx tsc")
     expect(text.indexOf("issue:")).toBeGreaterThan(text.indexOf("1 failed"))
-    expect(text.endsWith("Re-read the foreman skill after compaction.")).toBe(true)
+    expect(text.endsWith("Re-read the orca skill after compaction.")).toBe(true)
   })
 
   test("falls back to the first verification reason", () => {
@@ -176,7 +176,7 @@ describe("runSummaryText", () => {
     expect(text).toContain("issue: ")
     expect(text).not.toContain("x".repeat(120))
     expect(text.length).toBeLessThanOrEqual(240)
-    expect(text.endsWith("Re-read the foreman skill after compaction.")).toBe(true)
+    expect(text.endsWith("Re-read the orca skill after compaction.")).toBe(true)
   })
 
   test("counts distinct unattributed paths across orders", () => {
@@ -228,7 +228,7 @@ function sleep(ms: number): Promise<void> {
 function recordingContext(
   calls: EntryInput[],
   put?: (input: EntryInput) => Promise<void>,
-): ForemanContext {
+): OrcaContext {
   return {
     session: {
       instructions: {
@@ -241,7 +241,7 @@ function recordingContext(
         },
       },
     },
-  } as unknown as ForemanContext
+  } as unknown as OrcaContext
 }
 
 describe("syncRunSummary", () => {
@@ -253,7 +253,7 @@ describe("syncRunSummary", () => {
     await syncRunSummary(ctx, run)
 
     expect(calls).toEqual([
-      { sessionID: "root_session", key: "foreman.run.run_x", value: runSummaryText(run) },
+      { sessionID: "root_session", key: "orca.run.run_x", value: runSummaryText(run) },
     ])
     expect(calls[0]!.key).toContain(run.id)
   })
@@ -278,8 +278,8 @@ describe("syncRunSummary", () => {
     await syncRunSummary(ctx, second)
 
     expect(calls.map((call) => call.key)).toEqual([
-      "foreman.run.run_keys_a",
-      "foreman.run.run_keys_b",
+      "orca.run.run_keys_a",
+      "orca.run.run_keys_b",
     ])
     expect(calls.map((call) => call.value)).toEqual([
       runSummaryText(first),
@@ -388,7 +388,7 @@ describe("syncRunSummary", () => {
     try {
       await expect(syncRunSummary(ctx, first)).resolves.toBeUndefined()
       expect(error).toHaveBeenCalled()
-      expect(String(error.mock.calls[0]?.[0])).toContain("foreman")
+      expect(String(error.mock.calls[0]?.[0])).toContain("orca")
 
       await expect(syncRunSummary(ctx, second)).resolves.toBeUndefined()
       expect(attempts).toBe(2)

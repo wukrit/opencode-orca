@@ -1,5 +1,5 @@
 /**
- * Shared contracts for the Foreman plugin. Pure data: no OpenCode or Effect imports,
+ * Shared contracts for the Orca plugin. Pure data: no OpenCode or Effect imports,
  * so the ledger, tools, RPC and tests can depend on the same shapes.
  */
 
@@ -213,18 +213,18 @@ export interface VerifyOutput {
   checks: CheckResult[]
 }
 
-export interface ForemanOptions {
+export interface OrcaOptions {
   /** Hard cap on orders per dispatch. Default 8. */
   maxOrders?: number
   /** Commands used when an order declares no acceptance checks. */
   defaultChecks?: string[]
-  /** Agent used when an order omits one. Default "foreman-general". */
+  /** Agent used when an order omits one. Default "orca-general". */
   defaultAgent?: string
-  /** Read-only reviewer agent. Default "foreman-reviewer". */
+  /** Read-only reviewer agent. Default "orca-reviewer". */
   reviewerAgent?: string
-  /** Enable the exact-prefix `/foreman <task>` prompt entry (mobile fallback). */
+  /** Enable the exact-prefix `/orca <task>` prompt entry (mobile fallback). */
   mobilePrefixEntry?: boolean
-  /** Enable the optional `/foreman` command. */
+  /** Enable the optional `/orca` command. */
   command?: boolean
 }
 

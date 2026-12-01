@@ -1,11 +1,11 @@
 /**
- * Durable run ledger for Foreman.
+ * Durable run ledger for Orca.
  *
  * Storage layout (all values are plain JSON):
- *   foreman/run/<runID>              the full Run
- *   foreman/active/<rootSessionID>   the run ID currently shown for that root
- *   foreman/index/<rootSessionID>    run IDs, newest first
- *   foreman/child/<childSessionID>   { runID, orderID } that owns the child
+ *   orca/run/<runID>              the full Run
+ *   orca/active/<rootSessionID>   the run ID currently shown for that root
+ *   orca/index/<rootSessionID>    run IDs, newest first
+ *   orca/child/<childSessionID>   { runID, orderID } that owns the child
  *
  * Writes are serialized per run so two concurrent tool calls cannot lose an
  * update, and create/index/prune are serialized per root so two concurrent
@@ -24,10 +24,10 @@ import type {
   StorageLike,
 } from "./types.ts"
 
-const RUN_PREFIX = "foreman/run/"
-const ACTIVE_PREFIX = "foreman/active/"
-const INDEX_PREFIX = "foreman/index/"
-const CHILD_PREFIX = "foreman/child/"
+const RUN_PREFIX = "orca/run/"
+const ACTIVE_PREFIX = "orca/active/"
+const INDEX_PREFIX = "orca/index/"
+const CHILD_PREFIX = "orca/child/"
 
 const MAX_RETAINED_RUNS = 10
 let warnedNoScan = false
@@ -195,7 +195,7 @@ export class StorageLedger implements LedgerStore {
     if (typeof this.storage.scan !== "function") {
       if (!warnedNoScan) {
         warnedNoScan = true
-        console.warn("[foreman] storage.scan is unavailable; startup reconciliation is disabled")
+        console.warn("[orca] storage.scan is unavailable; startup reconciliation is disabled")
       }
       return []
     }
@@ -407,7 +407,7 @@ export class StorageLedger implements LedgerStore {
   }
 
   /**
-   * Keep `foreman/child/<id>` in step with a run write. Runs inside the per-run
+   * Keep `orca/child/<id>` in step with a run write. Runs inside the per-run
    * queue, so a rename cannot interleave with another order binding.
    */
   private async syncChildIndex(previous: Run, next: Run): Promise<void> {
@@ -497,7 +497,7 @@ export class StorageLedger implements LedgerStore {
     try {
       this.onChange(run)
     } catch (error) {
-      console.error("[foreman] ledger onChange failed", error)
+      console.error("[orca] ledger onChange failed", error)
     }
   }
 }

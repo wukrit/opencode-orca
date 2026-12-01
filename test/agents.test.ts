@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { registerAgents, registerSkill } from "../src/foreman/agents.ts"
-import type { ForemanContext } from "../src/foreman/context.ts"
-import type { ForemanOptions } from "../src/foreman/types.ts"
+import { registerAgents, registerSkill } from "../src/orca/agents.ts"
+import type { OrcaContext } from "../src/orca/context.ts"
+import type { OrcaOptions } from "../src/orca/types.ts"
 
 type Effect = "allow" | "deny" | "ask"
 
@@ -87,7 +87,7 @@ function makeContext() {
   }
 
   return {
-    ctx: ctx as unknown as ForemanContext,
+    ctx: ctx as unknown as OrcaContext,
     apply() {
       for (const callback of agentTransforms) callback(agentEditor)
       for (const callback of skillTransforms) callback(skillEditor)
@@ -97,15 +97,15 @@ function makeContext() {
   }
 }
 
-const ROSTER_IDS = ["foreman-builder", "foreman-general", "foreman-reviewer", "foreman-researcher"]
+const ROSTER_IDS = ["orca-builder", "orca-general", "orca-reviewer", "orca-researcher"]
 
-const BASE_FOREMAN_PERMISSIONS: Permission[] = [
+const BASE_ORCA_PERMISSIONS: Permission[] = [
   { action: "question", resource: "*", effect: "allow" },
   { action: "edit", resource: "*", effect: "deny" },
   { action: "subagent", resource: "*", effect: "deny" },
-  { action: "subagent", resource: "foreman-*", effect: "allow" },
+  { action: "subagent", resource: "orca-*", effect: "allow" },
   { action: "shell", resource: "*", effect: "allow" },
-  { action: "skill", resource: "foreman", effect: "allow" },
+  { action: "skill", resource: "orca", effect: "allow" },
 ]
 
 const READ_ONLY_SENTENCE =
@@ -116,39 +116,39 @@ function find(permissions: Permission[], action: string, resource: string): Perm
 }
 
 describe("registerAgents", () => {
-  test("registers foreman as a visible primary agent with the mode doctrine", async () => {
+  test("registers orca as a visible primary agent with the mode doctrine", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {})
     env.apply()
 
-    const foreman = env.agents.get("foreman")
-    expect(foreman).toBeDefined()
-    if (!foreman) return
+    const orca = env.agents.get("orca")
+    expect(orca).toBeDefined()
+    if (!orca) return
 
-    expect(foreman.name).toBe("Foreman")
-    expect(foreman.description).toBe("Orchestrator mode — plans, delegates, and verifies work")
-    expect(foreman.mode).toBe("primary")
-    expect(foreman.hidden).toBe(false)
+    expect(orca.name).toBe("Orca")
+    expect(orca.description).toBe("Orchestrator mode — plans, delegates, and verifies work")
+    expect(orca.mode).toBe("primary")
+    expect(orca.hidden).toBe(false)
 
-    const instructions = foreman.instructions
+    const instructions = orca.instructions
     expect(typeof instructions).toBe("object")
     if (typeof instructions === "object") {
-      expect(instructions.selected).toContain("You are the Foreman agent.")
-      expect(instructions.selected).toContain("foreman_dispatch")
-      expect(instructions.selected).toContain("foreman_verify")
+      expect(instructions.selected).toContain("You are the Orca agent.")
+      expect(instructions.selected).toContain("orca_dispatch")
+      expect(instructions.selected).toContain("orca_verify")
       expect(instructions.selected).toContain("plain chat")
       expect(instructions.selected).toContain(
-        "Load the `foreman` skill with the skill tool when you need the full doctrine.",
+        "Load the `orca` skill with the skill tool when you need the full doctrine.",
       )
-      expect(instructions.unselected).toContain("no longer the Foreman agent")
+      expect(instructions.unselected).toContain("no longer the Orca agent")
       expect(instructions.unselected).toContain("Do not dispatch new work")
     }
 
     // Core prompt stays intact; the session model is inherited.
-    expect(foreman.system).toBeUndefined()
-    expect(foreman.model).toBeUndefined()
+    expect(orca.system).toBeUndefined()
+    expect(orca.model).toBeUndefined()
 
-    expect(foreman.permissions).toEqual(BASE_FOREMAN_PERMISSIONS)
+    expect(orca.permissions).toEqual(BASE_ORCA_PERMISSIONS)
   })
 
   test("registers the four roster agents as hidden subagents with the worker contract", async () => {
@@ -156,7 +156,7 @@ describe("registerAgents", () => {
     await registerAgents(env.ctx, {})
     env.apply()
 
-    expect([...env.agents.keys()].sort()).toEqual([...ROSTER_IDS, "foreman"].sort())
+    expect([...env.agents.keys()].sort()).toEqual([...ROSTER_IDS, "orca"].sort())
 
     for (const id of ROSTER_IDS) {
       const agent = env.agents.get(id)
@@ -167,7 +167,7 @@ describe("registerAgents", () => {
       expect(agent.hidden).toBe(true)
       expect(typeof agent.instructions).toBe("string")
       if (typeof agent.instructions === "string") {
-        expect(agent.instructions).toContain("You are a Foreman worker.")
+        expect(agent.instructions).toContain("You are a Orca worker.")
         expect(agent.instructions).toContain("status: done|blocked|needs-decision|needs-info|needs-review")
       }
 
@@ -184,9 +184,9 @@ describe("registerAgents", () => {
         resource: "*",
         effect: "deny",
       })
-      expect(find(agent.permissions, "skill", "foreman")).toEqual({
+      expect(find(agent.permissions, "skill", "orca")).toEqual({
         action: "skill",
-        resource: "foreman",
+        resource: "orca",
         effect: "deny",
       })
     }
@@ -197,7 +197,7 @@ describe("registerAgents", () => {
     await registerAgents(env.ctx, {})
     env.apply()
 
-    for (const id of ["foreman-reviewer", "foreman-researcher"]) {
+    for (const id of ["orca-reviewer", "orca-researcher"]) {
       const agent = env.agents.get(id)
       expect(agent).toBeDefined()
       if (!agent) continue
@@ -213,14 +213,14 @@ describe("registerAgents", () => {
     }
 
     // Writers are not deny-all: their edit tools stay available.
-    for (const id of ["foreman-builder", "foreman-general"]) {
+    for (const id of ["orca-builder", "orca-general"]) {
       const agent = env.agents.get(id)
       expect(agent).toBeDefined()
       if (!agent) continue
       expect(agent.permissions).toEqual([
         { action: "subagent", resource: "*", effect: "deny" },
         { action: "question", resource: "*", effect: "deny" },
-        { action: "skill", resource: "foreman", effect: "deny" },
+        { action: "skill", resource: "orca", effect: "deny" },
       ])
     }
   })
@@ -230,26 +230,26 @@ describe("registerAgents", () => {
     await registerAgents(env.ctx, {})
     env.apply()
 
-    for (const id of ["foreman-reviewer", "foreman-researcher"]) {
+    for (const id of ["orca-reviewer", "orca-researcher"]) {
       const instructions = env.agents.get(id)?.instructions
       expect(typeof instructions).toBe("string")
       if (typeof instructions !== "string") continue
       expect(instructions).toContain(READ_ONLY_SENTENCE)
-      expect(instructions).toContain("You are a Foreman worker.")
+      expect(instructions).toContain("You are a Orca worker.")
     }
 
-    for (const id of ["foreman-builder", "foreman-general"]) {
+    for (const id of ["orca-builder", "orca-general"]) {
       const instructions = env.agents.get(id)?.instructions
       expect(typeof instructions).toBe("string")
       if (typeof instructions !== "string") continue
       expect(instructions).not.toContain(READ_ONLY_SENTENCE)
-      expect(instructions).toContain("You are a Foreman worker.")
+      expect(instructions).toContain("You are a Orca worker.")
     }
   })
 
   test("registers custom defaultAgent and reviewerAgent ids without rewriting natives", async () => {
     const env = makeContext()
-    const options: ForemanOptions = {
+    const options: OrcaOptions = {
       defaultAgent: "acme-general",
       reviewerAgent: "acme-reviewer",
     }
@@ -261,7 +261,7 @@ describe("registerAgents", () => {
     expect(env.agents.get("acme-general")?.permissions).toEqual([
       { action: "subagent", resource: "*", effect: "deny" },
       { action: "question", resource: "*", effect: "deny" },
-      { action: "skill", resource: "foreman", effect: "deny" },
+      { action: "skill", resource: "orca", effect: "deny" },
     ])
     expect(env.agents.get("acme-reviewer")?.permissions[0]).toEqual({
       action: "*",
@@ -272,7 +272,7 @@ describe("registerAgents", () => {
     for (const id of ROSTER_IDS) expect(env.agents.has(id)).toBe(true)
   })
 
-  test("grants the Foreman agent exact subagent access to custom roster ids", async () => {
+  test("grants the Orca agent exact subagent access to custom roster ids", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {
       defaultAgent: "acme-general",
@@ -280,13 +280,13 @@ describe("registerAgents", () => {
     })
     env.apply()
 
-    const permissions = env.agents.get("foreman")?.permissions ?? []
+    const permissions = env.agents.get("orca")?.permissions ?? []
     const wildcardIndex = permissions.findIndex(
-      (permission) => permission.action === "subagent" && permission.resource === "foreman-*",
+      (permission) => permission.action === "subagent" && permission.resource === "orca-*",
     )
     expect(wildcardIndex).toBeGreaterThanOrEqual(0)
 
-    // Exact grants follow the existing foreman-* allow, one per custom id.
+    // Exact grants follow the existing orca-* allow, one per custom id.
     expect(permissions[wildcardIndex + 1]).toEqual({
       action: "subagent",
       resource: "acme-general",
@@ -305,7 +305,7 @@ describe("registerAgents", () => {
       reviewerAgent: "acme-general",
     })
     shared.apply()
-    const sharedPermissions = shared.agents.get("foreman")?.permissions ?? []
+    const sharedPermissions = shared.agents.get("orca")?.permissions ?? []
     expect(
       sharedPermissions.filter(
         (permission) => permission.action === "subagent" && permission.resource === "acme-general",
@@ -316,21 +316,21 @@ describe("registerAgents", () => {
   test("does not duplicate grants for canonical defaultAgent and reviewerAgent ids", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {
-      defaultAgent: "foreman-general",
-      reviewerAgent: "foreman-reviewer",
+      defaultAgent: "orca-general",
+      reviewerAgent: "orca-reviewer",
     })
     env.apply()
 
-    const permissions = env.agents.get("foreman")?.permissions ?? []
-    expect(permissions).toEqual(BASE_FOREMAN_PERMISSIONS)
-    for (const id of ["foreman-general", "foreman-reviewer"]) {
+    const permissions = env.agents.get("orca")?.permissions ?? []
+    expect(permissions).toEqual(BASE_ORCA_PERMISSIONS)
+    for (const id of ["orca-general", "orca-reviewer"]) {
       expect(permissions.some((permission) => permission.resource === id)).toBe(false)
     }
   })
 })
 
 describe("registerSkill", () => {
-  test("registers the foreman skill with its bundled content", async () => {
+  test("registers the orca skill with its bundled content", async () => {
     const env = makeContext()
     await registerSkill(env.ctx, {})
     env.apply()
@@ -340,11 +340,11 @@ describe("registerSkill", () => {
     expect(skill).toBeDefined()
     if (!skill) return
 
-    expect(skill.id).toBe("foreman")
-    expect(skill.name).toBe("Foreman")
+    expect(skill.id).toBe("orca")
+    expect(skill.name).toBe("Orca")
     expect(skill.description).toBe("Orchestrator mode: plan, delegate, verify, and report")
     expect(skill.autoinvoke).toBe(false)
-    expect(skill.content).toContain("Foreman")
+    expect(skill.content).toContain("Orca")
     expect(skill.path.startsWith("/")).toBe(true)
   })
 })

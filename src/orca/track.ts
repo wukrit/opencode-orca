@@ -8,7 +8,7 @@
  * the child's `parentID`.
  */
 
-import type { ForemanContext } from "./context.ts"
+import type { OrcaContext } from "./context.ts"
 import type { Run, Stage } from "./types.ts"
 import type { LedgerStore } from "./types.ts"
 
@@ -248,7 +248,7 @@ function lastAssistantText(messages: readonly any[] | undefined): string | undef
  * Returns the number of open orders with a bound child that were examined.
  */
 export async function reconcileRuns(
-  ctx: ForemanContext,
+  ctx: OrcaContext,
   store: LedgerStore,
 ): Promise<number> {
   const runs = await store.listOpen()
@@ -311,7 +311,7 @@ export async function reconcileRuns(
           await applyReport(store, run.id, order.id, text)
         }
       } catch (error) {
-        console.error("[foreman] failed to reconcile order", run.id, order.id, error)
+        console.error("[orca] failed to reconcile order", run.id, order.id, error)
       }
     }
   }
@@ -335,13 +335,13 @@ export const TRACKED_EVENT_TYPES = [
  * Returns an unsubscribe function that aborts the subscription. Never polls.
  */
 export async function trackSessions(
-  ctx: ForemanContext,
+  ctx: OrcaContext,
   store: LedgerStore,
 ): Promise<() => void> {
   const controller = new AbortController()
 
   void reconcileRuns(ctx, store).catch((error) => {
-    console.error("[foreman] startup reconciliation failed", error)
+    console.error("[orca] startup reconciliation failed", error)
   })
 
   const handle = async (event: any): Promise<void> => {
@@ -440,12 +440,12 @@ export async function trackSessions(
         try {
           await handle(event)
         } catch (error) {
-          console.error("[foreman] failed to apply session event", error)
+          console.error("[orca] failed to apply session event", error)
         }
       }
     } catch (error) {
       if (!controller.signal.aborted) {
-        console.error("[foreman] session event subscription ended", error)
+        console.error("[orca] session event subscription ended", error)
       }
     }
   }

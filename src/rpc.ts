@@ -1,5 +1,5 @@
 import { Rpc } from "@opencode/plugin/rpc"
-import type { RunView } from "./foreman/types.ts"
+import type { RunView } from "./orca/types.ts"
 
 export const checkResultSchema = {
   type: "object",
@@ -68,8 +68,8 @@ export const runViewSchema = {
   additionalProperties: false,
 } as const
 
-export const Foreman = Rpc.define({
-  id: "foreman",
+export const Orca = Rpc.define({
+  id: "orca",
   methods: {
     state: {
       input: {
@@ -102,4 +102,4 @@ export const Foreman = Rpc.define({
   },
 })
 
-export type ForemanRunView = RunView
+export type OrcaRunView = RunView

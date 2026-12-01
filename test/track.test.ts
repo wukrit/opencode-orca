@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { ForemanContext } from "../src/foreman/context.ts"
+import type { OrcaContext } from "../src/orca/context.ts"
 import {
   applySubagentReport,
   backgroundResultState,
@@ -8,8 +8,8 @@ import {
   stripBackgroundWrapper,
   subagentReportPatch,
   trackSessions,
-} from "../src/foreman/track.ts"
-import type { LedgerStore, Order, Run, Stage } from "../src/foreman/types.ts"
+} from "../src/orca/track.ts"
+import type { LedgerStore, Order, Run, Stage } from "../src/orca/types.ts"
 
 function order(id: string, childSessionID?: string): Order {
   const result: Order = {
@@ -17,7 +17,7 @@ function order(id: string, childSessionID?: string): Order {
     goal: `Goal ${id}`,
     files: [],
     acceptance: [],
-    agent: "foreman-general",
+    agent: "orca-general",
     prompt: `Do ${id}`,
     stage: "running",
     createdAt: 1,
@@ -158,7 +158,7 @@ function makeFeed() {
   }
 }
 
-function trackerContext(feed: ReturnType<typeof makeFeed>): ForemanContext {
+function trackerContext(feed: ReturnType<typeof makeFeed>): OrcaContext {
   return {
     event: {
       subscribe: (options: any) => {
@@ -170,19 +170,19 @@ function trackerContext(feed: ReturnType<typeof makeFeed>): ForemanContext {
       get: async () => undefined,
       context: async () => [],
     },
-  } as unknown as ForemanContext
+  } as unknown as OrcaContext
 }
 
 function reconcileContext(
   sessions: Record<string, any>,
   contexts: Record<string, any[]> = {},
-): ForemanContext {
+): OrcaContext {
   return {
     session: {
       get: async ({ sessionID }: any) => sessions[sessionID],
       context: async ({ sessionID }: any) => contexts[sessionID] ?? [],
     },
-  } as unknown as ForemanContext
+  } as unknown as OrcaContext
 }
 
 function synthetic(

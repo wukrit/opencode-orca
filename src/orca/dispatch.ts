@@ -1,12 +1,12 @@
 /**
- * `foreman_dispatch`: turn validated orders into a persisted run and spawn one native
+ * `orca_dispatch`: turn validated orders into a persisted run and spawn one native
  * `subagent` child per order. The pure pieces (`makeBaseline`, `validateDispatch`) stay
  * free of OpenCode imports so they can be unit-tested without a server.
  */
 
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
-import type { ForemanContext } from "./context.ts"
+import type { OrcaContext } from "./context.ts"
 import { flushPendingReports } from "./track.ts"
 import { orderId } from "./types.ts"
 import type {
@@ -15,7 +15,7 @@ import type {
   DispatchInput,
   DispatchOrderInput,
   DispatchOutput,
-  ForemanOptions,
+  OrcaOptions,
   LedgerStore,
   Order,
 } from "./types.ts"
@@ -35,17 +35,17 @@ interface DiffEntry {
   status: string
 }
 
-const TOOL_NAME = "foreman_dispatch"
-const DEFAULT_AGENT = "foreman-general"
+const TOOL_NAME = "orca_dispatch"
+const DEFAULT_AGENT = "orca-general"
 const DEFAULT_MAX_ORDERS = 8
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
 const DISPATCH_DESCRIPTION = [
-  "Dispatch work to Foreman subagents. Each order runs in its own child session, in parallel.",
+  "Dispatch work to Orca subagents. Each order runs in its own child session, in parallel.",
   "Write orders must declare disjoint files; an order with no files is read-only, may overlap,",
-  "and must use a read-only agent (foreman-reviewer or foreman-researcher).",
-  "Roster agents: foreman-builder (small mechanical edits), foreman-general (multi-step work and tests),",
-  "foreman-reviewer (read-only review), foreman-researcher (long investigation).",
+  "and must use a read-only agent (orca-reviewer or orca-researcher).",
+  "Roster agents: orca-builder (small mechanical edits), orca-general (multi-step work and tests),",
+  "orca-reviewer (read-only review), orca-researcher (long investigation).",
   "Returns the run id and the per-order stage once every child has been spawned.",
 ].join(" ")
 
@@ -217,19 +217,19 @@ function normalizeStringList(value: unknown, label: string, errors: string[]): s
 }
 
 /**
- * Validate and normalize a `foreman_dispatch` payload. Pure: no clock beyond `Date.now()`
+ * Validate and normalize a `orca_dispatch` payload. Pure: no clock beyond `Date.now()`
  * for `createdAt`, and no I/O. On any error the orders are dropped, so a caller that
  * ignores the error list cannot dispatch a half-valid plan.
  */
 export function validateDispatch(
   input: DispatchInput,
-  options: ForemanOptions,
+  options: OrcaOptions,
 ): { orders: Order[]; errors: string[] } {
   const errors: string[] = []
   const rawOrders: readonly DispatchOrderInput[] = Array.isArray(input?.orders) ? input.orders : []
 
   if (rawOrders.length === 0) {
-    return { orders: [], errors: ["Foreman dispatch needs at least one order."] }
+    return { orders: [], errors: ["Orca dispatch needs at least one order."] }
   }
 
   const maxOrders = options.maxOrders ?? DEFAULT_MAX_ORDERS
@@ -244,8 +244,8 @@ export function validateDispatch(
   }
 
   const defaultAgent = normalizeText(options.defaultAgent) ?? DEFAULT_AGENT
-  const reviewerAgent = normalizeText(options.reviewerAgent) ?? "foreman-reviewer"
-  const readOnlyAgents = new Set(["foreman-reviewer", "foreman-researcher", reviewerAgent])
+  const reviewerAgent = normalizeText(options.reviewerAgent) ?? "orca-reviewer"
+  const readOnlyAgents = new Set(["orca-reviewer", "orca-researcher", reviewerAgent])
   const createdAt = Date.now()
   const usedIds = new Set<string>()
   const orders: Order[] = []
@@ -376,13 +376,13 @@ export function childSessionIDFrom(result: unknown): string | undefined {
 }
 
 /**
- * Register the `foreman_dispatch` tool. It is direct-only (`codemode: false`) because it
+ * Register the `orca_dispatch` tool. It is direct-only (`codemode: false`) because it
  * has side effects: a run is created and children are spawned.
  */
 export async function registerDispatch(
-  ctx: ForemanContext,
+  ctx: OrcaContext,
   store: LedgerStore,
-  options: ForemanOptions,
+  options: OrcaOptions,
 ): Promise<void> {
   await ctx.tool.transform((editor) => {
     editor.add({
@@ -392,18 +392,18 @@ export async function registerDispatch(
       output: dispatchOutputSchema as any,
       options: { codemode: false },
       execute: async (raw, context) => {
-        if (String(context.agent) !== "foreman") {
-          throw new Error("foreman_dispatch is only available to the Foreman agent.")
+        if (String(context.agent) !== "orca") {
+          throw new Error("orca_dispatch is only available to the Orca agent.")
         }
 
         const { orders, errors } = validateDispatch((raw ?? {}) as DispatchInput, options)
         if (errors.length > 0) {
-          throw new Error(`foreman_dispatch rejected:\n${errors.join("\n")}`)
+          throw new Error(`orca_dispatch rejected:\n${errors.join("\n")}`)
         }
 
         const root = await ctx.session.get({ sessionID: context.sessionID })
         if (root?.parentID) {
-          throw new Error("foreman_dispatch is only available to the Foreman agent.")
+          throw new Error("orca_dispatch is only available to the Orca agent.")
         }
 
         const status = await ctx.vcs.status()
@@ -443,7 +443,7 @@ export async function registerDispatch(
               try {
                 await flushPendingReports(childSessionID, store)
               } catch (error) {
-                console.warn("[foreman] failed to flush pending reports", error)
+                console.warn("[orca] failed to flush pending reports", error)
               }
             } catch (error) {
               await store.setStage(run.id, order.id, "failed", {

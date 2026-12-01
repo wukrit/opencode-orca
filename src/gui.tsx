@@ -6,7 +6,7 @@ export default Plugin.define({
     en: {
       "panel.title": "Run",
       "menu.open": "Open run",
-      empty: "No Foreman run for this session.",
+      empty: "No Orca run for this session.",
       orders: "Orders",
       decisions: "Needs input",
       unattributed: "Unattributed changes",
@@ -55,7 +55,7 @@ export default Plugin.define({
       run() {
         const session = ctx.sessions.current()
         if (!session) return
-        ctx.layout.open("foreman:run", session)
+        ctx.layout.open("orca:run", session)
       },
     })
   },

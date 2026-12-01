@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { toView } from "../src/foreman/types.ts"
-import type { Run } from "../src/foreman/types.ts"
+import { toView } from "../src/orca/types.ts"
+import type { Run } from "../src/orca/types.ts"
 
 function verifiedRun(fingerprint = "old"): Run {
   return {
@@ -15,7 +15,7 @@ function verifiedRun(fingerprint = "old"): Run {
         goal: "change a",
         files: ["src/a.ts"],
         acceptance: ["bun test"],
-        agent: "foreman-general",
+        agent: "orca-general",
         prompt: "do it",
         stage: "verified",
         createdAt: 1,

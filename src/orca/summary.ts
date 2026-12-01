@@ -11,11 +11,11 @@
  * honesty about unverified work.
  */
 
-import type { ForemanContext } from "./context.ts"
+import type { OrcaContext } from "./context.ts"
 import type { Run, Stage } from "./types.ts"
 
 /** The line that tells the model what to do after a compaction. */
-const TAIL = "Re-read the foreman skill after compaction."
+const TAIL = "Re-read the orca skill after compaction."
 
 /** Practical ceiling for a spoken summary. */
 const MAX_LENGTH = 240
@@ -90,7 +90,7 @@ function firstIssue(run: Run): string | undefined {
 }
 
 function summaryBody(run: Run, questionMax: number, issueMax = ISSUE_MAX): string {
-  const clauses = [`Foreman run ${run.id}: ${ordersText(run)}`]
+  const clauses = [`Orca run ${run.id}: ${ordersText(run)}`]
 
   const issue = firstIssue(run)
   if (issue) clauses.push(`issue: ${truncate(issue, issueMax)}`)
@@ -109,7 +109,7 @@ function summaryBody(run: Run, questionMax: number, issueMax = ISSUE_MAX): strin
   // A compaction summary is historical: verification can be invalidated by later edits
   // without a ledger event. Never tell the model the current tree is verified.
   if (run.orders.some((order) => order.stage === "verified")) {
-    clauses.push("verdicts are from the last check; call foreman_verify again")
+    clauses.push("verdicts are from the last check; call orca_verify again")
   }
 
   return clauses.join("; ")
@@ -163,7 +163,7 @@ const queues = new Map<string, Promise<void>>()
  * never break the write that triggered it. Writes are debounced per run (a
  * stale revision is dropped) and serialized per root (two runs never race).
  */
-export async function syncRunSummary(ctx: ForemanContext, run: Run): Promise<void> {
+export async function syncRunSummary(ctx: OrcaContext, run: Run): Promise<void> {
   const seen = latestRevision.get(run.id)
   if (seen !== undefined && run.revision < seen) return
   latestRevision.set(run.id, run.revision)
@@ -175,11 +175,11 @@ export async function syncRunSummary(ctx: ForemanContext, run: Run): Promise<voi
     try {
       await ctx.session.instructions.entry.put({
         sessionID: run.rootSessionID,
-        key: `foreman.run.${run.id}`,
+        key: `orca.run.${run.id}`,
         value: runSummaryText(run),
       })
     } catch (error) {
-      console.error("foreman: failed to update the run summary", error)
+      console.error("orca: failed to update the run summary", error)
     }
   }
 

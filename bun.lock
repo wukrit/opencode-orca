@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "opencode-foreman",
+      "name": "opencode-orca",
       "dependencies": {
         "@opencode/plugin": "2.4.3",
         "effect": "4.1.0",

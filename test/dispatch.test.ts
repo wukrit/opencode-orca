@@ -6,23 +6,23 @@ import {
   makeBaseline,
   registerDispatch,
   validateDispatch,
-} from "../src/foreman/dispatch.ts"
-import type { ForemanContext } from "../src/foreman/context.ts"
+} from "../src/orca/dispatch.ts"
+import type { OrcaContext } from "../src/orca/context.ts"
 import type {
   CreateRunInput,
   DispatchInput,
-  ForemanOptions,
+  OrcaOptions,
   LedgerStore,
   Order,
   Run,
   Stage,
-} from "../src/foreman/types.ts"
+} from "../src/orca/types.ts"
 
 function diffEntry(file: string, patch = `@@ ${file} @@`) {
   return { file, patch, additions: 1, deletions: 0, status: "modified" }
 }
 
-function dispatch(orders: DispatchInput["orders"], options: ForemanOptions = {}) {
+function dispatch(orders: DispatchInput["orders"], options: OrcaOptions = {}) {
   return validateDispatch({ orders }, options)
 }
 
@@ -267,21 +267,21 @@ describe("validateDispatch", () => {
     expect(errors.join("\n")).toContain("goal must be a non-empty string")
   })
 
-  test("defaults the agent to foreman-general", () => {
+  test("defaults the agent to orca-general", () => {
     const { orders, errors } = dispatch([
       { goal: "g", prompt: "p", files: ["src/a.ts"] },
     ])
 
     expect(errors).toEqual([])
-    expect(orders[0]!.agent).toBe("foreman-general")
+    expect(orders[0]!.agent).toBe("orca-general")
   })
 
   test("honours a configured default agent", () => {
     const { orders } = dispatch([{ goal: "g", prompt: "p", files: ["src/a.ts"] }], {
-      defaultAgent: "foreman-builder",
+      defaultAgent: "orca-builder",
     })
 
-    expect(orders[0]!.agent).toBe("foreman-builder")
+    expect(orders[0]!.agent).toBe("orca-builder")
   })
 
   test("rejects empty or invalid agents", () => {
@@ -298,11 +298,11 @@ describe("validateDispatch", () => {
 
   test("keeps an explicit roster agent", () => {
     const { orders, errors } = dispatch([
-      { goal: "g", prompt: "p", agent: "foreman-reviewer" },
+      { goal: "g", prompt: "p", agent: "orca-reviewer" },
     ])
 
     expect(errors).toEqual([])
-    expect(orders[0]!.agent).toBe("foreman-reviewer")
+    expect(orders[0]!.agent).toBe("orca-reviewer")
   })
 
   test("passes an optional model through", () => {
@@ -424,8 +424,8 @@ describe("validateDispatch", () => {
 
   test("rejects a path prefix overlap between writers", () => {
     const { orders, errors } = dispatch([
-      { goal: "a", prompt: "pa", files: ["src/foreman"] },
-      { goal: "b", prompt: "pb", files: ["src/foreman/dispatch.ts"] },
+      { goal: "a", prompt: "pa", files: ["src/orca"] },
+      { goal: "b", prompt: "pb", files: ["src/orca/dispatch.ts"] },
     ])
 
     expect(orders).toEqual([])
@@ -445,7 +445,7 @@ describe("validateDispatch", () => {
   test("allows a read-only order to overlap a writer", () => {
     const { orders, errors } = dispatch([
       { goal: "write", prompt: "pw", files: ["src/a.ts"] },
-      { goal: "review", prompt: "pr", agent: "foreman-reviewer" },
+      { goal: "review", prompt: "pr", agent: "orca-reviewer" },
     ])
 
     expect(errors).toEqual([])
@@ -455,7 +455,7 @@ describe("validateDispatch", () => {
 
   test("allows a read-only order listed first", () => {
     const { orders, errors } = dispatch([
-      { goal: "review", prompt: "pr", files: [], agent: "foreman-reviewer" },
+      { goal: "review", prompt: "pr", files: [], agent: "orca-reviewer" },
       { goal: "write", prompt: "pw", files: ["src/a.ts"] },
     ])
 
@@ -474,7 +474,7 @@ describe("validateDispatch", () => {
 
   test("rejects an empty-files order on a non-read-only agent", () => {
     const { orders, errors } = dispatch([
-      { goal: "g", prompt: "p", files: [], agent: "foreman-builder" },
+      { goal: "g", prompt: "p", files: [], agent: "orca-builder" },
     ])
 
     expect(orders).toEqual([])
@@ -483,8 +483,8 @@ describe("validateDispatch", () => {
 
   test("allows empty-files reviewer and researcher orders", () => {
     const { orders, errors } = dispatch([
-      { goal: "review", prompt: "pr", files: [], agent: "foreman-reviewer" },
-      { goal: "research", prompt: "pr", files: [], agent: "foreman-researcher" },
+      { goal: "review", prompt: "pr", files: [], agent: "orca-reviewer" },
+      { goal: "research", prompt: "pr", files: [], agent: "orca-researcher" },
     ])
 
     expect(errors).toEqual([])
@@ -543,14 +543,14 @@ describe("registerDispatch guards", () => {
           return { dispose: async () => {} }
         },
       },
-    } as unknown as ForemanContext
+    } as unknown as OrcaContext
 
     await registerDispatch(ctx, {} as LedgerStore, {})
-    if (!tool) throw new Error("foreman_dispatch was not registered")
+    if (!tool) throw new Error("orca_dispatch was not registered")
     return tool
   }
 
-  test("registers a direct tool named foreman_dispatch", async () => {
+  test("registers a direct tool named orca_dispatch", async () => {
     let added: any
     const ctx = {
       tool: {
@@ -559,29 +559,29 @@ describe("registerDispatch guards", () => {
           return { dispose: async () => {} }
         },
       },
-    } as unknown as ForemanContext
+    } as unknown as OrcaContext
 
     await registerDispatch(ctx, {} as LedgerStore, {})
 
-    expect(added.name).toBe("foreman_dispatch")
+    expect(added.name).toBe("orca_dispatch")
     expect(added.options).toEqual({ codemode: false })
     expect(added.input.required).toEqual(["orders"])
     expect(added.output.required).toEqual(["runID", "orders"])
   })
 
-  test("refuses to run for any agent other than foreman", async () => {
+  test("refuses to run for any agent other than orca", async () => {
     const tool = await captureTool()
 
     await expect(
-      tool.execute({ orders: [{ goal: "g", prompt: "p" }] }, { agent: "foreman-general" }),
-    ).rejects.toThrow("foreman_dispatch is only available to the Foreman agent.")
+      tool.execute({ orders: [{ goal: "g", prompt: "p" }] }, { agent: "orca-general" }),
+    ).rejects.toThrow("orca_dispatch is only available to the Orca agent.")
   })
 
   test("surfaces validation errors as one joined message", async () => {
     const tool = await captureTool()
 
     await expect(
-      tool.execute({ orders: [{ goal: "g", prompt: "  " }] }, { agent: "foreman" }),
+      tool.execute({ orders: [{ goal: "g", prompt: "  " }] }, { agent: "orca" }),
     ).rejects.toThrow("prompt must be a non-empty string")
   })
 })
@@ -628,15 +628,15 @@ describe("registerDispatch execution", () => {
       },
       session: { get: async () => ({ id: "ses_root" }) },
       vcs: { status: async () => [], diff: async () => [] },
-    } as unknown as ForemanContext
+    } as unknown as OrcaContext
 
     await registerDispatch(ctx, store, {})
-    if (!tool) throw new Error("foreman_dispatch was not registered")
+    if (!tool) throw new Error("orca_dispatch was not registered")
 
     const executed = (await tool.execute(
       { orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }] },
       {
-        agent: "foreman",
+        agent: "orca",
         sessionID: "ses_root",
         tool: { call: () => Effect.succeed(result) },
       },

@@ -1,5 +1,5 @@
 /**
- * `foreman_verify`: run-scoped verification.
+ * `orca_verify`: run-scoped verification.
  *
  * A child's "done" is a claim. This tool captures the working tree, subtracts the run's
  * baseline, attributes changed paths to the orders that declared them, runs the acceptance
@@ -10,7 +10,7 @@
 import { createHash } from "node:crypto"
 import { isAbsolute, relative } from "node:path"
 import { Effect } from "effect"
-import type { ForemanContext } from "./context.ts"
+import type { OrcaContext } from "./context.ts"
 import type {
   CheckResult,
   LedgerStore,
@@ -21,14 +21,14 @@ import type {
   VerifyResult,
   Verdict,
 } from "./types.ts"
-import type { ForemanOptions } from "./types.ts"
+import type { OrcaOptions } from "./types.ts"
 
-const TOOL_NAME = "foreman_verify"
+const TOOL_NAME = "orca_verify"
 const CHECK_TIMEOUT_MS = 120_000
 const TAIL_CHARS = 1_000
 
 const VERIFY_DESCRIPTION = [
-  "Check a Foreman run against its baseline and acceptance checks.",
+  "Check a Orca run against its baseline and acceptance checks.",
   "Captures the working tree, subtracts the run baseline, attributes changed paths to orders",
   "by their declared files, and runs the acceptance commands. Returns verified, unverified,",
   "or failed with reasons. Never call an order done without this.",
@@ -202,7 +202,7 @@ export function treeFingerprint(statusValue: unknown, diffValue: unknown): strin
   return sha1(parts.join("\n"))
 }
 
-async function readTree(ctx: ForemanContext): Promise<TreeEvidence | undefined> {
+async function readTree(ctx: OrcaContext): Promise<TreeEvidence | undefined> {
   try {
     const [statusValue, diffValue] = await Promise.all([
       ctx.vcs.status(),
@@ -220,7 +220,7 @@ async function readTree(ctx: ForemanContext): Promise<TreeEvidence | undefined> 
 }
 
 /** The current working-tree fingerprint, or undefined when the VCS response is unusable. */
-export async function currentTreeFingerprint(ctx: ForemanContext): Promise<string | undefined> {
+export async function currentTreeFingerprint(ctx: OrcaContext): Promise<string | undefined> {
   const tree = await readTree(ctx)
   return tree?.fingerprint
 }
@@ -230,7 +230,7 @@ export async function currentTreeFingerprint(ctx: ForemanContext): Promise<strin
  * lives outside the project root. Orders declare paths relative to their session, while VCS
  * reports paths relative to the repository root, so attribution must translate between them.
  */
-function scopePrefix(ctx: ForemanContext): string | undefined {
+function scopePrefix(ctx: OrcaContext): string | undefined {
   const location = (ctx as { location?: any }).location
   if (!location) return ""
   const directory = location?.directory
@@ -256,7 +256,7 @@ function orderScope(scope: string, prefix: string): string {
   return path.length === 0 ? prefix : `${prefix}/${path}`
 }
 
-async function hasVcsProvider(ctx: ForemanContext): Promise<boolean> {
+async function hasVcsProvider(ctx: OrcaContext): Promise<boolean> {
   try {
     if (typeof (ctx.vcs as { get?: unknown }).get !== "function") return false
     const info = (await (ctx.vcs as any).get()) as any
@@ -491,9 +491,9 @@ async function persistVerdicts(
 }
 
 export async function registerVerify(
-  ctx: ForemanContext,
+  ctx: OrcaContext,
   store: LedgerStore,
-  options: ForemanOptions = {},
+  options: OrcaOptions = {},
 ): Promise<void> {
   const defaults = (options.defaultChecks ?? []).filter((command) => command.trim().length > 0)
 
@@ -525,8 +525,8 @@ export async function registerVerify(
       output: verifyOutputSchema as any,
       options: { codemode: false },
       execute: async (raw, context) => {
-        if (String(context.agent) !== "foreman") {
-          throw new Error("foreman_verify is only available to the Foreman agent.")
+        if (String(context.agent) !== "orca") {
+          throw new Error("orca_verify is only available to the Orca agent.")
         }
 
         const input = (raw ?? {}) as VerifyInput
@@ -538,12 +538,12 @@ export async function registerVerify(
         if (!run) {
           throw new Error(
             requested
-              ? `Foreman run not found: ${requested}`
-              : "No active Foreman run to verify for this session.",
+              ? `Orca run not found: ${requested}`
+              : "No active Orca run to verify for this session.",
           )
         }
         if (run.rootSessionID !== context.sessionID) {
-          throw new Error("Foreman run belongs to another session.")
+          throw new Error("Orca run belongs to another session.")
         }
 
         // Do not run checks while children are still writing.

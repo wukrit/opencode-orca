@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { StorageLedger } from "../src/foreman/ledger.ts"
-import type { Order, Run, StorageLike } from "../src/foreman/types.ts"
+import { StorageLedger } from "../src/orca/ledger.ts"
+import type { Order, Run, StorageLike } from "../src/orca/types.ts"
 
 class MemoryStorage implements StorageLike {
   readonly values = new Map<string, unknown>()
@@ -84,7 +84,7 @@ function order(id: string, overrides: Partial<Order> = {}): Order {
     goal: `Goal ${id}`,
     files: [],
     acceptance: [],
-    agent: "foreman-general",
+    agent: "orca-general",
     prompt: `Do ${id}`,
     stage: "queued",
     createdAt: 1,
@@ -116,7 +116,7 @@ function runAt(storage: MemoryStorage, run: Run, updatedAt: number, stage?: Orde
       stage: stage ?? candidate.stage,
     })),
   }
-  storage.values.set(`foreman/run/${run.id}`, next)
+  storage.values.set(`orca/run/${run.id}`, next)
 }
 
 describe("StorageLedger", () => {
@@ -298,13 +298,13 @@ describe("StorageLedger", () => {
 
     expect(await ledger.get("run_missing")).toBeUndefined()
 
-    storage.values.set("foreman/run/run_broken", "{not json")
+    storage.values.set("orca/run/run_broken", "{not json")
     expect(await ledger.get("run_broken")).toBeUndefined()
 
-    storage.values.set("foreman/active/ses_root", "run_broken")
+    storage.values.set("orca/active/ses_root", "run_broken")
     expect(await ledger.active("ses_root")).toBeUndefined()
 
-    storage.values.set("foreman/index/ses_root", "nope")
+    storage.values.set("orca/index/ses_root", "nope")
     expect(await ledger.list("ses_root")).toEqual([])
   })
 
@@ -341,7 +341,7 @@ describe("StorageLedger", () => {
       runs.push(run)
     }
 
-    storage.values.set("foreman/active/ses_root", runs[0]!.id)
+    storage.values.set("orca/active/ses_root", runs[0]!.id)
     await ledger.prune("ses_root")
 
     const activeRun = runs[0]!
@@ -355,7 +355,7 @@ describe("StorageLedger", () => {
     expect(ids).not.toContain(runs[3]!.id)
     expect(await ledger.get(runs[1]!.id)).toBeUndefined()
 
-    const index = storage.values.get("foreman/index/ses_root") as string[]
+    const index = storage.values.get("orca/index/ses_root") as string[]
     expect(index).toHaveLength(11)
     expect(new Set(index).size).toBe(11)
   })
@@ -391,7 +391,7 @@ describe("StorageLedger", () => {
     expect(listed).toHaveLength(2)
     expect(listed.map((run) => run.id).sort()).toEqual([first.id, second.id].sort())
 
-    const index = storage.values.get("foreman/index/ses_root") as string[]
+    const index = storage.values.get("orca/index/ses_root") as string[]
     expect([...new Set(index)].sort()).toEqual([first.id, second.id].sort())
 
     // The later create (second in call order) is the newest and wins active.
@@ -417,7 +417,7 @@ describe("StorageLedger", () => {
     expect((await ledger.list("ses_root")).map((run) => run.id)).toContain(created.id)
     expect((await ledger.active("ses_root"))?.id).toBe(created.id)
 
-    const index = storage.values.get("foreman/index/ses_root") as string[]
+    const index = storage.values.get("orca/index/ses_root") as string[]
     expect(index).toContain(created.id)
   })
 
@@ -447,7 +447,7 @@ describe("StorageLedger", () => {
     expect(b?.order.id).toBe("W1")
 
     expect(await ledger.findByChild("ses_unknown")).toBeUndefined()
-    expect(storage.values.get("foreman/child/ses_child_a")).toEqual({
+    expect(storage.values.get("orca/child/ses_child_a")).toEqual({
       runID: first.id,
       orderID: "W1",
     })
@@ -461,7 +461,7 @@ describe("StorageLedger", () => {
     await ledger.setStage(run.id, "W1", "running", {
       childSessionID: "ses_child_one",
     })
-    expect(storage.values.get("foreman/child/ses_child_one")).toEqual({
+    expect(storage.values.get("orca/child/ses_child_one")).toEqual({
       runID: run.id,
       orderID: "W1",
     })
@@ -469,18 +469,18 @@ describe("StorageLedger", () => {
     await ledger.setStage(run.id, "W1", "running", {
       childSessionID: "ses_child_two",
     })
-    expect(storage.values.has("foreman/child/ses_child_one")).toBe(false)
-    expect(storage.values.get("foreman/child/ses_child_two")).toEqual({
+    expect(storage.values.has("orca/child/ses_child_one")).toBe(false)
+    expect(storage.values.get("orca/child/ses_child_two")).toEqual({
       runID: run.id,
       orderID: "W1",
     })
 
     await ledger.setOrder(run.id, "W1", { childSessionID: "ses_child_three" })
-    expect(storage.values.has("foreman/child/ses_child_two")).toBe(false)
+    expect(storage.values.has("orca/child/ses_child_two")).toBe(false)
     expect((await ledger.findByChild("ses_child_three"))?.order.id).toBe("W1")
 
     await ledger.setOrder(run.id, "W1", { childSessionID: undefined })
-    expect(storage.values.has("foreman/child/ses_child_three")).toBe(false)
+    expect(storage.values.has("orca/child/ses_child_three")).toBe(false)
     expect(await ledger.findByChild("ses_child_three")).toBeUndefined()
   })
 
@@ -499,11 +499,11 @@ describe("StorageLedger", () => {
       runAt(storage, run, (i + 1) * 1_000, "verified")
     }
 
-    expect(storage.values.has("foreman/child/ses_child_old")).toBe(true)
+    expect(storage.values.has("orca/child/ses_child_old")).toBe(true)
     await ledger.prune("ses_root")
 
     expect(await ledger.get(old.id)).toBeUndefined()
-    expect(storage.values.has("foreman/child/ses_child_old")).toBe(false)
+    expect(storage.values.has("orca/child/ses_child_old")).toBe(false)
   })
 
   test("an open decision protects a run from prune", async () => {
