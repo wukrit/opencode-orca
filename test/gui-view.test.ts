@@ -1,0 +1,97 @@
+import { describe, expect, mock, test } from "bun:test"
+import type { DecisionView, OrderView, RunView } from "../src/foreman/types.ts"
+
+// Bun has no Solid JSX transform (the GUI is built by vite-plugin-solid), so stub the JSX runtime
+// to load the component module and test only its pure helpers.
+mock.module("solid-js/jsx-dev-runtime", () => ({
+  jsx: () => null,
+  jsxs: () => null,
+  jsxDEV: () => null,
+  Fragment: Symbol("fragment"),
+}))
+
+const { decisionLines, runSummary, stageLabel } = await import("../src/gui/panel.tsx")
+
+describe("stageLabel", () => {
+  test("maps every stage to its user-facing label", () => {
+    expect(stageLabel("queued")).toBe("Queued")
+    expect(stageLabel("running")).toBe("Running")
+    expect(stageLabel("returned")).toBe("Returned")
+    expect(stageLabel("verifying")).toBe("Verifying")
+    expect(stageLabel("verified")).toBe("Verified")
+    expect(stageLabel("failed")).toBe("Failed")
+    expect(stageLabel("needs-input")).toBe("Needs input")
+  })
+
+  test("passes an unknown stage through", () => {
+    expect(stageLabel("mystery")).toBe("mystery")
+  })
+})
+
+function order(id: string, stage: OrderView["stage"]): OrderView {
+  return { id, goal: `goal ${id}`, stage, agent: "foreman-general", files: [] }
+}
+
+function decision(id: string, status: DecisionView["status"]): DecisionView {
+  return { id, question: `question ${id}`, options: ["a", "b"], status }
+}
+
+function run(orders: OrderView[], decisions: DecisionView[] = []): RunView {
+  return {
+    id: "run-1",
+    rootSessionID: "ses_root",
+    revision: 1,
+    updatedAt: 0,
+    orders,
+    decisions,
+    unattributed: [],
+  }
+}
+
+describe("runSummary", () => {
+  test("reads as orders, needs input, verified", () => {
+    const summary = runSummary(
+      run([order("1", "verified"), order("2", "needs-input"), order("3", "running")], [decision("d1", "open")]),
+    )
+    expect(summary).toBe("3 orders · 2 needs input · 1 verified")
+  })
+
+  test("uses the singular for one order and omits empty counts", () => {
+    expect(runSummary(run([order("1", "running")]))).toBe("1 order")
+  })
+
+  test("counts failed orders separately", () => {
+    expect(runSummary(run([order("1", "failed"), order("2", "verified")]))).toBe(
+      "2 orders · 1 verified · 1 failed",
+    )
+  })
+
+  test("only counts open decisions as needing input", () => {
+    expect(runSummary(run([order("1", "verified")], [decision("d1", "answered")]))).toBe(
+      "1 order · 1 verified",
+    )
+  })
+
+  test("an empty run still has a summary", () => {
+    expect(runSummary(run([]))).toBe("0 orders")
+  })
+})
+
+describe("decisionLines", () => {
+  test("numbers options and appends the recommendation", () => {
+    const lines = decisionLines({
+      id: "d1",
+      question: "Which database?",
+      options: ["Postgres", "SQLite"],
+      recommendation: "Postgres",
+      status: "open",
+    })
+    expect(lines).toEqual(["1. Postgres", "2. SQLite", "Recommendation: Postgres"])
+  })
+
+  test("omits the recommendation line when there is none", () => {
+    expect(
+      decisionLines({ id: "d2", question: "Ship it?", options: ["Yes", "No"], status: "open" }),
+    ).toEqual(["1. Yes", "2. No"])
+  })
+})
