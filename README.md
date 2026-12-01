@@ -8,7 +8,8 @@ the run is tracked in a durable ledger.
 
 ## Status
 
-Phase 1 and Phase 2 are complete:
+Phase 1 and Phase 2 are complete; `v0.1.0` shipped after the Kimi K3.1 Pro gate at
+`c56759d`.
 
 - `foreman` primary agent with native `instructions.selected/unselected` mode text
 - Four hidden roster subagents: `foreman-builder`, `foreman-general`, `foreman-reviewer`,
@@ -29,7 +30,20 @@ Phase 1 and Phase 2 are complete:
 - Per-run summary in `instructions.entry`, serialized per root, so runs survive compaction
 - 164 unit tests, clean typecheck, GUI bundle build
 
-Phase 3 (optional): worktree isolation, budgets, Code Mode read-only fan-out, history.
+Phase 3 (worktree isolation, budgets, Code Mode read-only fan-out, history) is deferred
+until real usage demonstrates a need.
+
+Known limitations:
+
+- Ignored-file mutations are outside VCS fingerprint coverage.
+- The `prune`/update race is dormant because `prune` has no production caller; fix it
+  before enabling prune.
+- Summary instruction entries and the `latestRevision` map need retention cleanup.
+- The Run tab title is static and the panel needs final visual polish.
+- Final chat reports are point-in-time snapshots; the RPC and panel show when a verdict
+  has gone stale.
+- The official mobile app has no agent picker, so mobile is supervision-first: start runs
+  on desktop/TUI, then steer, answer, and approve from the phone.
 
 ## Install (local)
 
