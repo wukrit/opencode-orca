@@ -283,10 +283,13 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
     updatedAt: run.updatedAt,
     ...(run.baseline ? { baselineAt: run.baseline.capturedAt } : {}),
     orders: run.orders.map((order) => {
-      const stale =
-        order.verify !== undefined &&
-        currentFingerprint !== undefined &&
-        order.verify.fingerprint !== currentFingerprint
+      // A verified verdict is only current when we can read the tree and its fingerprint
+      // matches. An unavailable current fingerprint is not a match.
+      const stale = order.verify !== undefined && order.verify.fingerprint !== currentFingerprint
+      const staleReason =
+        currentFingerprint === undefined
+          ? "current tree state unavailable"
+          : "tree changed since verification"
       return {
         id: order.id,
         goal: order.goal,
@@ -297,10 +300,7 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
         verdict: stale ? undefined : order.verify?.verdict,
         note: order.note,
         checks: order.verify?.checks ?? order.report?.checks ?? [],
-        reasons: [
-          ...(order.verify?.reasons ?? []),
-          ...(stale ? ["tree changed since verification"] : []),
-        ],
+        reasons: [...(order.verify?.reasons ?? []), ...(stale ? [staleReason] : [])],
         changedFiles: order.verify?.attributed ?? [],
         ...(stale ? { stale } : {}),
         ...(order.returnedAt !== undefined ? { returnedAt: order.returnedAt } : {}),

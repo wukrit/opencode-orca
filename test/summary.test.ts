@@ -42,13 +42,13 @@ describe("runSummaryText", () => {
       }),
     )
 
-    expect(text).toContain("Foreman run run_x: 3 orders (1 running, 1 unverified, 1 verified)")
+    expect(text).toContain("Foreman run run_x: 3 orders (1 running, 1 unverified, 1 verified earlier)")
     expect(text).toContain("Re-read the foreman skill after compaction.")
   })
 
   test("uses the singular for one order and handles zero", () => {
     expect(runSummaryText(makeRun({ orders: [makeOrder("verified")] }))).toContain(
-      "Foreman run run_x: 1 order (1 verified)",
+      "Foreman run run_x: 1 order (1 verified earlier)",
     )
     expect(runSummaryText(makeRun())).toContain("Foreman run run_x: 0 orders")
   })
@@ -157,7 +157,7 @@ describe("runSummaryText", () => {
     }
 
     const text = runSummaryText(makeRun({ orders: [clean] }))
-    expect(text).toContain("1 verified")
+    expect(text).toContain("1 verified earlier")
     expect(text).not.toContain("issue:")
   })
 

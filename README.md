@@ -15,16 +15,19 @@ Phase 1 and Phase 2 are complete:
   `foreman-researcher`
 - `foreman_dispatch` — validates orders, captures a baseline, spawns native `subagent`
   children in parallel, and persists a run ledger
-- `foreman_verify` — run-scoped verification: baseline subtraction, per-file evidence,
-  path attribution, acceptance checks, and fail-closed verdicts
+- `foreman_verify` — run-scoped verification: requires VCS and baseline evidence, subtracts
+  the baseline, attributes paths, runs acceptance checks, re-reads the tree after checks,
+  fingerprints the verdict, and fails closed on incomplete evidence
 - Durable ledger (`ctx.storage`) with stages, decisions, notification dedupe, child index,
-  root-scoped queues, and startup reconciliation
+  root-scoped queues, and startup reconciliation; a new report or resume clears old verdicts
 - Session tracker for `session.inbox.enqueued` subagent reports, execution resume/failure,
   and pre-bind report buffering
-- `foreman.state` RPC plus `changed` events
-- Desktop Run panel with evidence, open-child, native Review diff, and Unverified labels
-- Run summary in `instructions.entry`, so the run survives compaction
-- 135 unit tests, clean typecheck, GUI bundle build
+- `foreman.state` RPC plus `changed` events; verified verdicts are marked stale when the
+  tree fingerprint no longer matches
+- Desktop Run panel with evidence, incomplete-check warnings, open-child, native Review diff,
+  and Unverified labels
+- Per-run summary in `instructions.entry`, serialized per root, so runs survive compaction
+- 164 unit tests, clean typecheck, GUI bundle build
 
 Phase 3 (optional): worktree isolation, budgets, Code Mode read-only fan-out, history.
 

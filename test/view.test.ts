@@ -52,10 +52,11 @@ describe("toView verification staleness", () => {
     expect(view.orders[0]!.reasons).toContain("tree changed since verification")
   })
 
-  test("does not invent staleness when the current fingerprint is unavailable", () => {
+  test("treats an unavailable current fingerprint as stale, not verified", () => {
     const view = toView(verifiedRun("old"), undefined)
 
-    expect(view.orders[0]!.verdict).toBe("verified")
-    expect(view.orders[0]!.stale).toBeUndefined()
+    expect(view.orders[0]!.verdict).toBeUndefined()
+    expect(view.orders[0]!.stale).toBe(true)
+    expect(view.orders[0]!.reasons).toContain("current tree state unavailable")
   })
 })

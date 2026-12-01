@@ -32,7 +32,7 @@ const STAGE_LABELS: ReadonlyArray<[Stage, string]> = [
   ["running", "running"],
   ["returned", "unverified"],
   ["verifying", "verifying"],
-  ["verified", "verified"],
+  ["verified", "verified earlier"],
   ["failed", "failed"],
   ["needs-input", "needs input"],
 ]
@@ -105,6 +105,12 @@ function summaryBody(run: Run, questionMax: number, issueMax = ISSUE_MAX): strin
 
   const unattributed = unattributedCount(run)
   if (unattributed > 0) clauses.push(`unattributed changes: ${unattributed}`)
+
+  // A compaction summary is historical: verification can be invalidated by later edits
+  // without a ledger event. Never tell the model the current tree is verified.
+  if (run.orders.some((order) => order.stage === "verified")) {
+    clauses.push("verdicts are from the last check; call foreman_verify again")
+  }
 
   return clauses.join("; ")
 }
