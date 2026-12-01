@@ -138,6 +138,8 @@ export interface OrderView {
   checks?: CheckResult[]
   reasons?: string[]
   returnedAt?: number
+  /** Paths attribution placed on this order; used for the native Review action. */
+  changedFiles?: string[]
 }
 
 export interface DecisionView {
@@ -283,8 +285,9 @@ export function toView(run: Run): RunView {
       childSessionID: order.childSessionID,
       verdict: order.verify?.verdict,
       note: order.note,
-      checks: order.report?.checks ?? [],
+      checks: order.verify?.checks ?? order.report?.checks ?? [],
       reasons: order.verify?.reasons ?? [],
+      changedFiles: order.verify?.attributed ?? [],
       ...(order.returnedAt !== undefined ? { returnedAt: order.returnedAt } : {}),
     })),
     decisions: run.decisions.map((decision) => ({

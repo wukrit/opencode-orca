@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
+import { Changes } from "@opencode/plugin/gui/review"
 import { Foreman } from "../rpc.ts"
 import type { DecisionView, OrderView, RunView } from "../foreman/types.ts"
 
@@ -91,6 +92,7 @@ function groupByStage(orders: readonly OrderView[]): Array<[string, OrderView[]]
  */
 export function RunPanel(props: { session: MountedSession }) {
   const plugin = usePlugin()
+  const changes = plugin.use(Changes)
   const [runs, setRuns] = createSignal<RunView[]>([])
   const [error, setError] = createSignal("")
   const [loading, setLoading] = createSignal(false)
@@ -218,6 +220,29 @@ export function RunPanel(props: { session: MountedSession }) {
                                   <ul class="flex flex-col gap-0.5">
                                     <For each={evidenceLines(order)}>
                                       {(line) => <li class="break-all opacity-60">{line}</li>}
+                                    </For>
+                                  </ul>
+                                </div>
+                              </Show>
+                              <Show when={(order.changedFiles ?? []).length > 0}>
+                                <div class="flex flex-col gap-0.5">
+                                  <h4 class="text-xs font-medium opacity-60">{plugin.t("changedFiles")}</h4>
+                                  <ul class="flex flex-col gap-0.5">
+                                    <For each={order.changedFiles ?? []}>
+                                      {(path) => (
+                                        <li>
+                                          <button
+                                            type="button"
+                                            class="break-all text-left underline opacity-60 hover:opacity-100"
+                                            onClick={() => {
+                                              const live = changes()
+                                              if (live.status === "active") live.value.focus(props.session, path)
+                                            }}
+                                          >
+                                            {path} · {plugin.t("diff")}
+                                          </button>
+                                        </li>
+                                      )}
                                     </For>
                                   </ul>
                                 </div>

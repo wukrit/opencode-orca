@@ -147,6 +147,12 @@ export async function flushPendingReports(
   const found = await store.findByChild(childSessionID)
   if (!found) return false
 
+  // A newer report may already have landed between binding and this flush.
+  if (found.order.returnedAt !== undefined && found.order.returnedAt > pending.at) {
+    pendingReports.delete(childSessionID)
+    return false
+  }
+
   const patch = subagentReportPatch(pending.text, pending.state)
   await store.setStage(found.run.id, found.order.id, patch.stage, {
     note: patch.note,
@@ -168,6 +174,20 @@ async function applyReport(
     note: patch.note,
     ...(patch.returnedAt !== undefined ? { returnedAt: patch.returnedAt } : {}),
   })
+}
+
+async function applySynthetic(
+  store: LedgerStore,
+  childSessionID: string,
+  text: string,
+  state?: string,
+): Promise<void> {
+  const found = await store.findByChild(childSessionID)
+  if (!found) {
+    bufferPendingReport(childSessionID, text, state)
+    return
+  }
+  await applyReport(store, found.run.id, found.order.id, text, state)
 }
 
 function timestamp(value: unknown): number | undefined {
@@ -233,7 +253,17 @@ export async function reconcileRuns(
   for (const run of runs) {
     for (const order of run.orders) {
       const childSessionID = order.childSessionID
-      if (!childSessionID) continue
+      if (!childSessionID) {
+        // A crash after the run was persisted but before the child was bound leaves a
+        // queued order with no way to recover the native child. Fail closed, not silent.
+        if (order.stage === "queued") {
+          reconciled += 1
+          await store.setStage(run.id, order.id, "needs-input", {
+            note: "dispatch interrupted; retry",
+          })
+        }
+        continue
+      }
       if (order.stage !== "running" && order.stage !== "returned") continue
 
       reconciled += 1
@@ -245,22 +275,26 @@ export async function reconcileRuns(
           continue
         }
 
+        // `outcome` describes the last completed execution; a recovered execution can be
+        // busy while the stored outcome is still "interrupted". Busy wins.
+        if (isBusy(session)) {
+          if (order.stage !== "running") {
+            await store.setStage(run.id, order.id, "running", { note: "resumed" })
+          }
+          continue
+        }
+
         if (session.outcome === "failed") {
           await store.setStage(run.id, order.id, "failed", { note: "child session failed" })
           continue
         }
 
         if (session.outcome === "interrupted") {
-          await store.setStage(run.id, order.id, "failed", {
-            note: "child session interrupted",
+          // The stored outcome cannot tell a user stop from a shutdown. Event handling
+          // fails live user stops; here, surface a resumable state instead.
+          await store.setStage(run.id, order.id, "needs-input", {
+            note: "child interrupted; resume or retry",
           })
-          continue
-        }
-
-        if (isBusy(session)) {
-          if (order.stage !== "running") {
-            await store.setStage(run.id, order.id, "running", { note: "resumed" })
-          }
           continue
         }
 
@@ -283,6 +317,7 @@ export async function reconcileRuns(
 
 /** The event types this tracker listens to, in one place for tests and docs. */
 export const TRACKED_EVENT_TYPES = [
+  "session.inbox.enqueued",
   "session.synthetic",
   "session.execution.started",
   "session.execution.failed",
@@ -309,6 +344,22 @@ export async function trackSessions(
     const type = event?.type as string | undefined
     const data = event?.data ?? {}
 
+    if (type === "session.inbox.enqueued") {
+      const item = data?.item
+      if (item?.type !== "synthetic") return
+      const metadata = item?.payload?.metadata ?? {}
+      if (metadata?.source !== "subagent") return
+      const childSessionID = metadata?.childID as string | undefined
+      if (!childSessionID) return
+      await applySynthetic(
+        store,
+        childSessionID,
+        typeof item?.payload?.text === "string" ? item.payload.text : "",
+        typeof metadata?.state === "string" ? metadata.state : undefined,
+      )
+      return
+    }
+
     if (type === "session.synthetic") {
       const metadata = data?.metadata ?? {}
       if (metadata?.source !== "subagent") return
@@ -316,16 +367,12 @@ export async function trackSessions(
       const childSessionID = metadata?.childID as string | undefined
       if (!childSessionID) return
 
-      const text = typeof data?.text === "string" ? data.text : ""
-      const state = typeof metadata?.state === "string" ? metadata.state : undefined
-
-      const found = await store.findByChild(childSessionID)
-      if (!found) {
-        bufferPendingReport(childSessionID, text, state)
-        return
-      }
-
-      await applyReport(store, found.run.id, found.order.id, text, state)
+      await applySynthetic(
+        store,
+        childSessionID,
+        typeof data?.text === "string" ? data.text : "",
+        typeof metadata?.state === "string" ? metadata.state : undefined,
+      )
       return
     }
 

@@ -5,6 +5,7 @@ import type { ForemanContext } from "./foreman/context.ts"
 import { StorageLedger } from "./foreman/ledger.ts"
 import { registerDispatch } from "./foreman/dispatch.ts"
 import { registerVerify } from "./foreman/verify.ts"
+import { syncRunSummary } from "./foreman/summary.ts"
 import { trackSessions } from "./foreman/track.ts"
 import type { ForemanOptions, Run, StorageLike } from "./foreman/types.ts"
 import { toView } from "./foreman/types.ts"
@@ -22,7 +23,7 @@ export default Plugin.define({
     await registerAgents(ctx as ForemanContext, options)
     await registerSkill(ctx as ForemanContext, options)
     await registerDispatch(ctx as ForemanContext, store, options)
-    await registerVerify(ctx as ForemanContext, store)
+    await registerVerify(ctx as ForemanContext, store, options)
 
     const rpc = await ctx.rpc.register(Foreman, {
       state: async (input) => {
@@ -33,6 +34,7 @@ export default Plugin.define({
     })
 
     changed = (run) => {
+      void syncRunSummary(ctx as ForemanContext, run)
       void rpc.events
         .emit("changed", {
           rootSessionID: run.rootSessionID,

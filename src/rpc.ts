@@ -30,6 +30,7 @@ export const orderViewSchema = {
     checks: { type: "array", items: checkResultSchema },
     reasons: { type: "array", items: { type: "string" } },
     returnedAt: { type: "number" },
+    changedFiles: { type: "array", items: { type: "string" } },
   },
   required: ["id", "goal", "stage", "agent", "files"],
   additionalProperties: false,

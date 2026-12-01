@@ -30,6 +30,7 @@ const INDEX_PREFIX = "foreman/index/"
 const CHILD_PREFIX = "foreman/child/"
 
 const MAX_RETAINED_RUNS = 10
+let warnedNoScan = false
 
 /** Stages that mean a run still has work owed, so pruning must never drop it. */
 const OPEN_STAGES: ReadonlySet<Stage> = new Set<Stage>([
@@ -191,7 +192,13 @@ export class StorageLedger implements LedgerStore {
    * enumeration and the caller gets an empty list.
    */
   async listOpen(): Promise<Run[]> {
-    if (typeof this.storage.scan !== "function") return []
+    if (typeof this.storage.scan !== "function") {
+      if (!warnedNoScan) {
+        warnedNoScan = true
+        console.warn("[foreman] storage.scan is unavailable; startup reconciliation is disabled")
+      }
+      return []
+    }
 
     const found = new Map<string, Run>()
     let after: string | undefined

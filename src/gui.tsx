@@ -14,6 +14,8 @@ export default Plugin.define({
       baseline: "Baseline",
       returnedAt: "Returned at",
       openChild: "Open child",
+      changedFiles: "Changed files",
+      diff: "Open diff",
     },
   },
   setup(ctx) {

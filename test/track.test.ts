@@ -189,6 +189,25 @@ function synthetic(
   }
 }
 
+function inboxSynthetic(childID: string, text: string, state = "completed"): any {
+  return {
+    type: "session.inbox.enqueued",
+    data: {
+      sessionID: "ses_root",
+      inboxID: "msg_inbox_1",
+      item: {
+        type: "synthetic",
+        payload: {
+          text,
+          description: "child report",
+          metadata: { source: "subagent", childID, state },
+        },
+        delivery: "steer",
+      },
+    },
+  }
+}
+
 describe("applySubagentReport", () => {
   test("selects returned, needs-input, and failed", () => {
     const target = run([order("W1", "ses_child_1"), order("W2", "ses_child_2"), order("W3", "ses_child_3")])
@@ -429,6 +448,23 @@ describe("trackSessions reports", () => {
     }
   })
 
+  test("applies a subagent report delivered as an inbox item", async () => {
+    const target = order("W1", "ses_child_1")
+    const targetRun = run([target])
+    const store = new FakeStore([targetRun])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(inboxSynthetic("ses_child_1", "status: done\nFinished"))
+      await waitFor(() => target.stage === "returned", "inbox report")
+
+      expect(target.note).toBe("status: done\nFinished")
+    } finally {
+      stop()
+    }
+  })
+
   test("ignores a shutdown interruption but still handles the next event", async () => {
     const interrupted = order("W1", "ses_child_1")
     const reporter = order("W2", "ses_child_2")
@@ -497,15 +533,48 @@ describe("reconcileRuns", () => {
     expect(busy.note).toBeUndefined()
   })
 
-  test("leaves orders without a bound child alone", async () => {
-    const unbound = order("W1")
+  test("fails closed an order left queued before its child was bound", async () => {
+    const unbound = { ...order("W1"), stage: "queued" as Stage }
     const target = run([unbound])
     const store = new FakeStore([target])
     store.openRuns = [target]
 
     const count = await reconcileRuns(reconcileContext({}), store as unknown as LedgerStore)
 
-    expect(count).toBe(0)
-    expect(unbound.stage).toBe("running")
+    expect(count).toBe(1)
+    expect(unbound.stage).toBe("needs-input")
+    expect(unbound.note).toBe("dispatch interrupted; retry")
+  })
+
+  test("treats a busy interrupted child as running, not failed", async () => {
+    const busy = { ...order("W1", "ses_busy"), stage: "returned" as Stage }
+    const target = run([busy])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext({
+      ses_busy: { outcome: "interrupted", time: { busy: 20, idle: 10 } },
+    })
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    expect(busy.stage).toBe("running")
+    expect(busy.note).toBe("resumed")
+  })
+
+  test("treats an idle interrupted child as resumable, not failed", async () => {
+    const stopped = order("W1", "ses_stopped")
+    const target = run([stopped])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext({
+      ses_stopped: { outcome: "interrupted", time: { busy: 5, idle: 10 } },
+    })
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    expect(stopped.stage).toBe("needs-input")
+    expect(stopped.note).toBe("child interrupted; resume or retry")
   })
 })

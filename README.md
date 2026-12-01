@@ -8,21 +8,25 @@ the run is tracked in a durable ledger.
 
 ## Status
 
-Phase 1 is complete:
+Phase 1 and Phase 2 are complete:
 
 - `foreman` primary agent with native `instructions.selected/unselected` mode text
 - Four hidden roster subagents: `foreman-builder`, `foreman-general`, `foreman-reviewer`,
   `foreman-researcher`
 - `foreman_dispatch` — validates orders, captures a baseline, spawns native `subagent`
   children in parallel, and persists a run ledger
-- Durable ledger (`ctx.storage`) with stages, decisions, notification dedupe, and prune
-- Session tracker for background `<background-result>` reports and execution failures
+- `foreman_verify` — run-scoped verification: baseline subtraction, per-file evidence,
+  path attribution, acceptance checks, and fail-closed verdicts
+- Durable ledger (`ctx.storage`) with stages, decisions, notification dedupe, child index,
+  root-scoped queues, and startup reconciliation
+- Session tracker for `session.inbox.enqueued` subagent reports, execution resume/failure,
+  and pre-bind report buffering
 - `foreman.state` RPC plus `changed` events
-- Desktop Run panel (side tab) and `+` menu entry
-- 60 unit tests, clean typecheck, GUI bundle build
+- Desktop Run panel with evidence, open-child, native Review diff, and Unverified labels
+- Run summary in `instructions.entry`, so the run survives compaction
+- 135 unit tests, clean typecheck, GUI bundle build
 
-Phase 2 (next): `foreman_verify` run-scoped verification, evidence panel, plain-chat
-decisions, mobile push, and compaction summary.
+Phase 3 (optional): worktree isolation, budgets, Code Mode read-only fan-out, history.
 
 ## Install (local)
 
