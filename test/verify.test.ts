@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
-import { registerVerify, treeFingerprint } from "../src/orca/verify.ts"
+import {
+  displayTreeFingerprint,
+  registerVerify,
+  treeFingerprint,
+} from "../src/orca/verify.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import type {
   Baseline,
@@ -110,8 +114,24 @@ interface FakeOptions {
     statusThrows?: boolean
     diffThrows?: boolean
   }
-  /** Session directory and project root for path-prefix tests. */
-  location?: { directory: string; canonical: string }
+  /**
+   * Runs just before the VCS provider probe resolves. A deterministic place to
+   * interleave a ledger write after the initial run read and before a
+   * fail-closed verdict write.
+   */
+  beforeVcsGet?: () => void | Promise<void>
+  /** Worktree inventory returned for the project (bare array or `{ data }` envelope). */
+  worktrees?: readonly { directory: string; strategy?: string }[] | "throws" | "malformed"
+  /**
+   * Session directory, canonical checkout, and working-copy root for path-prefix tests.
+   * `projectDirectory` defaults to `canonical`; `null` omits it.
+   */
+  location?: {
+    directory: string
+    canonical: string
+    projectDirectory?: string | null
+    projectID?: string | null
+  }
 }
 
 function makeContext(options: FakeOptions = {}) {
@@ -120,8 +140,10 @@ function makeContext(options: FakeOptions = {}) {
   const shell = options.shell ?? (() => shellOk())
   const wrap = (value: unknown) => (options.bare ? value : { data: value })
   const provider = options.vcs?.provider === undefined ? "git" : options.vcs.provider
-  const valueAt = (source: readonly unknown[] | ((call: number) => unknown) | undefined, call: number) =>
-    typeof source === "function" ? source(call) : source ?? []
+  const valueAt = async (
+    source: readonly unknown[] | ((call: number) => unknown | Promise<unknown>) | undefined,
+    call: number,
+  ) => (typeof source === "function" ? await source(call) : source ?? [])
   let statusCalls = 0
   let diffCalls = 0
 
@@ -148,34 +170,41 @@ function makeContext(options: FakeOptions = {}) {
     vcs: {
       get: async () => {
         if (options.vcs?.getThrows) throw new Error("vcs get failed")
+        if (options.beforeVcsGet) await options.beforeVcsGet()
         return provider ? { provider, branch: {} } : { branch: {} }
       },
       status: async () => {
         statusCalls += 1
         if (options.vcs?.statusThrows) throw new Error("vcs status failed")
-        return wrap(valueAt(options.status, statusCalls))
+        return wrap(await valueAt(options.status, statusCalls))
       },
       diff: async () => {
         diffCalls += 1
         if (options.vcs?.diffThrows) throw new Error("vcs diff failed")
-        return wrap(valueAt(options.diff, diffCalls))
+        return wrap(await valueAt(options.diff, diffCalls))
+      },
+    },
+    worktree: {
+      list: async () => {
+        if (options.worktrees === "throws") throw new Error("worktree list failed")
+        if (options.worktrees === "malformed") return [{ directory: 42 }]
+        return wrap(options.worktrees ?? [])
       },
     },
     session: {
       get: async () => undefined,
     },
-    ...(options.location
-      ? {
-          location: {
-            directory: options.location.directory,
-            project: {
-              id: "project",
-              directory: options.location.canonical,
-              canonical: options.location.canonical,
-            },
-          },
-        }
-      : {}),
+    location: (() => {
+      const source = options.location ?? { directory: "/repo", canonical: "/repo" }
+      const project: { id?: string; directory?: string; canonical: string } = {
+        canonical: source.canonical,
+      }
+      if (source.projectID !== null) project.id = source.projectID ?? "project"
+      if (source.projectDirectory !== null) {
+        project.directory = source.projectDirectory ?? source.canonical
+      }
+      return { directory: source.directory, project }
+    })(),
   }
 
   return {
@@ -233,6 +262,10 @@ function makeStore(initial: Run | undefined) {
   return {
     store,
     calls,
+    /** Simulate a run disappearing between a snapshot read and the write. */
+    drop: () => {
+      current = undefined
+    },
     get run() {
       return current
     },
@@ -249,7 +282,7 @@ async function runVerify(
   const result = await captured.tool.execute(input, {
     agent: "orca",
     sessionID,
-    tool: captured.toolCall,
+    tool: { call: captured.toolCall },
   })
   return result.output as VerifyOutput
 }
@@ -442,6 +475,57 @@ describe("orca_verify evidence", () => {
     expect(tool.shellCalls).toEqual([])
   })
 
+  test("runs options.defaultChecks for an order without acceptance checks", async () => {
+    const run = makeRun([makeOrder("W1", { files: [], acceptance: [] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(
+      harness.store,
+      { shell: () => shellOk("default ok") },
+      { defaultChecks: ["bun test"] },
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(tool.shellCalls.map((call) => call.input.command)).toEqual(["bun test"])
+    expect(output.checks.map((check) => check.name)).toEqual(["bun test"])
+    expect(harness.run!.orders[0]!.verify?.checks.map((check) => check.name)).toEqual(["bun test"])
+    expect(harness.run!.orders[0]!.stage).toBe("verified")
+  })
+
+  test("does not replace an explicit order's acceptance with default checks", async () => {
+    const run = makeRun([
+      makeOrder("W1", { files: [], acceptance: ["bun test explicit"] }),
+      makeOrder("W2", { files: [], acceptance: [] }),
+    ])
+    const harness = makeStore(run)
+    const tool = await captureTool(
+      harness.store,
+      {
+        shell: (input: any) =>
+          input.command === "bun test default" ? shellFail("default failed") : shellOk("explicit ok"),
+      },
+      { defaultChecks: ["bun test default"] },
+    )
+
+    const output = await runVerify(tool)
+
+    expect(tool.shellCalls.map((call) => call.input.command)).toEqual([
+      "bun test explicit",
+      "bun test default",
+    ])
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "verified", reasons: [] },
+      { id: "W2", verdict: "failed", reasons: ["check failed: bun test default"] },
+    ])
+    expect(harness.run!.orders[0]!.verify?.checks.map((check) => check.name)).toEqual([
+      "bun test explicit",
+    ])
+    expect(harness.run!.orders[1]!.verify?.checks.map((check) => check.name)).toEqual([
+      "bun test default",
+    ])
+  })
+
   test("does not evaluate or run checks while an order is still running", async () => {
     const run = makeRun([makeOrder("W1", { stage: "running" })])
     const harness = makeStore(run)
@@ -481,8 +565,8 @@ describe("orca_verify evidence", () => {
     expect(harness.run!.orders[0]!.stage).toBe("verified")
   })
 
-  test("keeps only the last 1000 characters of check output", async () => {
-    const outputText = `${"x".repeat(1000)}${"y".repeat(1000)}`
+  test("bounds ledger evidence and gives the model only a passing check's final line", async () => {
+    const outputText = `${"x".repeat(1500)}\nfinal line`
     const run = makeRun([makeOrder("W1", { files: [], acceptance: ["bun test"] })])
     const harness = makeStore(run)
     const tool = await captureTool(harness.store, {
@@ -491,10 +575,12 @@ describe("orca_verify evidence", () => {
 
     const output = await runVerify(tool)
 
-    const check = output.checks[0]!
-    expect(check.outputTail).toHaveLength(1000)
-    expect(outputText.endsWith(check.outputTail)).toBe(true)
-    expect(check.outputTail).toBe(outputText.slice(-1000))
+    // The model gets the useful final line, not the redundant log.
+    expect(output.checks[0]!.outputTail).toBe("final line")
+    // The ledger keeps the full bounded evidence the panel renders.
+    const stored = harness.run!.orders[0]!.verify!.checks[0]!
+    expect(stored.outputTail).toHaveLength(1000)
+    expect(stored.outputTail).toBe(outputText.slice(-1000))
   })
 
   test("rejects an explicit run owned by another root session", async () => {
@@ -547,6 +633,26 @@ describe("orca_verify evidence", () => {
     expect(harness.run!.orders.map((order) => order.stage)).toEqual(["verified", "verified"])
     expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["src/a.ts"])
     expect(harness.run!.orders[1]!.verify?.attributed).toEqual(["src/b.ts"])
+  })
+
+  test("reads the tree fresh instead of reusing a cached display fingerprint", async () => {
+    const run = makeRun([makeOrder("W1")])
+    const harness = makeStore(run)
+    const status = [statusEntry("src/a.ts")]
+    const diff = (call: number) => [diffEntry("src/a.ts", call === 1 ? "@@ old @@" : "@@ new @@")]
+    const tool = await captureTool(harness.store, { status, diff })
+
+    // A display surface populated the short-lived cache before verification.
+    const cached = await displayTreeFingerprint(tool.context)
+    expect(cached).toBe(treeFingerprint(status, diff(1)))
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(harness.run!.orders[0]!.verify?.fingerprint).toBe(
+      treeFingerprint(status, diff(2)),
+    )
+    expect(harness.run!.orders[0]!.verify?.fingerprint).not.toBe(cached)
   })
 
   test("is unverified with no VCS evidence when there is no provider", async () => {
@@ -743,6 +849,201 @@ describe("orca_verify evidence", () => {
     expect(tool.shellCalls).toEqual([])
     expect(harness.run!.orders[0]!.stage).toBe("returned")
   })
+
+  test("verifies a linked worktree session at its root", async () => {
+    const worktree = "/home/krit/.local/share/opencode/worktree/10e3cd/neon-lagoon"
+    const canonical = "/home/krit/Projects/opencode-orca"
+    const run = makeRun([makeOrder("W1", { files: ["src/a.ts"] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      location: { directory: worktree, canonical, projectDirectory: worktree },
+      worktrees: [{ directory: worktree, strategy: "git" }, { directory: canonical }],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(output.unattributed).toEqual([])
+    expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["src/a.ts"])
+    expect(harness.run!.orders[0]!.stage).toBe("verified")
+  })
+
+  test("prefixes nested session paths inside a linked worktree", async () => {
+    const worktree = "/home/krit/.local/share/opencode/worktree/10e3cd/neon-lagoon"
+    const canonical = "/home/krit/Projects/opencode-orca"
+    const run = makeRun([makeOrder("W1", { files: ["src/a.ts"] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("packages/app/src/a.ts")],
+      diff: [diffEntry("packages/app/src/a.ts")],
+      location: {
+        directory: `${worktree}/packages/app`,
+        canonical,
+        projectDirectory: worktree,
+      },
+      worktrees: [{ directory: worktree, strategy: "git" }, { directory: canonical }],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["packages/app/src/a.ts"])
+    expect(harness.run!.orders[0]!.stage).toBe("verified")
+  })
+
+  test("fails closed when the working-copy root evidence is missing", async () => {
+    const worktree = "/home/krit/.local/share/opencode/worktree/10e3cd/neon-lagoon"
+    const canonical = "/home/krit/Projects/opencode-orca"
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      location: {
+        directory: worktree,
+        canonical,
+        projectDirectory: null,
+      },
+      worktrees: [{ directory: worktree, strategy: "git" }, { directory: canonical }],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["unsupported session location"])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+  })
+
+  test("fails closed when the worktree inventory is missing or malformed", async () => {
+    const worktree = "/home/krit/.local/share/opencode/worktree/10e3cd/neon-lagoon"
+    const canonical = "/home/krit/Projects/opencode-orca"
+    const location = { directory: worktree, canonical, projectDirectory: worktree }
+
+    for (const worktrees of [undefined, "throws", "malformed"] as const) {
+      const harness = makeStore(makeRun([makeOrder("W1")]))
+      const tool = await captureTool(harness.store, {
+        status: [statusEntry("src/a.ts")],
+        diff: [diffEntry("src/a.ts")],
+        location,
+        ...(worktrees === undefined ? {} : { worktrees }),
+      })
+
+      const output = await runVerify(tool)
+
+      expect(output.verdict).toBe("unverified")
+      expect(output.orders[0]!.reasons).toEqual(["unsupported session location"])
+      expect(tool.shellCalls).toEqual([])
+      expect(harness.run!.orders[0]!.stage).toBe("returned")
+    }
+  })
+
+  test("rejects an unrelated directory even when OpenCode reports it as a working root", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      location: {
+        directory: "/tmp/elsewhere",
+        canonical: "/repo",
+        projectDirectory: "/tmp/elsewhere",
+      },
+      worktrees: [{ directory: "/repo" }],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toEqual(["unsupported session location"])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
+  })
+})
+
+describe("orca_verify model-facing evidence", () => {
+  test("condenses successful logs, keeps failures and decisions, and retains full ledger evidence", async () => {
+    // A realistic check log: many passing cases plus the runner's summary line.
+    const passingLog = (label: string): string =>
+      `${Array.from({ length: 60 }, (_, index) => `✓ ${label} case ${index} ... ok`).join("\n")}` +
+      `\n  42 pass\n  0 fail\nRan 42 tests across 3 files. [${label}]`
+    const failingLog =
+      `${Array.from({ length: 60 }, (_, index) => `✗ e2e case ${index} ... failed`).join("\n")}` +
+      "\n  1 fail\nRan 1 test across 1 file. [e2e]"
+    const startedLog =
+      `${Array.from({ length: 60 }, (_, index) => `soak case ${index} ... started`).join("\n")}` +
+      "\nwatching for 300s"
+
+    const run = makeRun([
+      makeOrder("W1", { files: ["src/a.ts"], acceptance: ["bun test"] }),
+      makeOrder("W2", { files: ["src/b.ts"], acceptance: ["bunx tsc --noEmit"] }),
+      makeOrder("W3", { files: ["src/c.ts"], acceptance: ["bun run lint"] }),
+      makeOrder("W4", { files: ["src/d.ts"], acceptance: ["bun run e2e"] }),
+      makeOrder("W5", { files: ["src/e.ts"], acceptance: ["bun run soak"] }),
+    ])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: ["a", "b", "c", "d", "e"].map((name) => statusEntry(`src/${name}.ts`)),
+      diff: ["a", "b", "c", "d", "e"].map((name) => diffEntry(`src/${name}.ts`)),
+      shell: (input: any) => {
+        if (input.command === "bun test") return shellOk(passingLog("bun test"))
+        if (input.command === "bunx tsc --noEmit") return shellOk(passingLog("tsc"))
+        if (input.command === "bun run lint") return shellOk(passingLog("lint"))
+        if (input.command === "bun run e2e") return shellFail(failingLog)
+        // A background shell has no exit code yet: incomplete, not failed.
+        return { output: { shellID: "sh_soak", output: startedLog } } as any
+      },
+    })
+
+    const output = await runVerify(tool)
+
+    // Decisions stay exactly the same: three pass, one fails, one is incomplete.
+    expect(output.verdict).toBe("failed")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "verified", reasons: [] },
+      { id: "W2", verdict: "verified", reasons: [] },
+      { id: "W3", verdict: "verified", reasons: [] },
+      { id: "W4", verdict: "failed", reasons: ["check failed: bun run e2e"] },
+      { id: "W5", verdict: "unverified", reasons: ["check did not finish: bun run soak"] },
+    ])
+    expect(output.checks.map((check) => [check.name, check.passed, check.incomplete])).toEqual([
+      ["bun test", true, false],
+      ["bunx tsc --noEmit", true, false],
+      ["bun run lint", true, false],
+      ["bun run e2e", false, false],
+      ["bun run soak", false, true],
+    ])
+
+    // Successful model results keep only the final line; failure and incomplete
+    // results keep the full bounded tail because that is the actionable part.
+    expect(output.checks.slice(0, 3).map((check) => check.outputTail)).toEqual([
+      "Ran 42 tests across 3 files. [bun test]",
+      "Ran 42 tests across 3 files. [tsc]",
+      "Ran 42 tests across 3 files. [lint]",
+    ])
+    expect(output.checks[3]!.outputTail).toHaveLength(1000)
+    expect(output.checks[4]!.outputTail).toHaveLength(1000)
+
+    // Every ledger check still carries the full bounded evidence for the panel.
+    const ledgerChecks = harness.run!.orders.map((order) => order.verify!.checks[0]!)
+    expect(ledgerChecks.map((check) => check.outputTail.length)).toEqual([1000, 1000, 1000, 1000, 1000])
+    expect(ledgerChecks.map((check) => check.outputTail)).toEqual([
+      passingLog("bun test").slice(-1000),
+      passingLog("tsc").slice(-1000),
+      passingLog("lint").slice(-1000),
+      failingLog.slice(-1000),
+      `still running in the background\n${startedLog}`.slice(-1000),
+    ])
+
+    // Measure the model payload before and after the projection. The "before"
+    // shape is exactly what the old resultFor returned: the ledger checks.
+    const before = JSON.stringify({ ...output, checks: ledgerChecks })
+    const after = JSON.stringify(output)
+    const beforeBytes = Buffer.byteLength(before)
+    const afterBytes = Buffer.byteLength(after)
+    expect(afterBytes).toBeLessThan(beforeBytes * 0.6)
+    expect(beforeBytes - afterBytes).toBeGreaterThan(2_500)
+  })
 })
 
 describe("orca_verify guards", () => {
@@ -778,5 +1079,148 @@ describe("orca_verify guards", () => {
     )
     expect(harness.calls.get).toEqual(["run_missing"])
     expect(harness.calls.active).toEqual([])
+  })
+})
+
+describe("orca_verify guarded persistence", () => {
+  test("does not overwrite a child report that lands after the final read", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: async (call) => {
+        // The post-check read is the last await before the verdict write. A
+        // child report landing here used to be overwritten by a stale verdict.
+        if (call === 2) {
+          await harness.store.update("run_test", (next) => {
+            next.orders[0]!.stage = "needs-input"
+            next.orders[0]!.note = "new child report"
+            next.orders[0]!.returnedAt = 500
+            next.orders[0]!.verify = undefined
+          })
+        }
+        return [diffEntry("src/a.ts")]
+      },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "unverified", reasons: ["order changed during verification"] },
+    ])
+    expect(harness.run!.orders[0]!.stage).toBe("needs-input")
+    expect(harness.run!.orders[0]!.note).toBe("new child report")
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
+  })
+
+  test("keeps unchanged orders and skips only the order whose state moved", async () => {
+    const run = makeRun([
+      makeOrder("W1", { files: ["src/a.ts"], acceptance: ["bun test a"] }),
+      makeOrder("W2", { files: ["src/b.ts"], acceptance: ["bun test b"] }),
+    ])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts"), statusEntry("src/b.ts")],
+      diff: async (call) => {
+        if (call === 2) {
+          await harness.store.update("run_test", (next) => {
+            next.orders[1]!.stage = "needs-input"
+            next.orders[1]!.note = "new child report"
+            next.orders[1]!.returnedAt = 500
+          })
+        }
+        return [diffEntry("src/a.ts"), diffEntry("src/b.ts")]
+      },
+      shell: () => shellOk("ok"),
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "verified", reasons: [] },
+      { id: "W2", verdict: "unverified", reasons: ["order changed during verification"] },
+    ])
+    expect(harness.run!.orders[0]!.stage).toBe("verified")
+    expect(harness.run!.orders[0]!.verify?.verdict).toBe("verified")
+    expect(harness.run!.orders[1]!.stage).toBe("needs-input")
+    expect(harness.run!.orders[1]!.note).toBe("new child report")
+    expect(harness.run!.orders[1]!.verify).toBeUndefined()
+  })
+
+  test("does not overwrite a resume that lands after a failed verdict", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: async (call) => {
+        if (call === 2) {
+          await harness.store.update("run_test", (next) => {
+            next.orders[0]!.stage = "running"
+            next.orders[0]!.note = "resumed"
+            next.orders[0]!.returnedAt = undefined
+          })
+        }
+        return [diffEntry("src/a.ts")]
+      },
+      shell: () => shellFail("boom"),
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons[0]).toBe("order changed during verification")
+    expect(harness.run!.orders[0]!.stage).toBe("running")
+    expect(harness.run!.orders[0]!.note).toBe("resumed")
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
+  })
+
+  test("fail-closed does not overwrite newer state that landed before its write", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      vcs: { provider: null },
+      beforeVcsGet: async () => {
+        await harness.store.update("run_test", (next) => {
+          next.orders[0]!.stage = "failed"
+          next.orders[0]!.note = "child failed"
+          next.orders[0]!.returnedAt = 600
+        })
+      },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      {
+        id: "W1",
+        verdict: "unverified",
+        reasons: ["order changed during verification", "no VCS evidence"],
+      },
+    ])
+    expect(harness.run!.orders[0]!.stage).toBe("failed")
+    expect(harness.run!.orders[0]!.note).toBe("child failed")
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
+  })
+
+  test("reports honestly when the run disappears before the verdict write", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: (call) => {
+        if (call === 2) harness.drop()
+        return [diffEntry("src/a.ts")]
+      },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "unverified", reasons: ["run is no longer available"] },
+    ])
+    expect(harness.run).toBeUndefined()
   })
 })

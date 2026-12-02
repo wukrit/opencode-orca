@@ -18,7 +18,9 @@
   "scripts": {
     "build:gui": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "smoke:host": "bun scripts/host-smoke.ts",
+    "check": "bun run typecheck && bun test && bun run build:gui && bun -e \"import { existsSync } from 'node:fs'; if (!existsSync('dist/gui-experimental.cjs')) { console.error('missing dist/gui-experimental.cjs'); process.exit(1) }\""
   },
   "dependencies": {
     "@opencode/plugin": "2.4.3",

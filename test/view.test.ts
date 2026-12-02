@@ -40,7 +40,7 @@ describe("toView verification staleness", () => {
     const view = toView(verifiedRun("old"), "old")
 
     expect(view.orders[0]!.verdict).toBe("verified")
-    expect(view.orders[0]!.stale).toBeUndefined()
+    expect("stale" in view.orders[0]!).toBe(false)
     expect(view.orders[0]!.reasons).toEqual([])
   })
 
@@ -48,15 +48,129 @@ describe("toView verification staleness", () => {
     const view = toView(verifiedRun("old"), "new")
 
     expect(view.orders[0]!.stale).toBe(true)
-    expect(view.orders[0]!.verdict).toBeUndefined()
+    expect("verdict" in view.orders[0]!).toBe(false)
     expect(view.orders[0]!.reasons).toContain("tree changed since verification")
   })
 
   test("treats an unavailable current fingerprint as stale, not verified", () => {
     const view = toView(verifiedRun("old"), undefined)
 
-    expect(view.orders[0]!.verdict).toBeUndefined()
+    expect("verdict" in view.orders[0]!).toBe(false)
     expect(view.orders[0]!.stale).toBe(true)
     expect(view.orders[0]!.reasons).toContain("current tree state unavailable")
+  })
+
+  test("fails a legacy verdict with no fingerprint closed even when the current tree is unavailable", () => {
+    const run = verifiedRun()
+    delete run.orders[0]!.verify!.fingerprint
+
+    const unavailable = toView(run, undefined)
+    expect("verdict" in unavailable.orders[0]!).toBe(false)
+    expect(unavailable.orders[0]!.stale).toBe(true)
+    expect(unavailable.orders[0]!.reasons).toContain("current tree state unavailable")
+
+    // A readable current tree does not make an unfingerprinted verdict current either.
+    const available = toView(run, "current")
+    expect("verdict" in available.orders[0]!).toBe(false)
+    expect(available.orders[0]!.stale).toBe(true)
+  })
+})
+
+describe("toView optional fields", () => {
+  test("omits every absent optional order and decision field", () => {
+    const run: Run = {
+      id: "run_optional",
+      rootSessionID: "root",
+      createdAt: 1,
+      updatedAt: 1,
+      revision: 1,
+      orders: [
+        {
+          id: "W1",
+          goal: "queued",
+          files: [],
+          acceptance: [],
+          agent: "orca-general",
+          prompt: "wait",
+          stage: "queued",
+          createdAt: 1,
+        },
+        {
+          id: "W2",
+          goal: "running",
+          files: [],
+          acceptance: [],
+          agent: "orca-general",
+          prompt: "run",
+          stage: "running",
+          childSessionID: "ses_child",
+          createdAt: 1,
+          startedAt: 2,
+        },
+        {
+          id: "W3",
+          goal: "returned",
+          files: [],
+          acceptance: [],
+          agent: "orca-general",
+          prompt: "return",
+          stage: "returned",
+          note: "status: done",
+          createdAt: 1,
+          returnedAt: 3,
+        },
+      ],
+      decisions: [
+        { id: "d_open", question: "Ship?", options: ["Yes", "No"], status: "open", at: 1 },
+        {
+          id: "d_answered",
+          question: "Which?",
+          options: ["A", "B"],
+          recommendation: "A",
+          status: "answered",
+          answer: "A",
+          at: 2,
+        },
+        {
+          id: "d_recommended",
+          question: "Recommend?",
+          options: ["X"],
+          recommendation: "X",
+          status: "open",
+          at: 3,
+        },
+      ],
+      notified: {},
+    }
+
+    const view = toView(run, undefined)
+    const [queued, running, returned] = view.orders
+
+    for (const order of [queued!, running!, returned!]) {
+      expect("verdict" in order).toBe(false)
+      expect("stale" in order).toBe(false)
+    }
+    expect("childSessionID" in queued!).toBe(false)
+    expect("note" in queued!).toBe(false)
+    expect("returnedAt" in queued!).toBe(false)
+    expect("note" in running!).toBe(false)
+    expect("returnedAt" in running!).toBe(false)
+    expect(running!.childSessionID).toBe("ses_child")
+    expect("childSessionID" in returned!).toBe(false)
+    expect(returned!.note).toBe("status: done")
+    expect(returned!.returnedAt).toBe(3)
+
+    const [open, answered, recommended] = view.decisions
+    expect("recommendation" in open!).toBe(false)
+    expect("answer" in open!).toBe(false)
+    expect(answered!).toMatchObject({ recommendation: "A", answer: "A" })
+    expect("answer" in answered!).toBe(true)
+    expect("answer" in recommended!).toBe(false)
+
+    for (const value of [view, ...view.orders, ...view.decisions]) {
+      for (const entry of Object.values(value)) {
+        expect(entry).not.toBeUndefined()
+      }
+    }
   })
 })

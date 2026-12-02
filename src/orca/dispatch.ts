@@ -6,7 +6,9 @@
 
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
-import type { OrcaContext } from "./context.ts"
+import { DEFAULT_READ_ONLY_AGENT_IDS, readOnlyAgentIds } from "./agents.ts"
+import type { OrcaContext, OrcaRegistration } from "./context.ts"
+import { emitDiagnostic } from "./diagnostics.ts"
 import { flushPendingReports } from "./track.ts"
 import { orderId } from "./types.ts"
 import type {
@@ -35,10 +37,102 @@ interface DiffEntry {
   status: string
 }
 
+/** A malformed response or entry must never become a clean baseline. */
+function malformedBaseline(kind: "status" | "diff", detail: string): never {
+  throw new Error(`VCS ${kind} response is malformed: ${detail}`)
+}
+
+/**
+ * Read a bare array or the host's `{ data: [...] }` envelope. An empty array is
+ * real evidence (a clean tree); anything else is rejected instead of being
+ * collapsed to an empty baseline.
+ */
+function baselineEnvelope(value: unknown, kind: "status" | "diff"): unknown[] {
+  if (Array.isArray(value)) return value
+  if (value !== null && typeof value === "object") {
+    const data = (value as { data?: unknown }).data
+    if (Array.isArray(data)) return data
+  }
+  return malformedBaseline(kind, "expected an array or a { data: array } envelope")
+}
+
+function readStatusEntries(value: unknown): StatusEntry[] {
+  const entries = baselineEnvelope(value, "status")
+  const status: StatusEntry[] = []
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      malformedBaseline("status", `entry ${index} must be an object`)
+    }
+    const file = (entry as { file?: unknown }).file
+    if (typeof file !== "string" || file.trim().length === 0) {
+      malformedBaseline("status", `entry ${index}.file must be a non-empty string`)
+    }
+    const state = (entry as { status?: unknown }).status
+    if (typeof state !== "string" || state.length === 0) {
+      malformedBaseline("status", `entry ${index}.status must be a non-empty string`)
+    }
+    status.push({ file, status: state })
+  }
+  return status
+}
+
+function readDiffEntries(value: unknown): DiffEntry[] {
+  const entries = baselineEnvelope(value, "diff")
+  const diff: DiffEntry[] = []
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      malformedBaseline("diff", `entry ${index} must be an object`)
+    }
+    const raw = entry as {
+      file?: unknown
+      patch?: unknown
+      additions?: unknown
+      deletions?: unknown
+      status?: unknown
+    }
+    if (typeof raw.file !== "string" || raw.file.trim().length === 0) {
+      malformedBaseline("diff", `entry ${index}.file must be a non-empty string`)
+    }
+    if (typeof raw.patch !== "string") {
+      malformedBaseline("diff", `entry ${index}.patch must be a string`)
+    }
+    if (!isCount(raw.additions)) {
+      malformedBaseline("diff", `entry ${index}.additions must be a non-negative integer`)
+    }
+    if (!isCount(raw.deletions)) {
+      malformedBaseline("diff", `entry ${index}.deletions must be a non-negative integer`)
+    }
+    if (typeof raw.status !== "string" || raw.status.length === 0) {
+      malformedBaseline("diff", `entry ${index}.status must be a non-empty string`)
+    }
+    diff.push({
+      file: raw.file,
+      patch: raw.patch,
+      additions: raw.additions,
+      deletions: raw.deletions,
+      status: raw.status,
+    })
+  }
+  return diff
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+}
+
 const TOOL_NAME = "orca_dispatch"
 const DEFAULT_AGENT = "orca-general"
 const DEFAULT_MAX_ORDERS = 8
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+/**
+ * Order ids are used in ledger lookups and in dedupe keys such as
+ * `needs-input:W1`, so they must be short, separator-free tokens.
+ */
+const ORDER_ID_MAX_LENGTH = 64
+const ORDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
 
 const DISPATCH_DESCRIPTION = [
   "Dispatch work to Orca subagents. Each order runs in its own child session, in parallel.",
@@ -58,7 +152,12 @@ const dispatchInputSchema = {
       items: {
         type: "object",
         properties: {
-          id: { type: "string" },
+          id: {
+            type: "string",
+            minLength: 1,
+            maxLength: ORDER_ID_MAX_LENGTH,
+            pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          },
           goal: { type: "string" },
           files: { type: "array", items: { type: "string" } },
           acceptance: { type: "array", items: { type: "string" } },
@@ -107,11 +206,14 @@ function unique(values: readonly string[]): string[] {
 /**
  * A stable SHA-1 of the working-tree diff. Entries are sorted by file so that the hash does
  * not depend on the order the VCS returns them in.
+ *
+ * Accepts the raw host response (bare array or `{ data }` envelope) and fails closed:
+ * a malformed envelope or entry throws before a run is created, while a real empty
+ * array is a valid clean-tree baseline.
  */
-export function makeBaseline(
-  status: readonly { file: string; status: string }[],
-  diff: readonly { file: string; patch: string; additions: number; deletions: number; status: string }[],
-): Baseline {
+export function makeBaseline(statusValue: unknown, diffValue: unknown): Baseline {
+  const status = readStatusEntries(statusValue)
+  const diff = readDiffEntries(diffValue)
   const paths = unique(status.map((entry) => entry.file))
   // `status: "added"` is the VCS's best-effort untracked marker. Phase 2 must verify
   // whether it truly means untracked before relying on it for attribution.
@@ -145,6 +247,20 @@ function normalizeText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : undefined
+}
+
+/** Why an explicit order id is unsafe, or undefined when it is acceptable. */
+function orderIdProblem(id: string): string | undefined {
+  if (CONTROL_CHARACTER_PATTERN.test(id)) return "contains control characters"
+  if (id.includes(":")) return 'contains ":"'
+  if (id.includes("/") || id.includes("\\") || id.includes("..")) return "looks like a path"
+  if (id.length > ORDER_ID_MAX_LENGTH) {
+    return `is longer than ${ORDER_ID_MAX_LENGTH} characters`
+  }
+  if (!ORDER_ID_PATTERN.test(id)) {
+    return 'must start with a letter or digit and contain only letters, digits, ".", "_", or "-"'
+  }
+  return undefined
 }
 
 /** Trimmed, forward-slashed, canonical project-relative path, or an error reason. */
@@ -224,6 +340,7 @@ function normalizeStringList(value: unknown, label: string, errors: string[]): s
 export function validateDispatch(
   input: DispatchInput,
   options: OrcaOptions,
+  readOnlyAgents: ReadonlySet<string> = DEFAULT_READ_ONLY_AGENT_IDS,
 ): { orders: Order[]; errors: string[] } {
   const errors: string[] = []
   const rawOrders: readonly DispatchOrderInput[] = Array.isArray(input?.orders) ? input.orders : []
@@ -244,8 +361,6 @@ export function validateDispatch(
   }
 
   const defaultAgent = normalizeText(options.defaultAgent) ?? DEFAULT_AGENT
-  const reviewerAgent = normalizeText(options.reviewerAgent) ?? "orca-reviewer"
-  const readOnlyAgents = new Set(["orca-reviewer", "orca-researcher", reviewerAgent])
   const createdAt = Date.now()
   const usedIds = new Set<string>()
   const orders: Order[] = []
@@ -267,6 +382,14 @@ export function validateDispatch(
         id = orderId(index)
       } else {
         id = provided
+        const problem = orderIdProblem(provided)
+        if (problem) {
+          const shown =
+            provided.length > 48 ? `${provided.slice(0, 48)}…` : provided
+          errors.push(
+            `${label}.id ${JSON.stringify(shown)} is not a valid order id: ${problem}.`,
+          )
+        }
       }
     }
     if (usedIds.has(id)) {
@@ -353,13 +476,6 @@ export function validateDispatch(
   return errors.length === 0 ? { orders, errors } : { orders: [], errors }
 }
 
-/** `vcs.status()`/`vcs.diff()` answer with `{ data }`; accept a bare array too. */
-function collectEntries<T>(value: unknown): T[] {
-  if (Array.isArray(value)) return value as T[]
-  const data = (value as { data?: unknown } | null | undefined)?.data
-  return Array.isArray(data) ? (data as T[]) : []
-}
-
 export function childSessionIDFrom(result: unknown): string | undefined {
   const value = result as
     | { metadata?: { sessionID?: unknown }; output?: { sessionID?: unknown } | string }
@@ -378,13 +494,18 @@ export function childSessionIDFrom(result: unknown): string | undefined {
 /**
  * Register the `orca_dispatch` tool. It is direct-only (`codemode: false`) because it
  * has side effects: a run is created and children are spawned.
+ *
+ * Code Mode boundary: do not enable Code Mode on this tool. Future Code Mode read-only
+ * fan-out must ship as a separate tool and reuse this ledger, the report tracker and the
+ * `orca_verify` evidence model, so every child stays attributable and verifiable.
  */
 export async function registerDispatch(
   ctx: OrcaContext,
   store: LedgerStore,
   options: OrcaOptions,
+  registrations: OrcaRegistration[] = [],
 ): Promise<void> {
-  await ctx.tool.transform((editor) => {
+  const registration = await ctx.tool.transform((editor) => {
     editor.add({
       name: TOOL_NAME,
       description: DISPATCH_DESCRIPTION,
@@ -392,35 +513,87 @@ export async function registerDispatch(
       output: dispatchOutputSchema as any,
       options: { codemode: false },
       execute: async (raw, context) => {
+        const startedAt = Date.now()
+        const rootSessionID = context.sessionID
+        const requested = (raw as DispatchInput | null | undefined)?.orders
+        const requestedCount = Array.isArray(requested) ? requested.length : 0
+        let runID: string | undefined
+
+        const emitError = (
+          phase: "validate" | "create" | "spawn" | "bind",
+          errorKind: "validation" | "storage" | "unavailable" | "unknown",
+          errorCode: string,
+        ): void => {
+          emitDiagnostic(ctx, {
+            event: "dispatch.error",
+            ...(runID !== undefined ? { runID } : {}),
+            rootSessionID,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            outcome: "error",
+            errorKind,
+            errorCode,
+            data: { orders: requestedCount, phase },
+          })
+        }
+
+        emitDiagnostic(ctx, {
+          event: "dispatch.start",
+          rootSessionID,
+          data: { orders: requestedCount },
+        })
+
         if (String(context.agent) !== "orca") {
+          emitError("validate", "validation", "agent")
           throw new Error("orca_dispatch is only available to the Orca agent.")
         }
 
-        const { orders, errors } = validateDispatch((raw ?? {}) as DispatchInput, options)
+        const { orders, errors } = validateDispatch(
+          (raw ?? {}) as DispatchInput,
+          options,
+          readOnlyAgentIds(ctx),
+        )
         if (errors.length > 0) {
+          emitError("validate", "validation", "invalid_input")
           throw new Error(`orca_dispatch rejected:\n${errors.join("\n")}`)
         }
 
-        const root = await ctx.session.get({ sessionID: context.sessionID })
+        const root = await ctx.session
+          .get({ sessionID: context.sessionID })
+          .catch((error) => {
+            emitError("validate", "unknown", "session_lookup")
+            throw error
+          })
         if (root?.parentID) {
+          emitError("validate", "validation", "child_session")
           throw new Error("orca_dispatch is only available to the Orca agent.")
         }
 
-        const status = await ctx.vcs.status()
-        const diff = await ctx.vcs.diff({ mode: "working", context: 3, untracked: "files" })
-        const baseline = makeBaseline(
-          collectEntries<StatusEntry>(status),
-          collectEntries<DiffEntry>(diff),
-        )
-
-        const run = await store.create({
-          rootSessionID: context.sessionID,
-          orders,
-          baseline,
+        const captureBaseline = async (): Promise<Baseline> => {
+          const status = await ctx.vcs.status()
+          const diff = await ctx.vcs.diff({ mode: "working", context: 3, untracked: "files" })
+          return makeBaseline(status, diff)
+        }
+        const baseline = await captureBaseline().catch((error) => {
+          emitError("create", "unavailable", "baseline")
+          throw error
         })
+
+        const run = await store
+          .create({
+            rootSessionID: context.sessionID,
+            orders,
+            baseline,
+          })
+          .catch((error) => {
+            emitError("create", "storage", "create")
+            throw error
+          })
+        runID = run.id
 
         await Promise.allSettled(
           orders.map(async (order) => {
+            const orderStartedAt = Date.now()
+            let bound = false
             try {
               const result = await Effect.runPromise(
                 context.tool.call("subagent", {
@@ -432,12 +605,34 @@ export async function registerDispatch(
               )
               const childSessionID = childSessionIDFrom(result)
               if (!childSessionID) {
+                emitDiagnostic(ctx, {
+                  event: "order.stage",
+                  runID: run.id,
+                  orderID: order.id,
+                  rootSessionID,
+                  durationMs: Math.max(0, Date.now() - orderStartedAt),
+                  outcome: "error",
+                  errorKind: "unavailable",
+                  errorCode: "no_session_id",
+                  data: { stage: "failed" },
+                })
                 await store.setStage(run.id, order.id, "failed", {
                   note: "subagent returned no session id",
                 })
                 return
               }
               await store.setStage(run.id, order.id, "running", { childSessionID })
+              bound = true
+              emitDiagnostic(ctx, {
+                event: "order.stage",
+                runID: run.id,
+                orderID: order.id,
+                rootSessionID,
+                childSessionID,
+                durationMs: Math.max(0, Date.now() - orderStartedAt),
+                outcome: "ok",
+                data: { stage: "running" },
+              })
               // A fast child can report before the ledger binds the id; replay any
               // report that arrived while the order had no child.
               try {
@@ -446,6 +641,17 @@ export async function registerDispatch(
                 console.warn("[orca] failed to flush pending reports", error)
               }
             } catch (error) {
+              emitDiagnostic(ctx, {
+                event: "order.stage",
+                runID: run.id,
+                orderID: order.id,
+                rootSessionID,
+                durationMs: Math.max(0, Date.now() - orderStartedAt),
+                outcome: "error",
+                errorKind: "unknown",
+                errorCode: bound ? "bind_failed" : "spawn_failed",
+                data: { stage: "failed" },
+              })
               await store.setStage(run.id, order.id, "failed", {
                 note: String(error).slice(0, 500),
               })
@@ -453,7 +659,10 @@ export async function registerDispatch(
           }),
         )
 
-        const latest = await store.get(run.id)
+        const latest = await store.get(run.id).catch((error) => {
+          emitError("bind", "unknown", "bind")
+          throw error
+        })
         const current = new Map((latest?.orders ?? []).map((order) => [order.id, order]))
         const spawned: DispatchOutput["orders"] = orders.map((order) => {
           const live = current.get(order.id) ?? order
@@ -464,9 +673,22 @@ export async function registerDispatch(
           }
         })
 
+        emitDiagnostic(ctx, {
+          event: "dispatch.ok",
+          runID: run.id,
+          rootSessionID,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          outcome: "ok",
+          data: {
+            orders: orders.length,
+            spawned: spawned.filter((order) => order.childSessionID !== undefined).length,
+          },
+        })
+
         const output: DispatchOutput = { runID: run.id, orders: spawned }
         return { output }
       },
     })
   })
+  registrations.push(registration)
 }

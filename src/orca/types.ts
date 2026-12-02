@@ -15,6 +15,7 @@ export type Stage =
 export type ReportStatus =
   | "done"
   | "blocked"
+  | "needs-agent"
   | "needs-decision"
   | "needs-info"
   | "needs-review"
@@ -213,6 +214,24 @@ export interface VerifyOutput {
   checks: CheckResult[]
 }
 
+/** Diagnostics verbosity; `debug` is the most verbose. */
+export type DiagnosticsLevel = "debug" | "info" | "warn" | "error"
+
+/**
+ * Opt-in, bounded diagnostics. Disabled by default: when omitted or when
+ * `enabled` is not exactly `true`, every diagnostics call is a no-op.
+ */
+export interface DiagnosticsOptions {
+  /** Default false. Only `true` turns diagnostics on. */
+  enabled?: boolean
+  /** Minimum retained level. Default "info". */
+  level?: DiagnosticsLevel
+  /** Ring buffer size. Default 1000; values above the hard cap of 5000 clamp. */
+  maxEvents?: number
+  /** Write one JSON line per accepted event to the console. Default false. */
+  console?: boolean
+}
+
 export interface OrcaOptions {
   /** Hard cap on orders per dispatch. Default 8. */
   maxOrders?: number
@@ -226,6 +245,8 @@ export interface OrcaOptions {
   mobilePrefixEntry?: boolean
   /** Enable the optional `/orca` command. */
   command?: boolean
+  /** Opt-in, redacted, bounded diagnostics. Disabled by default. */
+  diagnostics?: DiagnosticsOptions
 }
 
 export interface CreateRunInput {
@@ -284,8 +305,14 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
     ...(run.baseline ? { baselineAt: run.baseline.capturedAt } : {}),
     orders: run.orders.map((order) => {
       // A verified verdict is only current when we can read the tree and its fingerprint
-      // matches. An unavailable current fingerprint is not a match.
-      const stale = order.verify !== undefined && order.verify.fingerprint !== currentFingerprint
+      // matches. An unavailable current fingerprint is not a match, and a legacy verdict
+      // with no stored fingerprint must fail closed rather than compare `undefined` to
+      // `undefined` as equal.
+      const stale =
+        order.verify !== undefined &&
+        (currentFingerprint === undefined ||
+          order.verify.fingerprint === undefined ||
+          order.verify.fingerprint !== currentFingerprint)
       const staleReason =
         currentFingerprint === undefined
           ? "current tree state unavailable"
@@ -296,9 +323,14 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
         stage: order.stage,
         agent: order.agent,
         files: order.files,
-        childSessionID: order.childSessionID,
-        verdict: stale ? undefined : order.verify?.verdict,
-        note: order.note,
+        // Optional view fields are omitted, never present as `undefined`. The
+        // host decodes RPC output with an Effect schema where an optional key
+        // must be absent; a present `undefined` fails as `rpc.invalid_output`.
+        ...(order.childSessionID !== undefined
+          ? { childSessionID: order.childSessionID }
+          : {}),
+        ...(!stale && order.verify !== undefined ? { verdict: order.verify.verdict } : {}),
+        ...(order.note !== undefined ? { note: order.note } : {}),
         checks: order.verify?.checks ?? order.report?.checks ?? [],
         reasons: [...(order.verify?.reasons ?? []), ...(stale ? [staleReason] : [])],
         changedFiles: order.verify?.attributed ?? [],
@@ -310,9 +342,11 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
       id: decision.id,
       question: decision.question,
       options: decision.options,
-      recommendation: decision.recommendation,
       status: decision.status,
-      answer: decision.answer,
+      ...(decision.recommendation !== undefined
+        ? { recommendation: decision.recommendation }
+        : {}),
+      ...(decision.answer !== undefined ? { answer: decision.answer } : {}),
     })),
     unattributed: [...unattributed].sort(),
   }

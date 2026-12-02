@@ -8,8 +8,10 @@ the run is tracked in a durable ledger.
 
 ## Status
 
-Phase 1 and Phase 2 are complete; `v0.1.0` shipped after the Kimi K3.1 Pro gate at
-`c56759d`.
+Phase 1 and Phase 2 are complete. `v0.1.0` shipped after the Kimi K3.1 Pro gate at
+`c56759d`, and `v0.2.0` renamed the plugin to Orca. The diagnostics, doctor, and
+release-readiness work in this checkout is not yet committed; see
+[Release readiness](#release-readiness) for exactly what has and has not been run.
 
 - `orca` primary agent with native `instructions.selected/unselected` mode text
 - Four hidden roster subagents: `orca-builder`, `orca-general`, `orca-reviewer`,
@@ -19,16 +21,27 @@ Phase 1 and Phase 2 are complete; `v0.1.0` shipped after the Kimi K3.1 Pro gate 
 - `orca_verify` — run-scoped verification: requires VCS and baseline evidence, subtracts
   the baseline, attributes paths, runs acceptance checks, re-reads the tree after checks,
   fingerprints the verdict, and fails closed on incomplete evidence
-- Durable ledger (`ctx.storage`) with stages, decisions, notification dedupe, child index,
-  root-scoped queues, and startup reconciliation; a new report or resume clears old verdicts
+- Durable ledger (`ctx.storage`) with stages, child index, root-scoped queues, and startup
+  reconciliation; a new report or resume clears old verdicts
+- Ledger-level decisions and notification dedupe are implemented and tested, but no
+  production path writes them yet, so they do not change user-facing behavior
 - Session tracker for `session.inbox.enqueued` subagent reports, execution resume/failure,
   and pre-bind report buffering
 - `orca.state` RPC plus `changed` events; verified verdicts are marked stale when the
   tree fingerprint no longer matches
 - Desktop Run panel with evidence, incomplete-check warnings, open-child, native Review diff,
-  and Unverified labels
-- Per-run summary in `instructions.entry`, serialized per root, so runs survive compaction
-- 164 unit tests, clean typecheck, GUI bundle build
+  and Unverified labels; its controller follows the session's current server, coalesces
+  change-event bursts, and drops stale responses
+- Opt-in diagnostics with bounded in-memory retention, a closed event/data allowlist,
+  hashed session IDs, and a filtered `diagnosticsExport` RPC; off unless
+  `diagnostics.enabled` is exactly `true`
+- `doctor` RPC: bounded, no-model health checks for storage, agents, tools, skill, VCS,
+  and linked worktrees
+- Bounded per-root run context in `instructions.entry`: one entry per root, capped at 8
+  runs and 1800 characters, actionable runs first, with an honest overflow pointer to the
+  Run panel. Old `orca.run.*` entries are migrated on the first change or state access and
+  removed in full, so runs survive compaction without unbounded growth
+- Single `bun run check` gate covering typecheck, all tests, and the GUI bundle build
 
 Phase 3 (worktree isolation, budgets, Code Mode read-only fan-out, history) is deferred
 until real usage demonstrates a need.
@@ -38,12 +51,18 @@ Known limitations:
 - Ignored-file mutations are outside VCS fingerprint coverage.
 - The `prune`/update race is dormant because `prune` has no production caller; fix it
   before enabling prune.
-- Summary instruction entries and the `latestRevision` map need retention cleanup.
+- The model-visible run context is a bounded digest, not the full ledger: settled runs
+  beyond the run/character cap are omitted from `instructions.entry` and remain available
+  through the Run panel and `orca.state`. The digest says more runs exist rather than
+  printing a unique total it cannot know without unbounded id tracking.
 - The Run tab title is static and the panel needs final visual polish.
+- Diagnostics are intentionally in-memory only per plugin context; export before a server
+  restart if you need to keep the events.
 - Final chat reports are point-in-time snapshots; the RPC and panel show when a verdict
   has gone stale.
 - The official mobile app has no agent picker, so mobile is supervision-first: start runs
-  on desktop/TUI, then steer, answer, and approve from the phone.
+  on desktop/TUI, then steer, answer, and approve from the phone. There is no automated
+  phone or mobile-app smoke; the mobile checklist item is a human phone check.
 
 ## Install (local)
 
@@ -57,11 +76,52 @@ Add the plugin to `opencode.json`:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["/absolute/path/to/opencode-orca"]
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-orca",
+      "options": {
+        // Diagnostics are off unless this is exactly true. Omitting them is the same as false.
+        "diagnostics": { "enabled": false }
+      }
+    }
+  ]
 }
 ```
 
-Then select **Orca** in the agent picker (or set `default_agent: "orca"`).
+A bare `"plugins": ["/absolute/path/to/opencode-orca"]` entry also works when you need no
+options. Then select **Orca** in the agent picker (or set `default_agent: "orca"`).
+
+For a local development plugin, enable diagnostics explicitly. `level` is the minimum
+retained level (`debug`, `info`, `warn`, or `error`; default `info`): use `info` for
+lifecycle outcomes or `debug` for the most detail. `console` mirrors each accepted event
+as one `[orca-diag]` JSON line:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-orca",
+      "options": {
+        "diagnostics": {
+          "enabled": true,
+          "level": "debug",
+          "console": true,
+          "maxEvents": 2000
+        }
+      }
+    }
+  ]
+}
+```
+
+`maxEvents` defaults to 1000 and clamps to the hard cap of 5000. The other implemented
+options are `maxOrders` (default 8), `defaultChecks`, `defaultAgent` (default
+`orca-general`), and `reviewerAgent` (default `orca-reviewer`).
+
+Orca registers a custom `defaultAgent`/`reviewerAgent` alias only when that id does not
+already exist. A custom `reviewerAgent` counts as read-only only when Orca created the
+alias; a canonical or pre-existing agent named there keeps its own contract, so empty-file
+orders fail closed unless the agent is a registered read-only one.
 
 ## Use
 
@@ -71,35 +131,272 @@ The Run panel shows the ledger for the current session.
 
 Run ids look like `run_94b9c47da398`.
 
+## Run panel
+
+The desktop panel shows the session's runs, orders grouped by stage, acceptance and
+reviewer evidence (including incomplete checks), open decisions, changed files with the
+native diff, an open-child action, and unattributed changes. It labels a returned child
+`Unverified` and marks a verified order stale when the tree changes. The controller reads
+the session's current server on each fetch, re-subscribes after a daemon restart or
+re-authentication, coalesces change-event bursts into one refresh, and drops a response a
+newer request overtook. The chat report remains the source of truth on mobile.
+
+Two actions sit beside the ledger. **Run doctor** calls the bounded no-model `doctor` RPC
+and reports only overall health, or the failed check names and codes; it never shows host
+or path detail. **Copy diagnostics** asks `diagnosticsExport` for the oldest 200 events and
+copies them as JSON; the RPC itself accepts a limit up to 1000, but the panel copy is
+deliberately small. It reports `copied`, `disabled` when diagnostics are off, or an error
+separated by export and clipboard stage, without echoing the payload.
+
+## Diagnostics
+
+Diagnostics are opt-in. Unless `diagnostics.enabled` is exactly `true`, every diagnostics
+call is a no-op. `level` is the minimum retained level and `console` (default `false`)
+adds one console line per accepted event.
+
+Retention is bounded and in memory, per plugin context: a ring of 1000 events by default
+(`maxEvents`, hard cap 5000). When it is full, the oldest event is evicted and counted in
+`dropped`. Events are never persisted and never uploaded; export before restarting the
+server if you need to keep them.
+
+The envelope is closed and versioned (`v: 1`). Data is a small per-event allowlist of
+counts, enums, and booleans. Prompts, messages, code, command text or output, file
+contents, paths, URLs, environment values, and raw `Error` objects have no field to travel
+in. Session IDs are replaced with the first 12 hex characters of their SHA-256 hash
+(`rootSessionIDHash`, `childSessionIDHash`); run and order IDs must be internal tokens.
+
+`diagnosticsExport` accepts `runID`, `since` (inclusive epoch milliseconds), `minLevel`
+(or the `level` alias), `limit` (default and maximum 1000), and `order` (`"newest"` by
+default, or `"oldest"`). The result states `v`, `enabled`, `order`, `events`, `total`
+before the limit was applied, `truncated`, and `dropped`. Disabled diagnostics export an
+empty, `enabled: false` result. Returned envelopes are copies, so a caller cannot mutate
+the buffer.
+
+## Doctor and RPC
+
+The `orca` RPC exposes `state`, `diagnosticsExport`, and `doctor`, plus `changed` events.
+`state` returns `{ runs }` views for a root session; `changed` carries `rootSessionID`,
+`runID`, and `revision`.
+
+`doctor` is a bounded, no-model health probe. It makes no provider or model call and
+returns `{ ok, checks }`, one row per check, each with a closed `name` and, on failure, a
+token `code`:
+
+- `storage` — set, get, remove roundtrip
+- `storage_scan` — durable scan used by startup reconciliation
+- `agents` — `orca` and the four roster ids registered
+- `tools` — `orca_dispatch` and `orca_verify` present and `codemode: false`
+- `skill` — the `orca` skill registered and readable
+- `vcs` — a provider and readable tree-fingerprint evidence
+- `worktree` — a coherent location, and a linked worktree listed in the project inventory
+
+Each check has a 2 s timeout and its own guard, so one failure does not hide the rest.
+Codes such as `agent_missing`, `tool_codemode_enabled`, `vcs_evidence_unavailable`,
+`worktree_not_listed`, and `timeout` name the failure without exposing paths, host values,
+prompts, or raw errors. A healthy report has `ok: true` with every check `ok`.
+
 ## Develop
 
+Run the single local gate before committing:
+
 ```bash
+bun run check
+```
+
+`check` runs the typecheck, all tests, the GUI bundle build, and asserts that
+`dist/gui-experimental.cjs` exists. The individual steps remain available:
+
+```bash
+bun run typecheck
 bun test
-bunx tsc --noEmit
 bun run build:gui
 ```
 
-Live smoke test in a scratch project:
+### Host smoke
+
+`scripts/host-smoke.ts` drives the installed `opencode` CLI over raw loopback HTTP. It
+creates a disposable git repo under `/tmp/opencode`, writes a project `opencode.json`
+that points at this source worktree and enables diagnostics (`info`, a 2000-event bounded
+buffer, console off), starts `opencode serve` with an isolated `XDG_CONFIG_HOME` on
+`127.0.0.1` and an ephemeral port, and stops the server in a `finally`. Scratch artifacts
+and a redacted server log are kept for diagnosis; the announced password is never printed.
 
 ```bash
-cd /tmp/opencode/orca-smoke
-opencode run --standalone --auto --agent orca --model opencode-go/deepseek-v4.1-flash \
-  "Use orca_dispatch with one read-only order: agent orca-researcher, prompt 'Run pwd and report it.'"
+bun run smoke:host -- --scenario doctor
+bun run smoke:host -- --scenario canonical
+bun run smoke:host -- --scenario worktree
 ```
+
+These scenarios are opt-in and are not part of `bun run check`. Run them on the target
+host and read the printed verdict. The results on the development host are recorded under
+[Release readiness](#release-readiness); they are local, not a CI run.
+
+- `doctor` makes **zero provider calls**. It waits for the plugin RPC, calls
+  `POST /api/rpc/orca/doctor?location[directory]=<scratch>` with `{ "input": {} }`,
+  requires every doctor check and `ok: true`, then exports diagnostics and asserts
+  `enabled`, `setup.start`/`setup.ok`, and the closed event/data allowlist (no prompts,
+  commands, paths, contents, raw session ids, or password).
+- `canonical` uses `opencode-go/deepseek-v4.1-flash` with agent `orca`. It performs the
+  same no-model doctor check, creates an explicit root session, and spends **at most two
+  provider-backed root prompts** in that session: one `orca_dispatch` of a single
+  read-only `orca-researcher` order (`files: []`, `acceptance: []`, inspect with native
+  read-only tools only), then one `orca_verify` for that run after waiting for the child
+  report through `orca.state`. The dispatched researcher runs as part of the first
+  prompt. It asserts verified, no unattributed files, and the
+  `dispatch.ok`/`track.report`/`verify.ok` diagnostics. The smoke config supplies
+  `defaultChecks: ["git status --porcelain"]` so an empty-acceptance read-only order has
+  non-mutating evidence; the log, isolated config, and result files are gitignored so
+  they cannot appear as tree changes.
+- `worktree` also uses `opencode-go/deepseek-v4.1-flash` with agent `orca` and spends
+  **exactly two provider-backed root prompts**. It creates a sibling linked checkout
+  through OpenCode's own `POST /api/worktree` inventory (not a raw `git worktree add`),
+  confirms the location resolves to the same project with `doctor` healthy at the linked
+  root, then dispatches one `orca-builder` order that writes `smoke.txt` with an exact
+  line and an acceptance command that tests that line. The second prompt calls
+  `orca_verify` on the same run. It asserts verified, `smoke.txt` attributed, no
+  unattributed changes, and one each of `dispatch.ok`/`track.report`/`verify.ok` before
+  the restart. With no further provider work it edits `smoke.txt` externally, asserts the
+  view is `stale: true` and omits the verdict, exports diagnostics to
+  `diagnostics-before-restart.json`, restarts the isolated server against the same
+  project and storage, and asserts doctor stays healthy plus the same revision, run, and
+  stale view survive with no replayed report. This scenario is implemented and unit-tested;
+  it last passed on the prior build recorded under Release readiness, not on this candidate.
+- Budget: `canonical` and `worktree` never retry either prompt. If the first prompt or the
+  child report times out, the scenario stops without spending the second invocation. If
+  the second prompt fails or verification does not settle, it stops and keeps
+  `failure.json` and the redacted log. There is no third prompt and no automatic re-run;
+  the provider budget is enforced before every prompt and checked again at the end.
+- Each scenario prints only health/verdict/stale/event counts and the scratch (and linked)
+  path. A non-zero exit means the scenario failed; inspect that scratch directory.
+
+## Release readiness
+
+This records the readiness of the current checkout on the development host. It is not a
+GitHub CI run and not a complete release sign-off. The provider-backed canonical and
+worktree smokes were last run on 2026-12-01 against an earlier build; the candidate has not
+been re-smoked there because the sign-off brief prohibited provider calls.
+
+### Verified on this checkout
+
+- [x] `bun run check` passes: typecheck, the full suite (431 tests), the GUI bundle build,
+      and the `dist/gui-experimental.cjs` existence check.
+- [x] Deterministic lifecycle, restart reconciliation, plugin setup, RPC, GUI controller,
+      and view tests pass.
+- [x] Guardrails prove `orca_dispatch` and `orca_verify` remain registered `codemode: false`
+      and the roster stays read-only restricted. Code Mode read-only fan-out remains future,
+      separate work.
+- [x] `doctor` reports 7/7 healthy on both the live candidate and an isolated no-provider
+      host, including storage, agents, tools, skill, VCS, and worktree checks.
+- [x] An isolated diagnostics run recorded `setup.start` and `setup.ok` with `dropped: 0`.
+- [x] The run context is bounded per root (at most 8 runs and 1800 characters), prioritizes
+      actionable runs, and is historical: after compaction it never claims the current
+      tree is verified.
+- [x] Diagnostics stay disabled unless `diagnostics.enabled` is exactly `true`; export is
+      bounded, filtered, and redacted by construction.
+
+### Deferred: provider host smoke for this candidate (not run)
+
+Re-run these before release. Each spends at most two provider-backed root prompts.
+
+- [ ] `bun run smoke:host -- --scenario canonical`: one read-only researcher order verifies
+      with no unattributed files.
+- [ ] `bun run smoke:host -- --scenario worktree`: the builder writes `smoke.txt`, the run
+      verifies, an external edit makes the view stale, and a restart preserves the stale
+      view with no replayed report.
+
+Prior-build evidence, kept for context and **not** a pass for this candidate:
+
+- [x] Canonical smoke verified one read-only researcher order (2026-12-01, prior build).
+- [x] Worktree smoke verified the builder order with zero unattributed changes, `stale:
+      true` after an external edit, and the stale view plus revision survived a restart with
+      zero replayed run events (2026-12-01, prior build).
+- [x] Diagnostics exports showed the expected `dispatch`, `track`, and `verify` events with
+      `dropped: 0` (2026-12-01, prior build).
+
+### Deferred: manual desktop sign-off (blocked on desktop access)
+
+These are the only checks that can prove the GUI's visual contract. Record a screenshot or a
+short note for each step as pass evidence; "the tests pass" is not evidence here.
+
+**Desktop controls**
+
+1. Open a session with Orca selected, start a run with one writable order, and open the Run
+   panel.
+2. Press **Run doctor**. While it runs the button is disabled and `aria-busy="true"`; when it
+   settles a success toast appears, or an error toast naming only the check and code.
+3. With diagnostics disabled, press **Copy diagnostics** and confirm the "Diagnostics are
+   disabled." toast. Enable diagnostics, repeat, and confirm "Diagnostics copied." plus
+   clipboard JSON with no prompts, paths, commands, or raw session IDs.
+4. Press **Copy diagnostics** twice quickly while it is busy: the second click is ignored and
+   only one toast appears.
+5. Click **Open child** on a returned order: the child session opens in a focused tab.
+6. Click a changed file's **Open diff**: native Review focuses that path. With Review
+   inactive, the "Review is not available for this session." toast appears instead.
+7. Switch or reconnect the session's server and confirm the panel follows the new server,
+   refetches once, and shows no stale rows or duplicate toasts.
+
+Pass evidence: screenshots or notes for steps 2–7, including the toast text and the child tab
+or focused diff path.
+
+**Stale verdict hiding**
+
+1. Dispatch and verify a run with at least one changed file.
+2. Confirm the order shows **Verified** and its verdict, and the run summary counts it as
+   verified.
+3. Edit one changed file outside Orca so the tree fingerprint changes.
+4. Let the panel refresh or reopen it. The order must show **Verified · tree changed**, the
+   verdict must be absent, and the summary must count it as **stale**, not verified.
+5. Restore the file, verify again, and confirm the verdict returns.
+
+Pass evidence: before/after screenshots showing the verdict present, then hidden, with
+"tree changed" and the stale count.
+
+### Deferred: manual mobile sign-off (human phone check; no automated smoke)
+
+The mobile panel is mounted as a mobile tab and its view helpers are unit-tested, but there
+is no automated phone or mobile-app smoke. The host-smoke scenarios use the CLI/HTTP surface,
+not the mobile app. Do not mark this passed from a desktop test.
+
+1. Start a run on desktop/TUI, then open the same session on the phone.
+2. Confirm the final chat report is readable: outcome first, then numbered decisions, then
+   evidence, and the last 500 characters still carry the bottom line.
+3. Answer a plain-chat decision from the phone and confirm the run resumes.
+4. After a compaction or a session reopen, ask the root for status and confirm the bounded
+   `orca.context` instruction entry is enough to recover the runs without the Run panel or
+   child browsing.
+5. Confirm entering or leaving Orca on mobile does not double dispatch or change the model.
+
+Pass evidence: screenshots of the report, the answered decision, and the post-compaction
+status reply, plus one note on the phone model and app version.
+
+## Follow-ups
+
+- [ ] Run the desktop controls and stale-verdict checks above when desktop access returns.
+- [ ] Run the mobile phone check above when a phone is available.
+- [ ] Re-run `doctor`, `canonical`, and `worktree` host smokes on this candidate; budget at
+      most two provider-backed prompts per canonical/worktree run.
+- [x] Give `instructions.entry` run context a cleanup lifecycle: one bounded root entry,
+      legacy `orca.run.*` migration, and a 256-run revision cache.
 
 ## Layout
 
 ```
-src/index.ts            server plugin: registration, RPC, tracking
-src/rpc.ts              orca.state + changed event contract
-src/gui.tsx             desktop GUI entry: Run panel + menu item
-src/gui/panel.tsx       ledger rendering and pure view helpers
-src/orca/types.ts    shared contracts
-src/orca/ledger.ts   durable StorageLedger
-src/orca/dispatch.ts orca_dispatch + baseline/validation
-src/orca/agents.ts   agent and skill registration
-src/orca/track.ts    subagent report correlation
-skill/SKILL.md          the doctrine
+src/index.ts             server plugin: registration, RPC, tracking
+src/rpc.ts               orca.state / diagnosticsExport / doctor + changed event schemas
+src/gui.tsx              desktop GUI entry: Run panel + menu item
+src/gui/controller.ts    run data controller: fetch, follow, coalesce, stale-drop
+src/gui/panel.tsx        ledger rendering and pure view helpers
+src/orca/types.ts        shared contracts and plugin options
+src/orca/ledger.ts       durable StorageLedger
+src/orca/dispatch.ts     orca_dispatch + baseline/validation
+src/orca/verify.ts       orca_verify: baselines, checks, attribution, fingerprints
+src/orca/diagnostics.ts  opt-in bounded redacted events + export
+src/orca/doctor.ts       no-model health checks
+src/orca/agents.ts       agent and skill registration
+src/orca/track.ts        subagent report correlation
+src/orca/summary.ts      bounded per-root instructions.entry context
+skill/SKILL.md           the doctrine
+scripts/host-smoke.ts    real-host doctor/canonical/worktree smoke harness
 ```
 
 ## Acknowledgments

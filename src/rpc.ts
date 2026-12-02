@@ -1,5 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import type { RunView } from "./orca/types.ts"
+import { DIAGNOSTIC_EVENT_NAMES, DIAGNOSTIC_SUBSYSTEMS } from "./orca/diagnostics.ts"
+import { DOCTOR_CHECK_CODES, DOCTOR_CHECK_NAMES } from "./orca/doctor.ts"
 
 export const checkResultSchema = {
   type: "object",
@@ -68,6 +70,144 @@ export const runViewSchema = {
   additionalProperties: false,
 } as const
 
+const diagnosticsLevels = ["debug", "info", "warn", "error"] as const
+
+/**
+ * One schema for the per-event allowlist. Each event only writes its own subset
+ * of these keys; the schema states every key that may ever cross the boundary
+ * and forbids anything else.
+ */
+const diagnosticsDataSchema = {
+  type: "object",
+  properties: {
+    phase: {
+      type: "string",
+      enum: [
+        "agents",
+        "skill",
+        "tools",
+        "rpc",
+        "tracking",
+        "scan",
+        "read",
+        "prune",
+        "validate",
+        "create",
+        "spawn",
+        "bind",
+        "baseline",
+        "checks",
+        "attribution",
+        "fingerprint",
+        "resolve",
+        "parse",
+        "flush",
+      ],
+    },
+    agents: { type: "number" },
+    skills: { type: "number" },
+    tools: { type: "number" },
+    runs: { type: "number" },
+    pruned: { type: "number" },
+    operation: {
+      type: "string",
+      enum: ["get", "set", "remove", "scan", "create", "update"],
+    },
+    orders: { type: "number" },
+    spawned: { type: "number" },
+    stage: {
+      type: "string",
+      enum: ["queued", "running", "returned", "verifying", "verified", "failed", "needs-input"],
+    },
+    verdict: { type: "string", enum: ["verified", "unverified", "failed"] },
+    status: {
+      type: "string",
+      enum: ["done", "blocked", "needs-agent", "needs-decision", "needs-info", "needs-review", "unknown"],
+    },
+    method: { type: "string", enum: ["state"] },
+    ok: { type: "boolean" },
+  },
+  additionalProperties: false,
+} as const
+
+/** One versioned diagnostics envelope, exactly as `exportDiagnostics` returns it. */
+export const diagnosticEventSchema = {
+  type: "object",
+  properties: {
+    v: { type: "number", enum: [1] },
+    ts: { type: "number" },
+    level: { type: "string", enum: diagnosticsLevels },
+    event: { type: "string", enum: [...DIAGNOSTIC_EVENT_NAMES] },
+    subsystem: { type: "string", enum: [...DIAGNOSTIC_SUBSYSTEMS] },
+    runID: { type: "string" },
+    orderID: { type: "string" },
+    rootSessionIDHash: { type: "string" },
+    childSessionIDHash: { type: "string" },
+    durationMs: { type: "number" },
+    outcome: {
+      type: "string",
+      enum: ["ok", "error", "skipped", "partial", "incomplete"],
+    },
+    errorKind: {
+      type: "string",
+      enum: ["validation", "storage", "timeout", "unavailable", "unknown"],
+    },
+    errorCode: { type: "string" },
+    data: diagnosticsDataSchema,
+  },
+  required: ["v", "ts", "level", "event", "subsystem"],
+  additionalProperties: false,
+} as const
+
+export const diagnosticsExportFilterSchema = {
+  type: "object",
+  properties: {
+    runID: { type: "string" },
+    since: { type: "number" },
+    minLevel: { type: "string", enum: diagnosticsLevels },
+    level: { type: "string", enum: diagnosticsLevels },
+    limit: { type: "number" },
+    order: { type: "string", enum: ["newest", "oldest"] },
+  },
+  additionalProperties: false,
+} as const
+
+export const diagnosticsExportSchema = {
+  type: "object",
+  properties: {
+    v: { type: "number", enum: [1] },
+    enabled: { type: "boolean" },
+    order: { type: "string", enum: ["newest", "oldest"] },
+    events: { type: "array", items: diagnosticEventSchema },
+    total: { type: "number" },
+    truncated: { type: "boolean" },
+    dropped: { type: "number" },
+  },
+  required: ["v", "enabled", "order", "events", "total", "truncated", "dropped"],
+  additionalProperties: false,
+} as const
+
+export const doctorCheckSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string", enum: [...DOCTOR_CHECK_NAMES] },
+    ok: { type: "boolean" },
+    code: { type: "string", enum: [...DOCTOR_CHECK_CODES] },
+  },
+  required: ["name", "ok"],
+  additionalProperties: false,
+} as const
+
+export const doctorReportSchema = {
+  type: "object",
+  properties: {
+    ok: { type: "boolean" },
+    checks: { type: "array", items: doctorCheckSchema },
+  },
+  required: ["ok", "checks"],
+  additionalProperties: false,
+} as const
+
 export const Orca = Rpc.define({
   id: "orca",
   methods: {
@@ -84,6 +224,18 @@ export const Orca = Rpc.define({
         required: ["runs"],
         additionalProperties: false,
       },
+    },
+    diagnosticsExport: {
+      input: diagnosticsExportFilterSchema,
+      output: diagnosticsExportSchema,
+    },
+    doctor: {
+      input: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      output: doctorReportSchema,
     },
   },
   events: {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { StorageLedger } from "../src/orca/ledger.ts"
+import { PANEL_HISTORY_LIMIT, StorageLedger } from "../src/orca/ledger.ts"
 import type { Order, Run, StorageLike } from "../src/orca/types.ts"
 
 class MemoryStorage implements StorageLike {
@@ -15,6 +15,30 @@ class MemoryStorage implements StorageLike {
 
   async remove(key: string): Promise<void> {
     this.values.delete(key)
+  }
+}
+
+/** Counts writes so a test can prove an unchanged mutation never reached storage. */
+class CountingStorage extends MemoryStorage {
+  writes = 0
+
+  override async set(key: string, value: unknown): Promise<void> {
+    this.writes += 1
+    return super.set(key, value)
+  }
+}
+
+/** Counts run-body reads, not index/metadata reads, for panel-refresh tests. */
+class ReadCountingStorage extends MemoryStorage {
+  runReads = 0
+
+  override async get(key: string): Promise<unknown> {
+    if (key.startsWith("orca/run/")) this.runReads += 1
+    return super.get(key)
+  }
+
+  resetRunReads(): void {
+    this.runReads = 0
   }
 }
 
@@ -75,6 +99,191 @@ class ScanStorage extends MemoryStorage {
       entries: page.map((key) => ({ key, value: this.values.get(key) })),
       ...(next !== undefined ? { next } : {}),
     }
+  }
+}
+
+type StorageOperation = "get" | "set" | "remove"
+
+interface FaultOptions {
+  message?: string
+  /** How many matching calls fail before the rule is exhausted. */
+  count?: number
+  /** Apply the operation and then throw, modelling an ambiguous write. */
+  afterWrite?: boolean
+}
+
+interface FaultRule {
+  operation: StorageOperation
+  prefix: string
+  message: string
+  remaining: number
+  afterWrite: boolean
+}
+
+/**
+ * Storage that can fail chosen operations on matching keys, once or repeatedly.
+ * Several independent rules may be active at once so a test can reproduce
+ * combined faults (for example, a failed write whose cleanup also fails).
+ */
+class FaultStorage extends ScanStorage {
+  private rules: FaultRule[] = []
+
+  fail(operation: StorageOperation, prefix: string, options: FaultOptions = {}): void {
+    this.rules.push({
+      operation,
+      prefix,
+      message: options.message ?? "storage down",
+      remaining: options.count ?? 1,
+      afterWrite: options.afterWrite ?? false,
+    })
+  }
+
+  clearFault(): void {
+    this.rules = []
+  }
+
+  private fault(operation: StorageOperation, key: string): FaultRule | undefined {
+    for (const rule of this.rules) {
+      if (rule.operation !== operation || !key.startsWith(rule.prefix)) continue
+      if (rule.remaining <= 0) continue
+      rule.remaining -= 1
+      return rule
+    }
+    return undefined
+  }
+
+  override async get(key: string): Promise<unknown> {
+    const rule = this.fault("get", key)
+    if (rule) throw new Error(rule.message)
+    return super.get(key)
+  }
+
+  override async set(key: string, value: unknown): Promise<void> {
+    const rule = this.fault("set", key)
+    if (rule) {
+      if (rule.afterWrite) await super.set(key, value)
+      throw new Error(rule.message)
+    }
+    return super.set(key, value)
+  }
+
+  override async remove(key: string): Promise<void> {
+    const rule = this.fault("remove", key)
+    if (rule) {
+      if (rule.afterWrite) await super.remove(key)
+      throw new Error(rule.message)
+    }
+    return super.remove(key)
+  }
+}
+
+/** The process is gone: no further storage call can observe or change state. */
+class CrashError extends Error {
+  constructor() {
+    super("process stopped")
+  }
+}
+
+/**
+ * Storage that dies after a chosen number of writes, deterministically, so a
+ * test can stop at every crash prefix instead of injecting a rejecting write.
+ *
+ * A crash happens *after* the selected write lands: that write is kept, and
+ * every later `get`/`set`/`remove` throws. This means the ledger's compensating
+ * writes (which run when a must-not-happen error escapes) cannot change state
+ * either, exactly as if the process had died before compensation. `reopen`
+ * then models a fresh process reading the same durable state: reads work, and
+ * writes stay refused so recovery cannot be mistaken for repair.
+ */
+class CrashStorage extends ScanStorage {
+  private crashAt: number | undefined
+  private count = 0
+  private stopped = false
+  private readOnly = false
+
+  /** Start counting writes; the process dies after `crashAt` of them land. */
+  arm(crashAt: number): void {
+    this.crashAt = crashAt
+    this.count = 0
+    this.stopped = false
+    this.readOnly = false
+  }
+
+  /** Open the frozen state read-only, as a fresh process would. */
+  reopenForReads(): void {
+    this.stopped = false
+    this.readOnly = true
+  }
+
+  get writesApplied(): number {
+    return this.count
+  }
+
+  private ensureAlive(): void {
+    if (this.stopped) throw new CrashError()
+  }
+
+  override async get(key: string): Promise<unknown> {
+    this.ensureAlive()
+    return super.get(key)
+  }
+
+  override async set(key: string, value: unknown): Promise<void> {
+    this.ensureAlive()
+    if (this.readOnly) throw new CrashError()
+    this.beforeWrite()
+    await super.set(key, value)
+    this.afterWrite()
+  }
+
+  override async remove(key: string): Promise<void> {
+    this.ensureAlive()
+    if (this.readOnly) throw new CrashError()
+    this.beforeWrite()
+    await super.remove(key)
+    this.afterWrite()
+  }
+
+  private beforeWrite(): void {
+    if (this.crashAt === undefined || this.count < this.crashAt) return
+    this.stopped = true
+    throw new CrashError()
+  }
+
+  private afterWrite(): void {
+    this.count += 1
+    if (this.crashAt !== undefined && this.count >= this.crashAt) this.stopped = true
+  }
+}
+
+function runKeys(storage: MemoryStorage): string[] {
+  return [...storage.values.keys()].filter((key) => key.startsWith("orca/run/"))
+}
+
+function runIDs(storage: MemoryStorage): string[] {
+  return runKeys(storage).map((key) => key.slice("orca/run/".length))
+}
+
+async function seededStorage(previous: boolean): Promise<{
+  storage: CrashStorage
+  previous?: Run
+}> {
+  const storage = new CrashStorage(2)
+  if (!previous) return { storage }
+
+  const ledger = new StorageLedger(storage)
+  const run = await ledger.create(input("ses_root"))
+  return { storage, previous: run }
+}
+
+/** The ledger logs expected rollback/cleanup failures; keep test output quiet. */
+async function withoutWarnings<T>(run: () => Promise<T>): Promise<T> {
+  const original = console.warn
+  console.warn = () => {}
+  try {
+    return await run()
+  } finally {
+    console.warn = original
   }
 }
 
@@ -167,6 +376,330 @@ describe("StorageLedger", () => {
     expect(await ledger.update("run_missing", () => {})).toBeUndefined()
   })
 
+  test("an unchanged update writes nothing, keeps the revision, and does not emit", async () => {
+    const storage = new CountingStorage()
+    const changes: Run[] = []
+    const ledger = new StorageLedger(storage, (run) => changes.push(run))
+    const run = await ledger.create(input("ses_root"))
+    const writesAfterCreate = storage.writes
+    const eventsAfterCreate = changes.length
+
+    const untouched = await ledger.update(run.id, () => {})
+    expect(untouched?.revision).toBe(run.revision)
+    expect(untouched?.updatedAt).toBe(run.updatedAt)
+
+    // A mutation that rewrites the same values is also unchanged.
+    const reverted = await ledger.update(run.id, (draft) => {
+      const goal = draft.orders[0]!.goal
+      draft.orders[0]!.goal = "temporary"
+      draft.orders[0]!.goal = goal
+    })
+    expect(reverted?.revision).toBe(run.revision)
+
+    expect(storage.writes).toBe(writesAfterCreate)
+    expect(changes).toHaveLength(eventsAfterCreate)
+    expect((await ledger.get(run.id))?.revision).toBe(run.revision)
+  })
+
+  test("reapplying stored values is a no-op while a real mutation still writes", async () => {
+    const storage = new CountingStorage()
+    const changes: Run[] = []
+    const ledger = new StorageLedger(storage, (run) => changes.push(run))
+    const run = await ledger.create(input("ses_root"))
+
+    const running = await ledger.setStage(run.id, "W1", "running", {
+      childSessionID: "ses_child",
+    })
+    expect(running?.revision).toBe(1)
+    let writes = storage.writes
+    let events = changes.length
+
+    const sameStage = await ledger.setStage(run.id, "W1", "running", {
+      childSessionID: "ses_child",
+    })
+    expect(sameStage?.revision).toBe(1)
+    expect(storage.writes).toBe(writes)
+    expect(changes).toHaveLength(events)
+
+    const sameOrder = await ledger.setOrder(run.id, "W1", {
+      goal: "Goal W1",
+      childSessionID: "ses_child",
+    })
+    expect(sameOrder?.revision).toBe(1)
+    expect(storage.writes).toBe(writes)
+    expect(changes).toHaveLength(events)
+
+    const returned = await ledger.setStage(run.id, "W1", "returned", { note: "done" })
+    expect(returned?.revision).toBe(2)
+    expect(storage.writes).toBeGreaterThan(writes)
+    expect(changes).toHaveLength(events + 1)
+
+    writes = storage.writes
+    events = changes.length
+    const sameTerminal = await ledger.setStage(run.id, "W1", "returned", { note: "done" })
+    expect(sameTerminal?.revision).toBe(2)
+    expect(storage.writes).toBe(writes)
+    expect(changes).toHaveLength(events)
+  })
+
+  test("a repeated decision answer is unchanged and a new answer writes", async () => {
+    const storage = new CountingStorage()
+    const changes: Run[] = []
+    const ledger = new StorageLedger(storage, (run) => changes.push(run))
+    const run = await ledger.create(input("ses_root"))
+    const decided = await ledger.addDecision(run.id, {
+      question: "Ship?",
+      options: ["yes", "no"],
+    })
+    const decisionID = decided!.decisions[0]!.id
+
+    const answered = await ledger.answerDecision(run.id, decisionID, "yes")
+    expect(answered?.revision).toBe(2)
+    const writes = storage.writes
+    const events = changes.length
+
+    const repeated = await ledger.answerDecision(run.id, decisionID, "yes")
+    expect(repeated?.revision).toBe(2)
+    expect(storage.writes).toBe(writes)
+    expect(changes).toHaveLength(events)
+
+    const changed = await ledger.answerDecision(run.id, decisionID, "no")
+    expect(changed?.revision).toBe(3)
+    expect(storage.writes).toBeGreaterThan(writes)
+  })
+
+  test("concurrent identical mutations serialize into one write and one revision", async () => {
+    const storage = new SlowStorage(1)
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root", [order("W1")]))
+
+    const [first, second] = await Promise.all([
+      ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child" }),
+      ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child" }),
+    ])
+
+    expect(first?.revision).toBe(1)
+    expect(second?.revision).toBe(1)
+    const stored = await ledger.get(run.id)
+    expect(stored?.revision).toBe(1)
+    expect(stored?.orders[0]!.stage).toBe("running")
+    expect(stored?.orders[0]!.childSessionID).toBe("ses_child")
+  })
+
+  test("listForPanel bounds settled history without hiding open work or deleting data", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+
+    const open = await ledger.create(input("ses_root", [order("W1")]))
+    runAt(storage, open, 0, "running")
+
+    const settled: Run[] = []
+    for (let i = 0; i < PANEL_HISTORY_LIMIT + 3; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 1_000, "verified")
+      settled.push(run)
+    }
+
+    const all = await ledger.list("ses_root")
+    expect(all).toHaveLength(PANEL_HISTORY_LIMIT + 4)
+
+    const panel = await ledger.listForPanel("ses_root")
+    expect(panel.map((run) => run.id)).toContain(open.id)
+    // The newest settled run is active and already inside the bounded slice.
+    expect(panel.filter((run) => run.id !== open.id)).toHaveLength(PANEL_HISTORY_LIMIT)
+    expect(panel.map((run) => run.id)).toContain(settled.at(-1)!.id)
+    expect(panel.map((run) => run.id)).not.toContain(settled[0]!.id)
+
+    // Still newest first, and nothing was removed from storage or the index.
+    expect(panel.map((run) => run.updatedAt)).toEqual(
+      [...panel.map((run) => run.updatedAt)].sort((a, b) => b - a),
+    )
+    expect((await ledger.list("ses_root")).map((run) => run.id)).toEqual(
+      all.map((run) => run.id),
+    )
+    expect(storage.values.has(`orca/run/${settled[0]!.id}`)).toBe(true)
+    expect(storage.values.get("orca/index/ses_root")).toEqual(
+      expect.arrayContaining(all.map((run) => run.id)),
+    )
+  })
+
+  test("listForPanel keeps an old active run and an open decision beyond the bound", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+
+    const decided = await ledger.create(input("ses_root", [order("W1")]))
+    await ledger.addDecision(decided.id, { question: "Ship?", options: ["yes", "no"] })
+    runAt(storage, (await ledger.get(decided.id))!, 0, "verified")
+
+    const active = await ledger.create(input("ses_root", [order("W1")]))
+    runAt(storage, active, 1, "verified")
+
+    for (let i = 0; i < PANEL_HISTORY_LIMIT + 3; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 10) * 1_000, "verified")
+    }
+    storage.values.set("orca/active/ses_root", active.id)
+
+    const panel = await ledger.listForPanel("ses_root")
+    const ids = panel.map((run) => run.id)
+    expect(ids).toContain(decided.id)
+    expect(ids).toContain(active.id)
+    expect(panel.filter((run) => run.id !== decided.id && run.id !== active.id)).toHaveLength(
+      PANEL_HISTORY_LIMIT,
+    )
+  })
+
+  test("listForPanel falls back once for legacy roots, then bounds run-body reads", async () => {
+    const storage = new ReadCountingStorage()
+    const ledger = new StorageLedger(storage)
+
+    const open = await ledger.create(input("ses_root", [order("W1")]))
+    runAt(storage, open, 0, "running")
+
+    for (let i = 0; i < PANEL_HISTORY_LIMIT + 5; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 1_000, "verified")
+    }
+    const total = PANEL_HISTORY_LIMIT + 6
+
+    // Creates before any panel read leave legacy roots without metadata.
+    expect(storage.values.has("orca/panel/ses_root")).toBe(false)
+
+    storage.resetRunReads()
+    const first = await ledger.listForPanel("ses_root")
+    expect(storage.runReads).toBe(total)
+    expect(first.map((run) => run.id)).toContain(open.id)
+    expect(storage.values.has("orca/panel/ses_root")).toBe(true)
+    // The metadata is bounded too: open work plus the settled slice, not history.
+    const metadata = storage.values.get("orca/panel/ses_root") as {
+      entries: unknown[]
+      indexHash: unknown
+    }
+    expect(metadata.entries).toHaveLength(PANEL_HISTORY_LIMIT + 1)
+    expect(typeof metadata.indexHash).toBe("string")
+
+    storage.resetRunReads()
+    const second = await ledger.listForPanel("ses_root")
+    // One open run plus the newest settled slice; the other settled bodies stay unread.
+    expect(storage.runReads).toBe(PANEL_HISTORY_LIMIT + 1)
+    expect(storage.runReads).toBeLessThan(total)
+    expect(second).toEqual(first)
+
+    // The full history is still readable without deleting anything.
+    expect(await ledger.list("ses_root")).toHaveLength(total)
+  })
+
+  test("a settled run reopened outside the slice enters metadata without a full rebuild", async () => {
+    const storage = new ReadCountingStorage()
+    const ledger = new StorageLedger(storage)
+    const runs: Run[] = []
+
+    for (let i = 0; i < PANEL_HISTORY_LIMIT + 4; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 1_000, "verified")
+      runs.push(run)
+    }
+    await ledger.listForPanel("ses_root")
+
+    storage.resetRunReads()
+    await ledger.setStage(runs[0]!.id, "W1", "running")
+    storage.resetRunReads()
+
+    const panel = await ledger.listForPanel("ses_root")
+    expect(panel.map((run) => run.id)).toContain(runs[0]!.id)
+    expect(storage.runReads).toBe(PANEL_HISTORY_LIMIT + 1)
+    expect(storage.runReads).toBeLessThan(runs.length)
+  })
+
+  test("a corrupt panel index rebuilds once and subsequent reads stay bounded", async () => {
+    const storage = new ReadCountingStorage()
+    const ledger = new StorageLedger(storage)
+
+    for (let i = 0; i < PANEL_HISTORY_LIMIT + 4; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 1_000, "verified")
+    }
+    await ledger.listForPanel("ses_root")
+    storage.values.set("orca/panel/ses_root", "{not json")
+
+    storage.resetRunReads()
+    await ledger.listForPanel("ses_root")
+    expect(storage.runReads).toBe(PANEL_HISTORY_LIMIT + 4)
+
+    storage.resetRunReads()
+    await ledger.listForPanel("ses_root")
+    expect(storage.runReads).toBe(PANEL_HISTORY_LIMIT)
+  })
+
+  test("concurrent panel reads share one rebuild and stay bounded afterwards", async () => {
+    const storage = new ReadCountingStorage()
+    const ledger = new StorageLedger(storage)
+
+    for (let i = 0; i < PANEL_HISTORY_LIMIT + 4; i += 1) {
+      const run = await ledger.create(input("ses_root", [order("W1")]))
+      runAt(storage, run, (i + 1) * 1_000, "verified")
+    }
+
+    storage.resetRunReads()
+    const [first, second] = await Promise.all([
+      ledger.listForPanel("ses_root"),
+      ledger.listForPanel("ses_root"),
+    ])
+    expect(first).toEqual(second)
+    // The first read rebuilds from every body; the queued second uses metadata.
+    expect(storage.runReads).toBe(PANEL_HISTORY_LIMIT + 4 + PANEL_HISTORY_LIMIT)
+  })
+
+  test("reads legacy runs that predate decisions, notified, revision, and updatedAt", async () => {
+    const storage = new ScanStorage(2)
+    const legacyOrder = {
+      id: "W1",
+      goal: "legacy work",
+      files: ["src/a.ts"],
+      acceptance: ["bun test"],
+      agent: "orca-general",
+      prompt: "Do it",
+      createdAt: 1,
+    }
+    storage.values.set("orca/index/ses_root", ["run_legacy_open", "run_legacy_done"])
+    storage.values.set("orca/active/ses_root", "run_legacy_done")
+    storage.values.set("orca/run/run_legacy_open", {
+      id: "run_legacy_open",
+      rootSessionID: "ses_root",
+      createdAt: 1,
+      orders: [{ ...legacyOrder, stage: "running" }],
+    })
+    storage.values.set("orca/run/run_legacy_done", {
+      id: "run_legacy_done",
+      rootSessionID: "ses_root",
+      createdAt: 2,
+      updatedAt: 5,
+      revision: 3,
+      orders: [{ ...legacyOrder, stage: "verified" }],
+      decisions: [],
+    })
+
+    const ledger = new StorageLedger(storage)
+    const open = await ledger.get("run_legacy_open")
+    expect(open?.decisions).toEqual([])
+    expect(open?.notified).toEqual({})
+    expect(open?.revision).toBe(0)
+    expect(open?.updatedAt).toBe(1)
+    expect(open?.orders[0]!.files).toEqual(["src/a.ts"])
+
+    // Legacy open work is discoverable by both the bounded panel view and the
+    // startup scan, even though the stored run has none of the newer fields.
+    expect((await ledger.listForPanel("ses_root")).map((run) => run.id)).toContain(
+      "run_legacy_open",
+    )
+    expect((await ledger.listOpen()).map((run) => run.id)).toContain("run_legacy_open")
+
+    // A no-op mutation on legacy data normalizes it in memory without a write.
+    const same = await ledger.setStage("run_legacy_done", "W1", "verified")
+    expect(same?.revision).toBe(3)
+    expect((await ledger.get("run_legacy_done"))?.revision).toBe(3)
+  })
+
   test("setStage sets startedAt and returnedAt exactly once", async () => {
     const ledger = new StorageLedger(new MemoryStorage())
     const run = await ledger.create(input("ses_root"))
@@ -186,6 +719,62 @@ describe("StorageLedger", () => {
     const needsInput = await ledger.setStage(run.id, "W1", "needs-input")
     expect(needsInput?.orders[0]!.stage).toBe("needs-input")
     expect(typeof needsInput?.orders[0]!.returnedAt).toBe("number")
+  })
+
+  test("setStage completes failed orders and keeps an exact supplied time", async () => {
+    const ledger = new StorageLedger(new MemoryStorage())
+    const run = await ledger.create(input("ses_root", [order("W1"), order("W2")]))
+    await ledger.setStage(run.id, "W1", "running")
+    await ledger.setStage(run.id, "W2", "running")
+
+    const noteAt = 1_700_000_000_000
+    const noted = await ledger.setStage(run.id, "W1", "failed", {
+      note: "boom",
+      returnedAt: noteAt,
+    })
+    expect(noted?.orders[0]!.stage).toBe("failed")
+    expect(noted?.orders[0]!.note).toBe("boom")
+    expect(noted?.orders[0]!.returnedAt).toBe(noteAt)
+
+    // A later failure is a new terminal event, so an older completion time is
+    // refreshed when the caller does not pass the exact event time.
+    const beforeRefresh = Date.now()
+    const refreshed = await ledger.setStage(run.id, "W1", "failed")
+    expect(refreshed?.orders[0]!.returnedAt).toBeGreaterThanOrEqual(beforeRefresh)
+    expect(refreshed?.orders[0]!.returnedAt).toBeGreaterThan(noteAt)
+
+    // An explicit exact event time wins over the stored completion time.
+    const exactAt = (refreshed?.orders[0]!.returnedAt as number) + 1000
+    const replaced = await ledger.setStage(run.id, "W1", "failed", { returnedAt: exactAt })
+    expect(replaced?.orders[0]!.returnedAt).toBe(exactAt)
+
+    // A failure with no note is still a terminal event and needs a watermark.
+    const beforeSilent = Date.now()
+    const silent = await ledger.setStage(run.id, "W2", "failed")
+    expect(silent?.orders[1]!.stage).toBe("failed")
+    expect(silent?.orders[1]!.note).toBeUndefined()
+    expect(silent?.orders[1]!.returnedAt).toBeGreaterThanOrEqual(beforeSilent)
+  })
+
+  test("setStage leaves running, queued and verified without a completion time", async () => {
+    const ledger = new StorageLedger(new MemoryStorage())
+    const run = await ledger.create(input("ses_root"))
+
+    for (const stage of ["running", "queued", "verified"] as const) {
+      const changed = await ledger.setStage(run.id, "W1", stage)
+      expect(changed?.orders[0]!.returnedAt).toBeUndefined()
+    }
+
+    const returned = await ledger.setStage(run.id, "W1", "returned")
+    const returnedAt = returned?.orders[0]!.returnedAt
+    expect(typeof returnedAt).toBe("number")
+
+    // A repeated completion keeps the stored time; only a new terminal event
+    // (a failure) or an explicit timestamp replaces it.
+    const again = await ledger.setStage(run.id, "W1", "returned")
+    expect(again?.orders[0]!.returnedAt).toBe(returnedAt as number)
+    const needsInput = await ledger.setStage(run.id, "W1", "needs-input")
+    expect(needsInput?.orders[0]!.returnedAt).toBe(returnedAt as number)
   })
 
   test("setStage clears verify on later work and keeps it on verified", async () => {
@@ -555,5 +1144,532 @@ describe("StorageLedger", () => {
     await ledger.create(input("ses_root", [order("W1")]))
 
     expect(await ledger.listOpen()).toEqual([])
+  })
+})
+
+describe("StorageLedger fault injection", () => {
+  test("a failed create leaves no visible or orphaned run and can be retried", async () => {
+    const failures: { operation: StorageOperation; prefix: string }[] = [
+      { operation: "set", prefix: "orca/index/" },
+      { operation: "set", prefix: "orca/active/" },
+      { operation: "set", prefix: "orca/run/" },
+    ]
+
+    for (const failure of failures) {
+      const storage = new FaultStorage()
+      const ledger = new StorageLedger(storage)
+      storage.fail(failure.operation, failure.prefix)
+
+      await expect(ledger.create(input("ses_root"))).rejects.toThrow("storage down")
+
+      // A rejected create must not leave a run that only a scan (or nothing)
+      // can find: it is either fully gone or listed/active.
+      expect(runKeys(storage)).toEqual([])
+      expect(await ledger.get("run_unknown")).toBeUndefined()
+      expect(await ledger.list("ses_root")).toEqual([])
+      expect(await ledger.active("ses_root")).toBeUndefined()
+      expect(await ledger.listOpen()).toEqual([])
+      expect(storage.values.has("orca/active/ses_root")).toBe(false)
+
+      storage.clearFault()
+      const retried = await ledger.create(input("ses_root"))
+      expect((await ledger.active("ses_root"))?.id).toBe(retried.id)
+      expect((await ledger.list("ses_root")).map((run) => run.id)).toEqual([retried.id])
+      expect((await ledger.listOpen()).map((run) => run.id)).toEqual([retried.id])
+    }
+  })
+
+  test("a create whose run write lands and then throws is rolled back", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    // The run exists in storage even though `set` rejected: compensation has
+    // to remove it rather than assume the failed write never landed.
+    storage.fail("set", "orca/run/", { afterWrite: true })
+
+    await expect(ledger.create(input("ses_root"))).rejects.toThrow("storage down")
+
+    expect(runKeys(storage)).toEqual([])
+    expect(await ledger.list("ses_root")).toEqual([])
+    expect(await ledger.active("ses_root")).toBeUndefined()
+    expect(await ledger.listOpen()).toEqual([])
+
+    storage.clearFault()
+    const retried = await ledger.create(input("ses_root"))
+    expect((await ledger.active("ses_root"))?.id).toBe(retried.id)
+  })
+
+  test("a create that fails before landing and cannot remove its key restores the previous active run", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    const previous = await ledger.create(input("ses_root"))
+    expect((await ledger.active("ses_root"))?.id).toBe(previous.id)
+
+    // The run write fails before it lands and compensation cannot remove the
+    // key either. Without a readback, the old code published a phantom run as
+    // both active and indexed and lost the previous pointer.
+    storage.fail("set", "orca/run/")
+    storage.fail("remove", "orca/run/")
+
+    await withoutWarnings(async () => {
+      await expect(ledger.create(input("ses_root"))).rejects.toThrow("storage down")
+    })
+
+    expect(runKeys(storage)).toEqual([`orca/run/${previous.id}`])
+    expect((await ledger.active("ses_root"))?.id).toBe(previous.id)
+    expect((await ledger.list("ses_root")).map((run) => run.id)).toEqual([previous.id])
+    expect((await ledger.listOpen()).map((run) => run.id)).toEqual([previous.id])
+    expect(storage.values.get("orca/index/ses_root")).toEqual([previous.id])
+
+    storage.clearFault()
+    const retried = await ledger.create(input("ses_root"))
+    expect((await ledger.active("ses_root"))?.id).toBe(retried.id)
+    expect((await ledger.list("ses_root")).map((run) => run.id).sort()).toEqual(
+      [previous.id, retried.id].sort(),
+    )
+  })
+
+  test("a create that fails before landing with no previous active leaves no phantom pointer", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+
+    storage.fail("set", "orca/run/")
+    storage.fail("remove", "orca/run/")
+
+    await withoutWarnings(async () => {
+      await expect(ledger.create(input("ses_root"))).rejects.toThrow("storage down")
+    })
+
+    expect(runKeys(storage)).toEqual([])
+    expect(storage.values.has("orca/active/ses_root")).toBe(false)
+    expect(await ledger.active("ses_root")).toBeUndefined()
+    expect(await ledger.list("ses_root")).toEqual([])
+    expect(await ledger.listOpen()).toEqual([])
+    expect(storage.values.get("orca/index/ses_root")).toEqual([])
+
+    storage.clearFault()
+    const retried = await ledger.create(input("ses_root"))
+    expect((await ledger.active("ses_root"))?.id).toBe(retried.id)
+    expect((await ledger.list("ses_root")).map((run) => run.id)).toEqual([retried.id])
+  })
+
+  test("a landed run that cannot be removed stays listed without stealing active", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    const previous = await ledger.create(input("ses_root"))
+
+    // The run write lands and then rejects, and the compensating remove fails.
+    // Its existence can be read back, so it may stay listed for reconciliation,
+    // but the create failed and must not take over `active`.
+    storage.fail("set", "orca/run/", { afterWrite: true })
+    storage.fail("remove", "orca/run/")
+
+    await withoutWarnings(async () => {
+      await expect(ledger.create(input("ses_root"))).rejects.toThrow("storage down")
+    })
+
+    const ids = runKeys(storage).map((key) => key.slice("orca/run/".length))
+    expect(ids).toHaveLength(2)
+    const landed = ids.find((id) => id !== previous.id)
+    expect(landed).toBeDefined()
+
+    expect((await ledger.active("ses_root"))?.id).toBe(previous.id)
+    const listed = (await ledger.list("ses_root")).map((run) => run.id).sort()
+    expect(listed).toEqual([previous.id, landed!].sort())
+    expect((await ledger.listOpen()).map((run) => run.id).sort()).toEqual(listed)
+    const index = storage.values.get("orca/index/ses_root") as string[]
+    expect([...index].sort()).toEqual(listed)
+
+    storage.clearFault()
+    const retried = await ledger.create(input("ses_root"))
+    expect((await ledger.active("ses_root"))?.id).toBe(retried.id)
+  })
+
+  test("a run whose existence cannot be read back is never published", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    const previous = await ledger.create(input("ses_root"))
+
+    // Failed write, failed removal, and the readback that would tell us whether
+    // the run exists also fails. Existence stays unproven, so nothing new may be
+    // indexed or made active; the previous run must remain reachable.
+    storage.fail("set", "orca/run/")
+    storage.fail("remove", "orca/run/")
+    storage.fail("get", "orca/run/")
+
+    await withoutWarnings(async () => {
+      await expect(ledger.create(input("ses_root"))).rejects.toThrow("storage down")
+    })
+
+    expect(runKeys(storage)).toEqual([`orca/run/${previous.id}`])
+    expect((await ledger.active("ses_root"))?.id).toBe(previous.id)
+    expect((await ledger.list("ses_root")).map((run) => run.id)).toEqual([previous.id])
+    expect(storage.values.get("orca/index/ses_root")).toEqual([previous.id])
+  })
+
+  test("a pre-bound child write failure during create leaves no run or child pointer", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    storage.fail("set", "orca/child/", { afterWrite: true })
+
+    await expect(
+      ledger.create(input("ses_root", [order("W1", { childSessionID: "ses_child" })])),
+    ).rejects.toThrow("storage down")
+
+    expect(runKeys(storage)).toEqual([])
+    expect(storage.values.has("orca/child/ses_child")).toBe(false)
+    expect(await ledger.list("ses_root")).toEqual([])
+    expect(await ledger.active("ses_root")).toBeUndefined()
+    expect(await ledger.listOpen()).toEqual([])
+
+    storage.clearFault()
+    const retried = await ledger.create(
+      input("ses_root", [order("W1", { childSessionID: "ses_child" })]),
+    )
+    expect((await ledger.findByChild("ses_child"))?.run.id).toBe(retried.id)
+    expect((await ledger.active("ses_root"))?.id).toBe(retried.id)
+  })
+
+  test("a storage read failure during create writes nothing", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    storage.fail("get", "orca/index/")
+
+    await expect(ledger.create(input("ses_root"))).rejects.toThrow("storage down")
+
+    expect(runKeys(storage)).toEqual([])
+    expect(await ledger.list("ses_root")).toEqual([])
+    expect(await ledger.active("ses_root")).toBeUndefined()
+
+    storage.clearFault()
+    const retried = await ledger.create(input("ses_root"))
+    expect((await ledger.list("ses_root")).map((run) => run.id)).toEqual([retried.id])
+  })
+
+  test("a failed child-index write leaves the run unbound, not half-bound", async () => {
+    for (const afterWrite of [false, true]) {
+      const storage = new FaultStorage()
+      const ledger = new StorageLedger(storage)
+      const run = await ledger.create(input("ses_root"))
+      storage.fail("set", "orca/child/", { afterWrite })
+
+      await expect(
+        ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child" }),
+      ).rejects.toThrow("storage down")
+
+      const stored = await ledger.get(run.id)
+      expect(stored?.orders[0]!.stage).toBe("queued")
+      expect(stored?.orders[0]!.childSessionID).toBeUndefined()
+      expect(stored?.revision).toBe(0)
+      expect(await ledger.findByChild("ses_child")).toBeUndefined()
+      expect(storage.values.has("orca/child/ses_child")).toBe(false)
+
+      storage.clearFault()
+      const retried = await ledger.setStage(run.id, "W1", "running", {
+        childSessionID: "ses_child",
+      })
+      expect(retried?.orders[0]!.stage).toBe("running")
+      expect((await ledger.findByChild("ses_child"))?.order.stage).toBe("running")
+    }
+  })
+
+  test("an ambiguous run write during an update restores the run and the child index", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root"))
+    // The update's run write persists and then rejects. Without a compensating
+    // restore the run would name a child that the child index cannot resolve.
+    storage.fail("set", "orca/run/", { afterWrite: true })
+
+    await expect(
+      ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child" }),
+    ).rejects.toThrow("storage down")
+
+    const stored = await ledger.get(run.id)
+    expect(stored?.orders[0]!.stage).toBe("queued")
+    expect(stored?.orders[0]!.childSessionID).toBeUndefined()
+    expect(stored?.revision).toBe(0)
+    expect(await ledger.findByChild("ses_child")).toBeUndefined()
+    expect(storage.values.has("orca/child/ses_child")).toBe(false)
+
+    storage.clearFault()
+    await ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child" })
+    expect((await ledger.findByChild("ses_child"))?.order.childSessionID).toBe("ses_child")
+  })
+
+  test("a failed stale-child removal does not turn a rebind into a failure", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root"))
+    await ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child_a" })
+    storage.fail("remove", "orca/child/ses_child_a")
+
+    const rebound = await withoutWarnings(() =>
+      ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child_b" }),
+    )
+
+    expect(rebound?.orders[0]!.stage).toBe("running")
+    expect(rebound?.orders[0]!.childSessionID).toBe("ses_child_b")
+    expect((await ledger.findByChild("ses_child_b"))?.order.childSessionID).toBe("ses_child_b")
+
+    // The stale entry is retained, but the run no longer owns that child, so
+    // it must not resolve to the rebound order.
+    expect(storage.values.has("orca/child/ses_child_a")).toBe(true)
+    expect(await ledger.findByChild("ses_child_a")).toBeUndefined()
+  })
+
+  test("a failed child removal cannot resurrect a cleared binding", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root"))
+    await ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child_a" })
+    storage.fail("remove", "orca/child/ses_child_a")
+
+    const cleared = await withoutWarnings(() =>
+      ledger.setOrder(run.id, "W1", { childSessionID: undefined }),
+    )
+
+    expect(cleared?.orders[0]!.childSessionID).toBeUndefined()
+    expect(storage.values.has("orca/child/ses_child_a")).toBe(true)
+    expect(await ledger.findByChild("ses_child_a")).toBeUndefined()
+  })
+
+  test("a get failure during update changes nothing", async () => {
+    const storage = new FaultStorage()
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root"))
+    storage.fail("get", "orca/run/")
+
+    await expect(
+      ledger.setStage(run.id, "W1", "returned", { note: "lost" }),
+    ).rejects.toThrow("storage down")
+
+    storage.clearFault()
+    const stored = await ledger.get(run.id)
+    expect(stored?.revision).toBe(0)
+    expect(stored?.orders[0]!.stage).toBe("queued")
+    expect(stored?.orders[0]!.note).toBeUndefined()
+  })
+
+  test("a report and a rebind racing on one run stay serialized", async () => {
+    const storage = new SlowStorage(1)
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root"))
+    await ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child_a" })
+
+    const [reported, rebound] = await Promise.all([
+      ledger.setStage(run.id, "W1", "returned", { note: "report from A" }),
+      ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_child_b" }),
+    ])
+
+    // Both updates applied in call order; neither was lost.
+    expect(reported?.revision).toBe(2)
+    expect(rebound?.revision).toBe(3)
+
+    const stored = await ledger.get(run.id)
+    expect(stored?.revision).toBe(3)
+    expect(stored?.orders[0]!.stage).toBe("running")
+    expect(stored?.orders[0]!.childSessionID).toBe("ses_child_b")
+    expect(stored?.orders[0]!.note).toBe("report from A")
+
+    expect(await ledger.findByChild("ses_child_a")).toBeUndefined()
+    expect((await ledger.findByChild("ses_child_b"))?.order.childSessionID).toBe("ses_child_b")
+  })
+
+  test("a fresh ledger reads runs, active state, and child pointers from storage", async () => {
+    const storage = new ScanStorage(2)
+    const writer = new StorageLedger(storage)
+    const run = await writer.create(input("ses_root"))
+    await writer.setStage(run.id, "W1", "running", { childSessionID: "ses_child" })
+
+    const reader = new StorageLedger(storage)
+    expect((await reader.get(run.id))?.orders[0]!.childSessionID).toBe("ses_child")
+    expect((await reader.active("ses_root"))?.id).toBe(run.id)
+    expect((await reader.list("ses_root")).map((candidate) => candidate.id)).toEqual([run.id])
+    expect((await reader.listOpen()).map((candidate) => candidate.id)).toEqual([run.id])
+    expect((await reader.findByChild("ses_child"))?.run.id).toBe(run.id)
+
+    // The fresh instance can mutate storage the first instance then reads.
+    await reader.setStage(run.id, "W1", "returned", { note: "from reader" })
+    const fetched = await writer.get(run.id)
+    expect(fetched?.orders[0]!.stage).toBe("returned")
+    expect(fetched?.orders[0]!.note).toBe("from reader")
+    expect((await writer.findByChild("ses_child"))?.order.stage).toBe("returned")
+  })
+})
+
+/**
+ * Process death, not a rejected write. Each prefix stops after the Nth applied
+ * write and never runs compensation, then a fresh ledger reads the frozen
+ * state. A create with one pre-bound child writes: child ref, run, index,
+ * active — so prefix 2 is the "run exists but is not yet public" window that
+ * `listOpen` must recover.
+ */
+describe("StorageLedger crash prefixes", () => {
+  const CREATE_WRITES_WITH_PREBOUND = 4
+
+  function prebound() {
+    return input("ses_root", [order("W1", { childSessionID: "ses_child" })])
+  }
+
+  async function crashCreate(
+    storage: CrashStorage,
+    crashAt: number,
+  ): Promise<Run | undefined> {
+    storage.arm(crashAt)
+    const writer = new StorageLedger(storage)
+    const result: { run?: Run } = {}
+    await withoutWarnings(async () => {
+      try {
+        result.run = await writer.create(prebound())
+      } catch (error) {
+        expect(error).toBeInstanceOf(CrashError)
+      }
+    })
+    expect(storage.writesApplied).toBe(crashAt)
+    return result.run
+  }
+
+  test("every create crash prefix keeps the previous active and leaves the run recoverable", async () => {
+    for (let crashAt = 0; crashAt <= CREATE_WRITES_WITH_PREBOUND; crashAt += 1) {
+      const { storage, previous } = await seededStorage(true)
+      expect(previous).toBeDefined()
+      const created = await crashCreate(storage, crashAt)
+
+      storage.reopenForReads()
+      const reader = new StorageLedger(storage)
+      const active = await reader.active("ses_root")
+      const listed = await reader.list("ses_root")
+      const open = await reader.listOpen()
+
+      // The run that was active before the crashed create never disappears.
+      expect(await reader.get(previous!.id)).toBeDefined()
+      expect(listed.map((run) => run.id)).toContain(previous!.id)
+      expect(open.map((run) => run.id)).toContain(previous!.id)
+
+      if (created === undefined) {
+        // `active` still names the previous run, never a run that is missing
+        // or only half published.
+        expect(active?.id).toBe(previous!.id)
+        expect(storage.values.get("orca/active/ses_root")).toBe(previous!.id)
+
+        if (crashAt <= 1) {
+          // Only the child ref (or nothing) landed; no run exists for it.
+          expect(runIDs(storage)).toEqual([previous!.id])
+          expect(await reader.findByChild("ses_child")).toBeUndefined()
+        } else {
+          // The run landed before the index/active writes. It is not active,
+          // and the index only sees it once the index write itself landed.
+          const landed = runIDs(storage).filter((id) => id !== previous!.id)
+          expect(landed).toHaveLength(1)
+          expect(await reader.get(landed[0]!)).toBeDefined()
+          expect(open.map((run) => run.id)).toContain(landed[0]!)
+          if (crashAt === 2) {
+            expect(listed.map((run) => run.id)).not.toContain(landed[0]!)
+          } else {
+            expect(listed.map((run) => run.id)).toContain(landed[0]!)
+          }
+          expect((await reader.findByChild("ses_child"))?.run.id).toBe(landed[0]!)
+        }
+      } else {
+        // The whole sequence landed; the new run is active and listed.
+        expect(crashAt).toBe(CREATE_WRITES_WITH_PREBOUND)
+        expect(active?.id).toBe(created.id)
+        expect(await reader.get(created.id)).toBeDefined()
+        expect(listed.map((run) => run.id)).toContain(created.id)
+        expect(open.map((run) => run.id)).toContain(created.id)
+        expect((await reader.findByChild("ses_child"))?.run.id).toBe(created.id)
+      }
+
+      // No index entry may name a run that does not exist.
+      const index = (storage.values.get("orca/index/ses_root") as string[] | undefined) ?? []
+      for (const id of index) expect(await reader.get(id)).toBeDefined()
+
+      // Every run key on disk is reachable: active, listed, or listOpen.
+      const discoverable = new Set([
+        ...(active ? [active.id] : []),
+        ...listed.map((run) => run.id),
+        ...open.map((run) => run.id),
+      ])
+      for (const id of runIDs(storage)) expect(discoverable.has(id)).toBe(true)
+    }
+  })
+
+  test("every create crash prefix without a prior active never invents a pointer", async () => {
+    for (let crashAt = 0; crashAt <= CREATE_WRITES_WITH_PREBOUND; crashAt += 1) {
+      const { storage } = await seededStorage(false)
+      const created = await crashCreate(storage, crashAt)
+
+      storage.reopenForReads()
+      const reader = new StorageLedger(storage)
+      const active = await reader.active("ses_root")
+      const listed = await reader.list("ses_root")
+      const open = await reader.listOpen()
+      const rawActive = storage.values.get("orca/active/ses_root")
+
+      if (created) {
+        expect(rawActive).toBe(created.id)
+        expect(active?.id).toBe(created.id)
+        expect(listed.map((run) => run.id)).toContain(created.id)
+        expect(open.map((run) => run.id)).toContain(created.id)
+      } else {
+        // There was no previous pointer, so a crash must leave none rather
+        // than publish a run whose publication is not durable yet.
+        expect(rawActive).toBeUndefined()
+        expect(active).toBeUndefined()
+        for (const id of runIDs(storage)) {
+          expect(await reader.get(id)).toBeDefined()
+          expect(open.map((run) => run.id)).toContain(id)
+        }
+      }
+
+      const index = (storage.values.get("orca/index/ses_root") as string[] | undefined) ?? []
+      for (const id of index) expect(await reader.get(id)).toBeDefined()
+    }
+  })
+
+  test("every update crash prefix leaves the child binding inert or resolvable", async () => {
+    for (let crashAt = 0; crashAt <= 2; crashAt += 1) {
+      const { storage, previous: run } = await seededStorage(true)
+      expect(run).toBeDefined()
+
+      storage.arm(crashAt)
+      const writer = new StorageLedger(storage)
+      const result: { run?: Run } = {}
+      await withoutWarnings(async () => {
+        try {
+          result.run = await writer.setStage(run!.id, "W1", "running", {
+            childSessionID: "ses_child",
+          })
+        } catch (error) {
+          expect(error).toBeInstanceOf(CrashError)
+        }
+      })
+      expect(storage.writesApplied).toBe(crashAt)
+
+      storage.reopenForReads()
+      const reader = new StorageLedger(storage)
+      const stored = await reader.get(run!.id)
+      expect(stored).toBeDefined()
+
+      // Updates never touch the root-level active pointer or index.
+      expect((await reader.active("ses_root"))?.id).toBe(run!.id)
+      expect((await reader.list("ses_root")).map((candidate) => candidate.id)).toEqual([run!.id])
+      expect((await reader.listOpen()).map((candidate) => candidate.id)).toEqual([run!.id])
+
+      if (result.run) {
+        expect(stored?.orders[0]!.stage).toBe("running")
+        expect(stored?.orders[0]!.childSessionID).toBe("ses_child")
+        expect((await reader.findByChild("ses_child"))?.order.id).toBe("W1")
+      } else if (crashAt === 1) {
+        // The child ref landed before the run that owns it: inert, because
+        // the run is authoritative and does not name that child yet.
+        expect(storage.values.has("orca/child/ses_child")).toBe(true)
+        expect(stored?.orders[0]!.childSessionID).toBeUndefined()
+        expect(await reader.findByChild("ses_child")).toBeUndefined()
+      } else {
+        expect(storage.values.has("orca/child/ses_child")).toBe(false)
+        expect(await reader.findByChild("ses_child")).toBeUndefined()
+      }
+    }
   })
 })

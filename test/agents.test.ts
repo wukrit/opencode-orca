@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { registerAgents, registerSkill } from "../src/orca/agents.ts"
-import type { OrcaContext } from "../src/orca/context.ts"
+import { readOnlyAgentIds, registerAgents, registerSkill } from "../src/orca/agents.ts"
+import type { OrcaContext, OrcaRegistration } from "../src/orca/context.ts"
 import type { OrcaOptions } from "../src/orca/types.ts"
 
 type Effect = "allow" | "deny" | "ask"
@@ -35,14 +35,22 @@ interface FakeSkill {
 function makeContext() {
   const agents = new Map<string, FakeAgent>()
   const skills: FakeSkill[] = []
-  const agentTransforms: Array<(editor: unknown) => void> = []
+  const agentTransforms: Array<{
+    callback: (editor: unknown) => void
+    disposed: boolean
+  }> = []
   const skillTransforms: Array<(editor: unknown) => void> = []
+  let failNextUpdateFor: string | undefined
 
   const agentEditor = {
     list: () => [...agents.values()],
     get: (id: string) => agents.get(id),
     default: (_id: string | undefined) => {},
     update: (id: string, update: (agent: FakeAgent) => void) => {
+      if (failNextUpdateFor === id) {
+        failNextUpdateFor = undefined
+        throw new Error(`agent update failed: ${id}`)
+      }
       let agent = agents.get(id)
       if (!agent) {
         agent = { id, name: id, permissions: [], mode: "primary", hidden: false }
@@ -74,8 +82,13 @@ function makeContext() {
   const ctx = {
     agent: {
       transform: async (callback: (editor: unknown) => void) => {
-        agentTransforms.push(callback)
-        return { dispose: async () => {} }
+        const entry = { callback, disposed: false }
+        agentTransforms.push(entry)
+        return {
+          dispose: async () => {
+            entry.disposed = true
+          },
+        }
       },
     },
     skill: {
@@ -89,12 +102,22 @@ function makeContext() {
   return {
     ctx: ctx as unknown as OrcaContext,
     apply() {
-      for (const callback of agentTransforms) callback(agentEditor)
+      for (const entry of agentTransforms) {
+        if (!entry.disposed) entry.callback(agentEditor)
+      }
       for (const callback of skillTransforms) callback(skillEditor)
+    },
+    /** Make the next update of `id` throw, modelling a partial transform failure. */
+    failNextUpdate(id: string) {
+      failNextUpdateFor = id
     },
     agents,
     skills,
   }
+}
+
+function writableAgent(id: string): FakeAgent {
+  return { id, name: id, permissions: [], mode: "subagent", hidden: false }
 }
 
 const ROSTER_IDS = ["orca-builder", "orca-general", "orca-reviewer", "orca-researcher"]
@@ -109,7 +132,7 @@ const BASE_ORCA_PERMISSIONS: Permission[] = [
 ]
 
 const READ_ONLY_SENTENCE =
-  "Shell commands must be read-only. Never use shell to modify files, install packages, change git state, or start background processes. If a check would modify anything, report it instead."
+  "You have no shell, write, edit, execute, or subagent capability. Read, search, and fetch only; report any needed change instead of attempting it."
 
 function find(permissions: Permission[], action: string, resource: string): Permission | undefined {
   return permissions.find((permission) => permission.action === action && permission.resource === resource)
@@ -136,6 +159,7 @@ describe("registerAgents", () => {
       expect(instructions.selected).toContain("You are the Orca agent.")
       expect(instructions.selected).toContain("orca_dispatch")
       expect(instructions.selected).toContain("orca_verify")
+      expect(instructions.selected).toContain("one worker for coupled or small work")
       expect(instructions.selected).toContain("plain chat")
       expect(instructions.selected).toContain(
         "Load the `orca` skill with the skill tool when you need the full doctrine.",
@@ -168,7 +192,10 @@ describe("registerAgents", () => {
       expect(typeof agent.instructions).toBe("string")
       if (typeof agent.instructions === "string") {
         expect(agent.instructions).toContain("You are a Orca worker.")
-        expect(agent.instructions).toContain("status: done|blocked|needs-decision|needs-info|needs-review")
+        expect(agent.instructions).toContain(
+          "status: done|blocked|needs-agent|needs-decision|needs-info|needs-review",
+        )
+        expect(agent.instructions).toContain("not pasted transcripts")
       }
 
       expect(agent.system).toBeUndefined()
@@ -204,12 +231,14 @@ describe("registerAgents", () => {
 
       expect(agent.permissions[0]).toEqual({ action: "*", resource: "*", effect: "deny" })
 
-      for (const action of ["read", "grep", "glob", "webfetch", "websearch", "shell"]) {
+      for (const action of ["read", "grep", "glob", "webfetch", "websearch"]) {
         expect(find(agent.permissions, action, "*")).toEqual({ action, resource: "*", effect: "allow" })
       }
 
-      // A writer tool is never granted.
-      expect(find(agent.permissions, "edit", "*")).toBeUndefined()
+      // No writer, shell, Code Mode execute, or nested-subagent grant.
+      for (const action of ["write", "edit", "patch", "shell", "bash", "execute", "subagent"]) {
+        expect(find(agent.permissions, action, "*")?.effect).not.toBe("allow")
+      }
     }
 
     // Writers are not deny-all: their edit tools stay available.
@@ -225,7 +254,7 @@ describe("registerAgents", () => {
     }
   })
 
-  test("gives reviewer and researcher a read-only shell contract, writers the worker contract", async () => {
+  test("gives reviewer and researcher a no-write contract, writers the worker contract", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {})
     env.apply()
@@ -329,6 +358,91 @@ describe("registerAgents", () => {
   })
 })
 
+describe("read-only alias trust", () => {
+  test("drops a custom reviewer alias when a later transform finds a writable agent with that name", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, { reviewerAgent: "acme-reviewer" })
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).has("acme-reviewer")).toBe(true)
+
+    // The id now belongs to a user-defined writable agent. Re-applying the
+    // transform must recompute trust from what it actually registers, not keep
+    // the stale alias.
+    env.agents.set("acme-reviewer", writableAgent("acme-reviewer"))
+    env.apply()
+
+    expect(readOnlyAgentIds(env.ctx).has("acme-reviewer")).toBe(false)
+    expect(readOnlyAgentIds(env.ctx).has("orca-reviewer")).toBe(true)
+    expect(env.agents.get("acme-reviewer")?.permissions).toEqual([])
+  })
+
+  test("does not seed stale aliases from a previous registration on the same context", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, { reviewerAgent: "acme-reviewer" })
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).has("acme-reviewer")).toBe(true)
+
+    env.agents.set("acme-reviewer", writableAgent("acme-reviewer"))
+    await registerAgents(env.ctx, { reviewerAgent: "acme-reviewer" })
+
+    // Replacement starts with no published trust, before its transform runs.
+    expect(readOnlyAgentIds(env.ctx).size).toBe(0)
+
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).has("acme-reviewer")).toBe(false)
+    expect(readOnlyAgentIds(env.ctx).has("orca-reviewer")).toBe(true)
+  })
+
+  test("invalidates trust when the registration that published it is disposed", async () => {
+    const env = makeContext()
+    const registrations: OrcaRegistration[] = []
+    await registerAgents(env.ctx, { reviewerAgent: "acme-reviewer" }, registrations)
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).has("acme-reviewer")).toBe(true)
+
+    for (const registration of registrations) await registration.dispose()
+
+    expect(readOnlyAgentIds(env.ctx).size).toBe(0)
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).size).toBe(0)
+  })
+
+  test("an old registration's disposal does not invalidate its replacement", async () => {
+    const env = makeContext()
+    const first: OrcaRegistration[] = []
+    await registerAgents(env.ctx, { reviewerAgent: "acme-reviewer" }, first)
+    env.apply()
+
+    const second: OrcaRegistration[] = []
+    await registerAgents(env.ctx, {})
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).has("orca-reviewer")).toBe(true)
+
+    for (const registration of first) await registration.dispose()
+
+    // The old handle belongs to the replaced trust object, not the current one.
+    expect(readOnlyAgentIds(env.ctx).has("orca-reviewer")).toBe(true)
+  })
+
+  test("clears trust when a current transform fails partway through", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, { reviewerAgent: "acme-reviewer" })
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).has("acme-reviewer")).toBe(true)
+
+    env.failNextUpdate("orca-researcher")
+    expect(() => env.apply()).toThrow("agent update failed: orca-researcher")
+
+    expect(readOnlyAgentIds(env.ctx).size).toBe(0)
+
+    // A later successful application recalculates trust rather than restoring
+    // the old set; the alias already exists, so the transform does not claim it.
+    env.apply()
+    expect(readOnlyAgentIds(env.ctx).has("orca-reviewer")).toBe(true)
+    expect(readOnlyAgentIds(env.ctx).has("acme-reviewer")).toBe(false)
+  })
+})
+
 describe("registerSkill", () => {
   test("registers the orca skill with its bundled content", async () => {
     const env = makeContext()
@@ -345,6 +459,11 @@ describe("registerSkill", () => {
     expect(skill.description).toBe("Orchestrator mode: plan, delegate, verify, and report")
     expect(skill.autoinvoke).toBe(false)
     expect(skill.content).toContain("Orca")
+    expect(skill.content).toContain("parallel only independent")
+    expect(skill.content).toContain("Do not repeat it in their briefs")
+    expect(skill.content).toContain(
+      "status: done | blocked | needs-agent | needs-decision | needs-info | needs-review",
+    )
     expect(skill.path.startsWith("/")).toBe(true)
   })
 })

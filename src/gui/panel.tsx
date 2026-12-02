@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import { Changes } from "@opencode/plugin/gui/review"
-import { Orca } from "../rpc.ts"
+import { createRunController, createDiagnosticActions, type RunClient } from "./controller.ts"
 import type { DecisionView, OrderView, RunView } from "../orca/types.ts"
 
 /** Human labels for the ledger's stages; the panel never shows an internal stage name. */
@@ -18,9 +18,6 @@ const stageLabels: Record<string, string> = {
 
 /** The order the stages list in: earliest first, outcomes last. */
 const stageOrder = ["queued", "running", "returned", "verifying", "needs-input", "verified", "failed"]
-
-/** Event bursts from a dispatch or a verification collapse into one refetch. */
-const REFRESH_COALESCE_MS = 50
 
 export function stageLabel(stage: string): string {
   return stageLabels[stage] ?? stage
@@ -100,64 +97,103 @@ export function RunPanel(props: { session: MountedSession }) {
   const [runs, setRuns] = createSignal<RunView[]>([])
   const [error, setError] = createSignal("")
   const [loading, setLoading] = createSignal(false)
+  const [doctorBusy, setDoctorBusy] = createSignal(false)
+  const [copyBusy, setCopyBusy] = createSignal(false)
 
-  // Every request takes a sequence number; a response that a newer request overtook is dropped.
-  let requestSeq = 0
-  let timer: ReturnType<typeof setTimeout> | undefined
-
-  async function refresh() {
-    const seq = ++requestSeq
-    // Read the session's daemon each time: the desktop can be talking to a remote server.
+  // Read the session's daemon each time: the desktop can be talking to a remote server.
+  const currentSession = () => {
     const session = props.session
-    setLoading(true)
-    try {
-      // The RPC's JSON Schema output reaches the client as `unknown`; narrow at this boundary.
-      const state = (await session.server.client.rpc(Orca).state({
-        rootSessionID: session.id,
-      })) as { runs?: RunView[] }
-      if (seq !== requestSeq) return
-      setRuns(state?.runs ?? [])
-      setError("")
-    } catch (cause) {
-      if (seq !== requestSeq) return
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      if (seq === requestSeq) setLoading(false)
-    }
+    return { id: session.id, client: session.server.client as unknown as RunClient }
   }
 
-  /** One timer at a time; a burst of events costs a single refetch. */
-  function scheduleRefresh() {
-    if (timer !== undefined) return
-    timer = setTimeout(() => {
-      timer = undefined
-      void refresh()
-    }, REFRESH_COALESCE_MS)
-  }
-
-  // Follow the mounted session's own server. A restarted or re-authenticated daemon hands out a
-  // new client, so subscribe from a reactive read rather than capturing one at mount.
-  createEffect(() => {
-    const session = props.session
-    const client = session.server.client
-    void refresh()
-
-    const unsubscribe = client.rpc(Orca).events.on("changed", (event) => {
-      const data = event.data as { rootSessionID?: string }
-      if (data?.rootSessionID === session.id) scheduleRefresh()
-    })
-    onCleanup(unsubscribe)
+  const controller = createRunController({
+    getSession: currentSession,
+    onChange: (state) => {
+      setRuns(state.runs)
+      setError(state.error)
+      setLoading(state.loading)
+    },
   })
 
+  const actions = createDiagnosticActions({
+    getSession: currentSession,
+    copy: (text) => plugin.system.copy(text),
+    onDoctor: (outcome) => {
+      setDoctorBusy(false)
+      if (outcome.status === "ok") {
+        plugin.toast.show({ title: plugin.t("doctorOk"), variant: "success" })
+        return
+      }
+      if (outcome.status === "unhealthy") {
+        // Only the closed check name and code: the report is safe to show, errors are not.
+        const description = outcome.failed
+          .map((check) => (check.code ? `${check.name} (${check.code})` : check.name))
+          .join(", ")
+        plugin.toast.show({
+          title: plugin.t("doctorUnhealthy"),
+          description,
+          variant: "error",
+        })
+        return
+      }
+      plugin.toast.show({ title: plugin.t("doctorError"), variant: "error" })
+    },
+    onDiagnostics: (outcome) => {
+      setCopyBusy(false)
+      if (outcome.status === "copied") {
+        plugin.toast.show({ title: plugin.t("diagnosticsCopied"), variant: "success" })
+        return
+      }
+      if (outcome.status === "disabled") {
+        plugin.toast.show({ title: plugin.t("diagnosticsDisabled") })
+        return
+      }
+      plugin.toast.show({
+        title: outcome.stage === "clipboard" ? plugin.t("diagnosticsCopyError") : plugin.t("diagnosticsExportError"),
+        variant: "error",
+      })
+    },
+  })
+
+  // Follow the mounted session's own server. Reading props.session and its client here keeps the
+  // effect reactive, so a restarted or re-authenticated daemon re-subscribes and refetches.
+  createEffect(() => controller.sync())
   onCleanup(() => {
-    // Drop any in-flight response and the pending coalesced refetch.
-    requestSeq++
-    if (timer !== undefined) clearTimeout(timer)
-    timer = undefined
+    actions.dispose()
+    controller.dispose()
   })
 
   return (
     <div class="flex h-full flex-col gap-4 overflow-y-auto p-3 text-sm">
+      <div class="flex flex-wrap gap-3 text-xs">
+        <button
+          type="button"
+          class="underline opacity-60 hover:opacity-100 disabled:opacity-40"
+          disabled={doctorBusy()}
+          aria-busy={doctorBusy()}
+          onClick={() => {
+            if (doctorBusy()) return
+            setDoctorBusy(true)
+            void actions.runDoctor()
+          }}
+        >
+          {plugin.t("doctor")}
+        </button>
+        <button
+          type="button"
+          class="underline opacity-60 hover:opacity-100 disabled:opacity-40"
+          disabled={copyBusy()}
+          aria-busy={copyBusy()}
+          onClick={() => {
+            if (copyBusy()) return
+            setCopyBusy(true)
+            void actions.copyDiagnostics()
+          }}
+        >
+          {plugin.t("copyDiagnostics")}
+        </button>
+      </div>
+
       <Show when={error()}>
         <p role="alert" class="opacity-80">
           {error()}

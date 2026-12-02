@@ -1,5 +1,16 @@
-import { describe, expect, spyOn, test } from "bun:test"
-import { runSummaryText, syncRunSummary } from "../src/orca/summary.ts"
+import { beforeEach, describe, expect, spyOn, test } from "bun:test"
+import {
+  CONTEXT_ENTRY_KEY,
+  LEGACY_CONTEXT_PREFIX,
+  MAX_MODEL_CONTEXT_CHARS,
+  MAX_MODEL_CONTEXT_RUNS,
+  MAX_TRACKED_CONTEXT_RUNS,
+  resetSummaryRetention,
+  runSummaryText,
+  summaryRetentionState,
+  syncRunSummary,
+  warmRunContext,
+} from "../src/orca/summary.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import type { Decision, Order, Run, Stage } from "../src/orca/types.ts"
 
@@ -219,181 +230,659 @@ describe("runSummaryText", () => {
   })
 })
 
-type EntryInput = { sessionID: string; key: string; value: string }
+type EntryInput = { sessionID: string; key: string; value: unknown }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function recordingContext(
-  calls: EntryInput[],
-  put?: (input: EntryInput) => Promise<void>,
-): OrcaContext {
-  return {
+interface HarnessOptions {
+  entries?: Map<string, unknown>
+  storage?: Map<string, unknown>
+  list?: boolean
+  remove?: boolean
+  putDelayMs?: number
+}
+
+interface Harness {
+  ctx: OrcaContext
+  entries: Map<string, unknown>
+  storage: Map<string, unknown>
+  writes: EntryInput[]
+  removals: EntryInput[]
+  listCalls: string[]
+  storageSets: string[]
+  /** Mutable knobs for failure and latency tests. */
+  control: {
+    failPut: boolean
+    failPutTimes: number
+    failRemove: boolean
+    putDelayMs: number
+  }
+  stats: { inFlight: number; maxInFlight: number; putAttempts: number }
+}
+
+function createHarness(options: HarnessOptions = {}): Harness {
+  const entries = options.entries ?? new Map<string, unknown>()
+  const storage = options.storage ?? new Map<string, unknown>()
+  const writes: EntryInput[] = []
+  const removals: EntryInput[] = []
+  const listCalls: string[] = []
+  const storageSets: string[] = []
+  const control = {
+    failPut: false,
+    failPutTimes: 0,
+    failRemove: false,
+    putDelayMs: options.putDelayMs ?? 0,
+  }
+  const stats = { inFlight: 0, maxInFlight: 0, putAttempts: 0 }
+
+  const entry: Record<string, unknown> = {
+    async put(input: EntryInput) {
+      stats.putAttempts += 1
+      stats.inFlight += 1
+      stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight)
+      try {
+        if (control.putDelayMs > 0) await sleep(control.putDelayMs)
+        if (control.failPut || stats.putAttempts <= control.failPutTimes) {
+          throw new Error("storage exploded")
+        }
+        writes.push(input)
+        entries.set(input.key, input.value)
+      } finally {
+        stats.inFlight -= 1
+      }
+    },
+  }
+
+  if (options.list !== false) {
+    entry.list = async (input: { sessionID: string }) => {
+      listCalls.push(input.sessionID)
+      return [...entries.entries()].map(([key, value]) => ({ key, value }))
+    }
+  }
+
+  if (options.remove !== false) {
+    entry.remove = async (input: EntryInput) => {
+      if (control.failRemove) throw new Error("remove exploded")
+      removals.push(input)
+      entries.delete(input.key)
+    }
+  }
+
+  const ctx = {
+    storage: {
+      async get(key: string) {
+        return storage.get(key)
+      },
+      async set(key: string, value: unknown) {
+        storageSets.push(key)
+        storage.set(key, value)
+      },
+      async remove(key: string) {
+        storage.delete(key)
+      },
+    },
     session: {
       instructions: {
-        entry: {
-          put:
-            put ??
-            (async (input: EntryInput) => {
-              calls.push(input)
-            }),
-        },
+        entry,
       },
     },
   } as unknown as OrcaContext
+
+  return { ctx, entries, storage, writes, removals, listCalls, storageSets, control, stats }
 }
 
-describe("syncRunSummary", () => {
-  test("keys the entry by run so it is run-scoped, not root-scoped", async () => {
-    const calls: EntryInput[] = []
-    const ctx = recordingContext(calls)
-    const run = makeRun({ orders: [makeOrder("verified")] })
+function contextText(harness: Harness): string {
+  const value = harness.entries.get(CONTEXT_ENTRY_KEY)
+  return typeof value === "string" ? value : ""
+}
 
-    await syncRunSummary(ctx, run)
+function digestLines(text: string): string[] {
+  return text.split("\n").filter((line) => line.startsWith("- "))
+}
 
-    expect(calls).toEqual([
-      { sessionID: "root_session", key: "orca.run.run_x", value: runSummaryText(run) },
-    ])
-    expect(calls[0]!.key).toContain(run.id)
+function storedContext(harness: Harness): any {
+  const key = [...harness.storage.keys()].find((candidate) =>
+    candidate.startsWith("orca/context/"),
+  )
+  if (key === undefined) return undefined
+  return harness.storage.get(key)
+}
+
+describe("syncRunSummary bounded root context", () => {
+  beforeEach(() => {
+    resetSummaryRetention()
   })
 
-  test("two runs for one root use different keys and do not overwrite", async () => {
-    const calls: EntryInput[] = []
-    const ctx = recordingContext(calls)
+  test("writes one root-scoped entry instead of one key per run", async () => {
+    const harness = createHarness()
     const first = makeRun({
       id: "run_keys_a",
       rootSessionID: "root_keys",
       revision: 1,
+      updatedAt: 1,
       orders: [makeOrder("running")],
     })
+    first.orders[0]!.childSessionID = "ses_secret"
+    first.orders[0]!.files = ["src/private.ts"]
+    first.orders[0]!.cost = 1.25
     const second = makeRun({
       id: "run_keys_b",
       rootSessionID: "root_keys",
       revision: 1,
+      updatedAt: 2,
       orders: [makeOrder("verified")],
     })
 
-    await syncRunSummary(ctx, first)
-    await syncRunSummary(ctx, second)
+    await syncRunSummary(harness.ctx, first)
+    await syncRunSummary(harness.ctx, second)
 
-    expect(calls.map((call) => call.key)).toEqual([
-      "orca.run.run_keys_a",
-      "orca.run.run_keys_b",
+    expect(harness.writes.map((call) => call.key)).toEqual([
+      CONTEXT_ENTRY_KEY,
+      CONTEXT_ENTRY_KEY,
     ])
-    expect(calls.map((call) => call.value)).toEqual([
-      runSummaryText(first),
-      runSummaryText(second),
+    expect(harness.entries.has(`${LEGACY_CONTEXT_PREFIX}${first.id}`)).toBe(false)
+
+    const text = contextText(harness)
+    expect(text).toContain("run_keys_a")
+    expect(text).toContain("run_keys_b")
+    expect(text.length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_CHARS)
+    expect(digestLines(text).length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_RUNS)
+    expect(text).not.toContain("ses_secret")
+    expect(text).not.toContain("src/private.ts")
+    expect(text).not.toContain("1.25")
+  })
+
+  test("migrates old per-run entries and leaves every other instruction alone", async () => {
+    const oldText = `Orca run run_old: 2 orders (1 running, 1 verified earlier); 1 open decision: Keep the old plan? Re-read the orca skill after compaction.`
+    const ledgerRun = { id: "run_old", rootSessionID: "root_legacy", orders: [] }
+    const harness = createHarness({
+      entries: new Map<string, unknown>([
+        [`${LEGACY_CONTEXT_PREFIX}run_old`, oldText],
+        [`${LEGACY_CONTEXT_PREFIX}run_answered`, `Orca run run_answered: 1 order (1 verified earlier). Re-read the orca skill after compaction.`],
+        ["user.notes", "keep this instruction"],
+        ["orca.runner.note", "keep this one too"],
+        ["orca.run", "not a per-run key"],
+      ]),
+      storage: new Map<string, unknown>([
+        ["orca/run/run_old", ledgerRun],
+        ["orca/index/root_legacy", ["run_old"]],
+      ]),
+    })
+
+    await syncRunSummary(
+      harness.ctx,
+      makeRun({
+        id: "run_new",
+        rootSessionID: "root_legacy",
+        revision: 1,
+        updatedAt: 3,
+        orders: [makeOrder("running")],
+      }),
+    )
+
+    const text = contextText(harness)
+    expect(text).toContain("run_old")
+    expect(text).toContain("Keep the old plan?")
+    expect(text).toContain("run_new")
+    expect(harness.listCalls).toEqual(["root_legacy"])
+
+    expect(harness.entries.has(`${LEGACY_CONTEXT_PREFIX}run_old`)).toBe(false)
+    expect(harness.entries.has(`${LEGACY_CONTEXT_PREFIX}run_answered`)).toBe(false)
+    expect(harness.entries.get("user.notes")).toBe("keep this instruction")
+    expect(harness.entries.get("orca.runner.note")).toBe("keep this one too")
+    expect(harness.entries.get("orca.run")).toBe("not a per-run key")
+    expect(harness.removals.map((call) => call.key).sort()).toEqual([
+      `${LEGACY_CONTEXT_PREFIX}run_answered`,
+      `${LEGACY_CONTEXT_PREFIX}run_old`,
+    ])
+    // Instruction cleanup must never touch ledger history.
+    expect(harness.storage.get("orca/run/run_old")).toEqual(ledgerRun)
+    expect(harness.storage.get("orca/index/root_legacy")).toEqual(["run_old"])
+  })
+
+  test("removes only recognizable Orca run-owned legacy entries", async () => {
+    const harness = createHarness({
+      entries: new Map<string, unknown>([
+        ["orca.run.run_canonical", "canonical run value"],
+        ["orca.run.odd_key", "Orca run odd_key: 1 order (1 running). Re-read the orca skill after compaction."],
+        ["orca.run.user_note", "keep this user note"],
+        ["orca.run.notes", "keep these notes"],
+        ["orca.run.", "keep this too"],
+      ]),
+    })
+
+    await syncRunSummary(
+      harness.ctx,
+      makeRun({
+        id: "run_owned_new",
+        rootSessionID: "root_owned",
+        revision: 1,
+        updatedAt: 1,
+        orders: [makeOrder("running")],
+      }),
+    )
+
+    expect(harness.entries.has("orca.run.run_canonical")).toBe(false)
+    expect(harness.entries.has("orca.run.odd_key")).toBe(false)
+    expect(harness.entries.get("orca.run.user_note")).toBe("keep this user note")
+    expect(harness.entries.get("orca.run.notes")).toBe("keep these notes")
+    expect(harness.entries.get("orca.run.")).toBe("keep this too")
+    expect(harness.removals.map((call) => call.key).sort()).toEqual([
+      "orca.run.odd_key",
+      "orca.run.run_canonical",
     ])
   })
 
-  test("two rapid updates for one run write only the newest revision", async () => {
-    const calls: EntryInput[] = []
-    const ctx = recordingContext(calls)
-    const older = makeRun({
-      id: "run_debounce",
-      rootSessionID: "root_debounce",
+  test("migrates more than 1024 owned legacy keys in one pass", async () => {
+    const entries = new Map<string, unknown>()
+    for (let index = 0; index < 1100; index += 1) {
+      entries.set(
+        `orca.run.run_legacy_${index}`,
+        `Orca run run_legacy_${index}: 1 order (1 verified earlier). Re-read the orca skill after compaction.`,
+      )
+    }
+    const harness = createHarness({ entries })
+
+    await syncRunSummary(
+      harness.ctx,
+      makeRun({
+        id: "run_after_many_legacy",
+        rootSessionID: "root_many_legacy",
+        revision: 1,
+        updatedAt: 1,
+        orders: [makeOrder("running")],
+      }),
+    )
+
+    expect(harness.listCalls).toEqual(["root_many_legacy"])
+    expect(harness.removals).toHaveLength(1100)
+    expect(harness.entries.size).toBe(1)
+    expect(contextText(harness)).toContain("more runs are not shown")
+  })
+
+  test("does not claim a unique total after an evicted run updates repeatedly", async () => {
+    const harness = createHarness()
+    for (let index = 0; index < 80; index += 1) {
+      await syncRunSummary(
+        harness.ctx,
+        makeRun({
+          id: `run_bulk_${index}`,
+          rootSessionID: "root_honest",
+          revision: 1,
+          updatedAt: 1000 + index,
+          orders: [makeOrder("verified")],
+        }),
+      )
+    }
+
+    const evicted = makeRun({
+      id: "run_evicted",
+      rootSessionID: "root_honest",
       revision: 1,
-      orders: [makeOrder("running")],
-    })
-    const newer = makeRun({
-      id: "run_debounce",
-      rootSessionID: "root_debounce",
-      revision: 2,
+      updatedAt: 0,
       orders: [makeOrder("verified")],
     })
+    for (let revision = 1; revision <= 20; revision += 1) {
+      await syncRunSummary(harness.ctx, { ...evicted, revision })
+    }
 
-    const firstWrite = syncRunSummary(ctx, older)
-    const secondWrite = syncRunSummary(ctx, newer)
-    await Promise.all([firstWrite, secondWrite])
+    const text = contextText(harness)
+    const header = text.split("\n")[0]!
+    expect(header).toContain("showing 8 runs")
+    expect(header).not.toMatch(/\b\d+ of \d+\b/)
+    expect(header).not.toMatch(/\b\d{2,} runs\b/)
+    expect(text).toContain("more runs are not shown")
 
-    expect(calls).toHaveLength(1)
-    expect(calls[0]!.value).toBe(runSummaryText(newer))
+    const state = storedContext(harness)
+    expect(state.overflow).toBe(true)
+    expect(state.runs.some((run: any) => run.id === "run_evicted")).toBe(false)
+  })
+
+  test("warmRunContext migrates legacy entries before the next run change", async () => {
+    const legacyKey = `${LEGACY_CONTEXT_PREFIX}run_warm`
+    const harness = createHarness({
+      entries: new Map<string, unknown>([
+        [legacyKey, `Orca run run_warm: 1 order (1 running); 1 open decision: Continue? Re-read the orca skill after compaction.`],
+        ["user.notes", "keep this instruction"],
+      ]),
+    })
+
+    await warmRunContext(harness.ctx, "root_warm")
+
+    expect(harness.listCalls).toEqual(["root_warm"])
+    expect(harness.entries.has(legacyKey)).toBe(false)
+    expect(harness.entries.get("user.notes")).toBe("keep this instruction")
+    expect(contextText(harness)).toContain("run_warm")
+    expect(contextText(harness)).toContain("Continue?")
+  })
+
+  test("warmRunContext does not create an empty entry for a clean root", async () => {
+    const harness = createHarness()
+
+    await warmRunContext(harness.ctx, "root_clean")
+
+    expect(harness.writes).toHaveLength(0)
+    expect(harness.entries.has(CONTEXT_ENTRY_KEY)).toBe(false)
+  })
+
+  test("keeps legacy entries until the new bounded entry is written", async () => {
+    const legacyKey = `${LEGACY_CONTEXT_PREFIX}run_waiting`
+    const harness = createHarness({
+      entries: new Map<string, unknown>([
+        [legacyKey, `Orca run run_waiting: 1 order (1 running). Re-read the orca skill after compaction.`],
+      ]),
+    })
+    harness.control.failPutTimes = 1
+    const error = spyOn(console, "error").mockImplementation(() => {})
+    const run = makeRun({
+      id: "run_retry",
+      rootSessionID: "root_retry",
+      revision: 1,
+      updatedAt: 2,
+      orders: [makeOrder("running")],
+    })
+
+    try {
+      await expect(syncRunSummary(harness.ctx, run)).resolves.toBeUndefined()
+      expect(harness.writes).toHaveLength(0)
+      expect(harness.removals).toHaveLength(0)
+      expect(harness.entries.has(legacyKey)).toBe(true)
+
+      // The same revision is allowed to retry after the failed write.
+      await expect(syncRunSummary(harness.ctx, run)).resolves.toBeUndefined()
+      expect(harness.writes).toHaveLength(1)
+      expect(harness.entries.has(legacyKey)).toBe(false)
+      expect(contextText(harness)).toContain("run_waiting")
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  test("retries a failed legacy removal without rescanning instructions", async () => {
+    const legacyKey = `${LEGACY_CONTEXT_PREFIX}run_sticky`
+    const harness = createHarness({
+      entries: new Map<string, unknown>([
+        [legacyKey, `Orca run run_sticky: 1 order (1 running). Re-read the orca skill after compaction.`],
+      ]),
+    })
+    harness.control.failRemove = true
+    const run = makeRun({
+      id: "run_sticky_new",
+      rootSessionID: "root_sticky",
+      revision: 1,
+      updatedAt: 2,
+      orders: [makeOrder("running")],
+    })
+
+    await syncRunSummary(harness.ctx, run)
+    expect(harness.entries.has(legacyKey)).toBe(true)
+    expect(harness.listCalls).toEqual(["root_sticky"])
+
+    harness.control.failRemove = false
+    await syncRunSummary(harness.ctx, run)
+    expect(harness.entries.has(legacyKey)).toBe(false)
+    // Removal was retried from the remembered key, not a second history scan.
+    expect(harness.listCalls).toEqual(["root_sticky"])
+  })
+
+  test("bounds many runs by count and characters", async () => {
+    const harness = createHarness()
+    for (let index = 0; index < 50; index += 1) {
+      await syncRunSummary(
+        harness.ctx,
+        makeRun({
+          id: `run_many_${index}`,
+          rootSessionID: "root_many",
+          revision: 1,
+          updatedAt: index,
+          orders: [makeOrder(index % 2 === 0 ? "running" : "verified")],
+        }),
+      )
+    }
+
+    // One instruction scan for the root, never one per change.
+    expect(harness.listCalls).toEqual(["root_many"])
+    for (const write of harness.writes) {
+      expect(typeof write.value).toBe("string")
+      expect((write.value as string).length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_CHARS)
+    }
+
+    const text = contextText(harness)
+    expect(digestLines(text).length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_RUNS)
+    expect(text).toContain("more runs are not shown")
+    expect(text).toContain("Run panel for full history")
+    expect(text.endsWith("Re-read the orca skill after compaction.")).toBe(true)
+
+    const state = storedContext(harness)
+    expect(state.runs.length).toBeLessThanOrEqual(MAX_TRACKED_CONTEXT_RUNS)
+    expect(summaryRetentionState().contextRuns).toBeLessThanOrEqual(
+      MAX_TRACKED_CONTEXT_RUNS,
+    )
+  })
+
+  test("keeps an open decision visible ahead of newer settled runs", async () => {
+    const harness = createHarness()
+    await syncRunSummary(
+      harness.ctx,
+      makeRun({
+        id: "run_old_decision",
+        rootSessionID: "root_priority",
+        revision: 1,
+        updatedAt: 1,
+        orders: [makeOrder("returned")],
+        decisions: [makeDecision("Ship the migration?")],
+      }),
+    )
+
+    for (let index = 0; index < 30; index += 1) {
+      await syncRunSummary(
+        harness.ctx,
+        makeRun({
+          id: `run_newer_${index}`,
+          rootSessionID: "root_priority",
+          revision: 1,
+          updatedAt: 100 + index,
+          orders: [makeOrder("verified")],
+        }),
+      )
+    }
+
+    const text = contextText(harness)
+    expect(text).toContain("run_old_decision")
+    expect(text).toContain("Ship the migration?")
+    expect(text).toContain("1 open decision")
+    expect(text.indexOf("run_old_decision")).toBeLessThan(text.indexOf("run_newer_"))
+    expect(digestLines(text).length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_RUNS)
+  })
+
+  test("keeps the character bound with an oversized id and question", async () => {
+    const harness = createHarness()
+    await syncRunSummary(
+      harness.ctx,
+      makeRun({
+        id: `run_${"x".repeat(400)}`,
+        rootSessionID: "root_long",
+        revision: 1,
+        updatedAt: 1,
+        orders: [makeOrder("running")],
+        decisions: [makeDecision("q".repeat(400))],
+      }),
+    )
+
+    const text = contextText(harness)
+    expect(text.length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_CHARS)
+    expect(digestLines(text).length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_RUNS)
+    expect(text.endsWith("Re-read the orca skill after compaction.")).toBe(true)
+  })
+
+  test("skips duplicate and no-op instruction writes", async () => {
+    const harness = createHarness()
+    const run = makeRun({
+      id: "run_noop",
+      rootSessionID: "root_noop",
+      revision: 1,
+      updatedAt: 1,
+      orders: [makeOrder("running")],
+    })
+
+    await syncRunSummary(harness.ctx, run)
+    expect(harness.writes).toHaveLength(1)
+
+    await syncRunSummary(harness.ctx, run)
+    expect(harness.writes).toHaveLength(1)
+
+    // A timestamp-only change updates derived state but not the model-visible text.
+    await syncRunSummary(harness.ctx, { ...run, updatedAt: 2 })
+    expect(harness.writes).toHaveLength(1)
+
+    await syncRunSummary(harness.ctx, {
+      ...run,
+      revision: 2,
+      updatedAt: 3,
+      orders: [makeOrder("verified")],
+    })
+    expect(harness.writes).toHaveLength(2)
+    expect(contextText(harness)).toContain("verified earlier")
   })
 
   test("drops an older revision that arrives after a newer one", async () => {
-    const calls: EntryInput[] = []
-    const ctx = recordingContext(calls)
+    const harness = createHarness()
     const newer = makeRun({
       id: "run_ordering",
       rootSessionID: "root_ordering",
       revision: 4,
+      updatedAt: 4,
       orders: [makeOrder("verified")],
     })
     const older = makeRun({
       id: "run_ordering",
       rootSessionID: "root_ordering",
       revision: 3,
+      updatedAt: 3,
       orders: [makeOrder("running")],
     })
 
-    await syncRunSummary(ctx, newer)
-    await syncRunSummary(ctx, older)
+    await syncRunSummary(harness.ctx, newer)
+    await syncRunSummary(harness.ctx, older)
 
-    expect(calls).toHaveLength(1)
-    expect(calls[0]!.value).toBe(runSummaryText(newer))
+    expect(harness.writes).toHaveLength(1)
+    expect(contextText(harness)).toContain("verified earlier")
+    expect(contextText(harness)).not.toContain("running")
   })
 
-  test("serializes writes for two runs of one root", async () => {
-    const calls: EntryInput[] = []
-    let inFlight = 0
-    let maxInFlight = 0
-    const ctx = recordingContext(calls, async (input) => {
-      inFlight += 1
-      maxInFlight = Math.max(maxInFlight, inFlight)
-      await sleep(5)
-      calls.push(input)
-      inFlight -= 1
-    })
+  test("serializes concurrent runs of one root and keeps both visible", async () => {
+    const harness = createHarness({ putDelayMs: 5 })
     const first = makeRun({
       id: "run_serial_a",
       rootSessionID: "root_serial",
       revision: 1,
+      updatedAt: 1,
       orders: [makeOrder("running")],
     })
     const second = makeRun({
       id: "run_serial_b",
       rootSessionID: "root_serial",
       revision: 1,
+      updatedAt: 2,
       orders: [makeOrder("verified")],
     })
 
-    await Promise.all([syncRunSummary(ctx, first), syncRunSummary(ctx, second)])
+    await Promise.all([
+      syncRunSummary(harness.ctx, first),
+      syncRunSummary(harness.ctx, second),
+    ])
 
-    expect(maxInFlight).toBe(1)
-    expect(calls).toHaveLength(2)
-    expect(new Set(calls.map((call) => call.key)).size).toBe(2)
-    expect(calls.map((call) => call.value).sort()).toEqual(
-      [runSummaryText(first), runSummaryText(second)].sort(),
-    )
+    expect(harness.stats.maxInFlight).toBe(1)
+    expect(harness.listCalls).toEqual(["root_serial"])
+    const text = contextText(harness)
+    expect(text).toContain("run_serial_a")
+    expect(text).toContain("run_serial_b")
   })
 
-  test("a throwing entry.put is logged and does not poison the queue", async () => {
-    const calls: EntryInput[] = []
-    let attempts = 0
-    const ctx = recordingContext(calls, async (input) => {
-      attempts += 1
-      if (attempts === 1) throw new Error("storage exploded")
-      calls.push(input)
+  test("rebuilds from durable state after a reload", async () => {
+    const firstHarness = createHarness()
+    await syncRunSummary(
+      firstHarness.ctx,
+      makeRun({
+        id: "run_before_reload",
+        rootSessionID: "root_reload",
+        revision: 1,
+        updatedAt: 1,
+        orders: [makeOrder("running")],
+      }),
+    )
+    const before = contextText(firstHarness)
+    expect(before).toContain("run_before_reload")
+
+    // A reload drops every in-memory cache but keeps storage and instructions.
+    resetSummaryRetention()
+    const secondHarness = createHarness({
+      entries: firstHarness.entries,
+      storage: firstHarness.storage,
     })
+
+    await syncRunSummary(
+      secondHarness.ctx,
+      makeRun({
+        id: "run_after_reload",
+        rootSessionID: "root_reload",
+        revision: 1,
+        updatedAt: 2,
+        orders: [makeOrder("verified")],
+      }),
+    )
+
+    expect(secondHarness.listCalls).toEqual(["root_reload"])
+    const after = contextText(secondHarness)
+    expect(after).toContain("run_before_reload")
+    expect(after).toContain("run_after_reload")
+    expect(after.length).toBeLessThanOrEqual(MAX_MODEL_CONTEXT_CHARS)
+  })
+
+  test("bounds the number of roots kept in memory", async () => {
+    const harness = createHarness()
+    const limit = summaryRetentionState().contextLimit
+    for (let index = 0; index < limit + 20; index += 1) {
+      await syncRunSummary(
+        harness.ctx,
+        makeRun({
+          id: `run_root_${index}`,
+          rootSessionID: `root_cap_${index}`,
+          revision: 1,
+          updatedAt: index,
+          orders: [makeOrder("verified")],
+        }),
+      )
+    }
+
+    expect(summaryRetentionState().contexts).toBeLessThanOrEqual(limit)
+    expect(summaryRetentionState()).toMatchObject({ pending: 0, queues: 0 })
+  })
+
+  test("a failed write leaves retention clean and can be retried", async () => {
+    const harness = createHarness()
+    harness.control.failPutTimes = 1
     const error = spyOn(console, "error").mockImplementation(() => {})
-    const first = makeRun({ id: "run_throw", rootSessionID: "root_throw", revision: 1 })
-    const second = makeRun({
-      id: "run_throw",
-      rootSessionID: "root_throw",
-      revision: 2,
-      orders: [makeOrder("verified")],
+    const run = makeRun({
+      id: "run_retry_state",
+      rootSessionID: "root_retry_state",
+      revision: 3,
+      updatedAt: 3,
+      orders: [makeOrder("running")],
     })
 
     try {
-      await expect(syncRunSummary(ctx, first)).resolves.toBeUndefined()
-      expect(error).toHaveBeenCalled()
-      expect(String(error.mock.calls[0]?.[0])).toContain("orca")
+      await expect(syncRunSummary(harness.ctx, run)).resolves.toBeUndefined()
+      expect(summaryRetentionState()).toMatchObject({
+        pending: 0,
+        queues: 0,
+      })
 
-      await expect(syncRunSummary(ctx, second)).resolves.toBeUndefined()
-      expect(attempts).toBe(2)
-      expect(calls).toHaveLength(1)
-      expect(calls[0]!.value).toBe(runSummaryText(second))
+      await expect(syncRunSummary(harness.ctx, run)).resolves.toBeUndefined()
+      expect(harness.writes).toHaveLength(1)
+      expect(contextText(harness)).toContain("run_retry_state")
     } finally {
       error.mockRestore()
     }

@@ -16,8 +16,9 @@ the chat and the Run panel.
 
 ## Your job
 
-1. **Split.** Read only enough to split the task. Pieces that do not depend on each other
-   go in one dispatch. Serialize only a real dependency.
+1. **Split.** Read only enough to split the task. Keep coupled or small changes in one
+   order; dispatch in parallel only independent, substantial pieces. Serialize a real
+   dependency.
 2. **Dispatch.** Call `orca_dispatch` with one order per piece:
    - `goal`: the outcome in one or two sentences.
    - `files`: the expected write scope. Keep it narrow; empty means read-only.
@@ -27,9 +28,12 @@ the chat and the Run panel.
      investigation).
    - `model`: optional `provider/model#variant` when the user asked for a specific model
      or the piece clearly needs a cheaper or stronger one.
-   - `prompt`: the complete brief. The child has no memory of this conversation. Include the
-     user's ask verbatim, the goal, out-of-scope work, context, boundaries, and the check
-     that proves it.
+   - `prompt`: the self-contained brief. The child has no memory of this conversation.
+     Pass only the user requirements, source references (`file:line`), acceptance, and
+     out-of-scope boundaries that matter to this piece. Quote critical user wording
+     exactly; do not paraphrase it.
+     Do not restate the schema, general worker rules, or the footer below when the
+     target agent already carries them.
 3. **Track.** Children run in the background. Do not poll, sleep, or duplicate their work.
    Work on a non-overlapping piece or tell the user what you launched and end the turn.
 4. **Verify.** When every child has returned, call `orca_verify`. It collects the diff,
@@ -39,10 +43,14 @@ the chat and the Run panel.
 
 ## What each child must return
 
-Ask every child to end with:
+The roster workers and Orca-registered `defaultAgent`/`reviewerAgent` aliases carry this
+footer in their own instructions. Do not repeat it in their briefs; add it once only for
+a pre-existing custom agent that lacks it. A configured `reviewerAgent` is read-only only
+when Orca registered that alias; a canonical or pre-existing id keeps its own contract, so
+empty-file orders on it fail closed. Every child must end with:
 
 ```
-status: done | blocked | needs-decision | needs-info | needs-review
+status: done | blocked | needs-agent | needs-decision | needs-info | needs-review
 summary: one line
 files: path (added|modified|deleted), one per line
 checks: command — passed|failed, one per line
@@ -50,7 +58,8 @@ followups: anything outside the ask, file:line
 decision: question | option 1 | option 2 | recommendation (only for needs-decision)
 ```
 
-A report that does not follow this shape is `needs-review`, not `done`.
+A report that does not follow this shape is `needs-review`, not `done`. Cite evidence as
+`file:line`, a command, or a URL, not pasted transcripts.
 
 ## Decisions
 

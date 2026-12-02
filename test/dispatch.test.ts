@@ -7,6 +7,8 @@ import {
   registerDispatch,
   validateDispatch,
 } from "../src/orca/dispatch.ts"
+import { StorageLedger } from "../src/orca/ledger.ts"
+import { trackSessions } from "../src/orca/track.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import type {
   CreateRunInput,
@@ -195,6 +197,55 @@ describe("validateDispatch", () => {
 
     expect(errors).toEqual([])
     expect(orders[0]!.id).toBe("W7")
+  })
+
+  test("keeps reasonable custom ids", () => {
+    const { orders, errors } = dispatch([
+      { id: "auth-fix", goal: "a", prompt: "pa", files: ["src/a.ts"] },
+      { id: "phase_2", goal: "b", prompt: "pb", files: ["src/b.ts"] },
+      { id: "fix.1", goal: "c", prompt: "pc", files: ["src/c.ts"] },
+    ])
+
+    expect(errors).toEqual([])
+    expect(orders.map((order) => order.id)).toEqual(["auth-fix", "phase_2", "fix.1"])
+  })
+
+  test("rejects control characters, separators, and path-like order ids", () => {
+    for (const id of [
+      "has space",
+      "a:b",
+      "needs-input:W1",
+      "src/a.ts",
+      "src\\a.ts",
+      "../escape",
+      "..",
+      "a..b",
+      "line\nbreak",
+      "tab\tid",
+      "-leading",
+      "#hash",
+      "日本語",
+    ]) {
+      const { orders, errors } = dispatch([
+        { id, goal: "g", prompt: "p", files: ["src/a.ts"] },
+      ])
+
+      expect(orders).toEqual([])
+      expect(errors.join("\n")).toContain("is not a valid order id")
+    }
+  })
+
+  test("bounds order id length", () => {
+    const atLimit = dispatch([
+      { id: "a".repeat(64), goal: "g", prompt: "p", files: ["src/a.ts"] },
+    ])
+    const overLimit = dispatch([
+      { id: "a".repeat(65), goal: "g", prompt: "p", files: ["src/a.ts"] },
+    ])
+
+    expect(atLimit.errors).toEqual([])
+    expect(overLimit.orders).toEqual([])
+    expect(overLimit.errors.join("\n")).toContain("is longer than 64 characters")
   })
 
   test("rejects an empty order list", () => {
@@ -491,10 +542,21 @@ describe("validateDispatch", () => {
     expect(orders.map((order) => order.files)).toEqual([[], []])
   })
 
-  test("allows empty-files orders on a custom reviewer agent", () => {
+  test("rejects empty-files orders on a configured reviewer the plugin did not register", () => {
     const { orders, errors } = dispatch(
       [{ goal: "review", prompt: "pr", files: [], agent: "my-reviewer" }],
       { reviewerAgent: "my-reviewer" },
+    )
+
+    expect(orders).toEqual([])
+    expect(errors.join("\n")).toContain("An order with no files is read-only")
+  })
+
+  test("allows empty-files orders on a reviewer alias registration actually created", () => {
+    const { orders, errors } = validateDispatch(
+      { orders: [{ goal: "review", prompt: "pr", files: [], agent: "my-reviewer" }] },
+      { reviewerAgent: "my-reviewer" },
+      new Set(["orca-reviewer", "orca-researcher", "my-reviewer"]),
     )
 
     expect(errors).toEqual([])
@@ -668,5 +730,466 @@ describe("registerDispatch execution", () => {
       },
     ])
     expect(output.orders[0]!.stage).toBe("failed")
+  })
+})
+
+function sleep(ms = 0): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitFor(
+  check: () => boolean,
+  label = "condition",
+  attempts = 200,
+): Promise<void> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (check()) return
+    await sleep(1)
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+function makeFeed() {
+  const queue: any[] = []
+  let resolveNext: ((result: IteratorResult<any>) => void) | undefined
+  let done = false
+
+  const iterator: AsyncIterator<any> = {
+    next() {
+      if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false })
+      if (done) return Promise.resolve({ value: undefined, done: true })
+      return new Promise((resolve) => {
+        resolveNext = resolve
+      })
+    },
+    return() {
+      done = true
+      const resolve = resolveNext
+      resolveNext = undefined
+      resolve?.({ value: undefined, done: true })
+      return Promise.resolve({ value: undefined, done: true })
+    },
+  }
+
+  return {
+    iterable: { [Symbol.asyncIterator]: () => iterator } as AsyncIterable<any>,
+    push(event: any) {
+      if (done) return
+      if (resolveNext) {
+        const resolve = resolveNext
+        resolveNext = undefined
+        resolve({ value: event, done: false })
+      } else {
+        queue.push(event)
+      }
+    },
+    end() {
+      void iterator.return?.()
+    },
+  }
+}
+
+function trackerContext(feed: ReturnType<typeof makeFeed>): OrcaContext {
+  return {
+    event: {
+      subscribe: (options: any) => {
+        options?.signal?.addEventListener("abort", () => feed.end())
+        return feed.iterable
+      },
+    },
+  } as unknown as OrcaContext
+}
+
+interface HarnessOptions {
+  orders: DispatchInput["orders"]
+  subagent?: (args: { agent: string; prompt: string }) => unknown
+  createError?: Error
+  sessionGet?: () => Promise<unknown>
+  status?: () => Promise<unknown>
+  diff?: () => Promise<unknown>
+  store?: LedgerStore
+}
+
+async function makeHarness(options: HarnessOptions) {
+  let tool: any
+  const stages: { orderID: string; stage: Stage; patch?: Partial<Order> }[] = []
+  const spawns: { agent: string; prompt: string }[] = []
+  const calls = { session: 0, status: 0, diff: 0, create: 0, find: 0 }
+  const run: Run = {
+    id: "run_test",
+    rootSessionID: "ses_root",
+    createdAt: 0,
+    updatedAt: 0,
+    revision: 0,
+    orders: [],
+    decisions: [],
+    notified: {},
+  }
+
+  const fakeStore = {
+    create: async (input: CreateRunInput) => {
+      calls.create += 1
+      if (options.createError) throw options.createError
+      run.orders = input.orders.map((order) => ({ ...order, stage: "queued" as const }))
+      run.baseline = input.baseline
+      return run
+    },
+    get: async () => run,
+    setStage: async (_id: string, orderID: string, stage: Stage, patch?: Partial<Order>) => {
+      stages.push({ orderID, stage, ...(patch ? { patch } : {}) })
+      const order = run.orders.find((candidate) => candidate.id === orderID)
+      if (order) Object.assign(order, patch, { stage })
+      return run
+    },
+    findByChild: async (childSessionID: string) => {
+      calls.find += 1
+      const order = run.orders.find(
+        (candidate) => candidate.childSessionID === childSessionID,
+      )
+      return order ? { run, order } : undefined
+    },
+    listOpen: async () => [],
+  } as unknown as LedgerStore
+  const store = options.store ?? fakeStore
+
+  const ctx = {
+    tool: {
+      transform: async (callback: (editor: { add: (value: unknown) => void }) => void) => {
+        callback({ add: (value) => (tool = value) })
+        return { dispose: async () => {} }
+      },
+    },
+    session: {
+      get: async () => {
+        calls.session += 1
+        return options.sessionGet ? options.sessionGet() : { id: "ses_root" }
+      },
+    },
+    vcs: {
+      status: async () => {
+        calls.status += 1
+        return options.status ? options.status() : []
+      },
+      diff: async () => {
+        calls.diff += 1
+        return options.diff ? options.diff() : []
+      },
+    },
+  } as unknown as OrcaContext
+
+  await registerDispatch(ctx, store, {})
+  if (!tool) throw new Error("orca_dispatch was not registered")
+
+  const handler =
+    options.subagent ?? (() => ({ metadata: { sessionID: "ses_child" } }))
+
+  const execute = async () => {
+    const executed = (await tool.execute(
+      { orders: options.orders },
+      {
+        agent: "orca",
+        sessionID: "ses_root",
+        tool: {
+          call: (_name: string, args: any) => {
+            spawns.push(args)
+            return Effect.tryPromise({
+              try: () => Promise.resolve(handler(args)),
+              catch: (error) =>
+                error instanceof Error ? error : new Error(String(error)),
+            })
+          },
+        },
+      },
+    )) as any
+    return (executed?.output ?? executed) as {
+      runID: string
+      orders: { id: string; stage: Stage; childSessionID?: string }[]
+    }
+  }
+
+  return { execute, run, stages, spawns, calls, store }
+}
+
+describe("registerDispatch failure modes", () => {
+  test("keeps spawning after one child fails", async () => {
+    const harness = await makeHarness({
+      orders: [
+        { id: "ok", goal: "ok", prompt: "ok", files: ["src/a.ts"] },
+        { id: "bad", goal: "bad", prompt: "bad", files: ["src/b.ts"] },
+      ],
+      subagent: (args) => {
+        if (args.prompt === "bad") throw new Error("child exploded")
+        return { metadata: { sessionID: "ses_ok" } }
+      },
+    })
+
+    const output = await harness.execute()
+
+    expect(harness.spawns).toHaveLength(2)
+    expect(output.orders).toEqual([
+      { id: "ok", stage: "running", childSessionID: "ses_ok" },
+      { id: "bad", stage: "failed" },
+    ])
+    expect(harness.run.orders.find((order) => order.id === "bad")?.note).toContain(
+      "child exploded",
+    )
+    expect(harness.stages).toHaveLength(2)
+    expect(harness.stages).toContainEqual({
+      orderID: "ok",
+      stage: "running",
+      patch: { childSessionID: "ses_ok" },
+    })
+    expect(harness.stages).toContainEqual({
+      orderID: "bad",
+      stage: "failed",
+      patch: { note: "Error: child exploded" },
+    })
+  })
+
+  test("fails the order when the subagent rejects", async () => {
+    const harness = await makeHarness({
+      orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+      subagent: () => Promise.reject(new Error("no capacity")),
+    })
+
+    const output = await harness.execute()
+
+    expect(output.orders).toEqual([{ id: "W1", stage: "failed" }])
+    expect(harness.stages).toEqual([
+      { orderID: "W1", stage: "failed", patch: { note: "Error: no capacity" } },
+    ])
+  })
+
+  test("dispatch failures reach the ledger as completed orders", async () => {
+    const values = new Map<string, unknown>()
+    const ledger = new StorageLedger({
+      get: async (key: string) => values.get(key),
+      set: async (key: string, value: unknown) => {
+        values.set(key, value)
+      },
+      remove: async (key: string) => {
+        values.delete(key)
+      },
+    })
+    const harness = await makeHarness({
+      store: ledger,
+      orders: [
+        { id: "note", goal: "note", prompt: "note", files: ["src/a.ts"] },
+        { id: "silent", goal: "silent", prompt: "silent", files: ["src/b.ts"] },
+      ],
+      subagent: (args) => {
+        if (args.prompt === "note") throw new Error("child exploded")
+        return { metadata: {} }
+      },
+    })
+
+    const output = await harness.execute()
+    const run = await ledger.get(output.runID)
+    const noted = run?.orders.find((order) => order.id === "note")
+    const silent = run?.orders.find((order) => order.id === "silent")
+
+    // Dispatch relies on the ledger default, so both failure paths still get a
+    // completion watermark even though neither passes `returnedAt`.
+    expect(noted?.stage).toBe("failed")
+    expect(noted?.note).toContain("child exploded")
+    expect(typeof noted?.returnedAt).toBe("number")
+    expect(silent?.stage).toBe("failed")
+    expect(silent?.note).toBe("subagent returned no session id")
+    expect(typeof silent?.returnedAt).toBe("number")
+  })
+
+  test("rejects when baseline capture fails before creating a run", async () => {
+    for (const failure of ["status", "diff"] as const) {
+      const harness = await makeHarness({
+        orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+        [failure]: async () => {
+          throw new Error("vcs down")
+        },
+      })
+
+      await expect(harness.execute()).rejects.toThrow("vcs down")
+      expect(harness.calls.create).toBe(0)
+      expect(harness.spawns).toHaveLength(0)
+    }
+  })
+
+  test("rejects and spawns nothing when the run cannot be created", async () => {
+    const harness = await makeHarness({
+      orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+      createError: new Error("ledger unavailable"),
+    })
+
+    await expect(harness.execute()).rejects.toThrow("ledger unavailable")
+    expect(harness.calls.create).toBe(1)
+    expect(harness.spawns).toHaveLength(0)
+  })
+
+  test("rejects a child-session caller before touching the repo or ledger", async () => {
+    const harness = await makeHarness({
+      orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+      sessionGet: async () => ({ id: "ses_child", parentID: "ses_root" }),
+    })
+
+    await expect(harness.execute()).rejects.toThrow(
+      "orca_dispatch is only available to the Orca agent.",
+    )
+    expect(harness.calls.session).toBe(1)
+    expect(harness.calls.status).toBe(0)
+    expect(harness.calls.diff).toBe(0)
+    expect(harness.calls.create).toBe(0)
+    expect(harness.spawns).toHaveLength(0)
+  })
+
+  test("flushes a report buffered before the child was bound", async () => {
+    const harness = await makeHarness({
+      orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+      subagent: () => ({ metadata: { sessionID: "ses_late" } }),
+    })
+
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), harness.store)
+
+    try {
+      feed.push({
+        type: "session.synthetic",
+        data: {
+          metadata: { source: "subagent", childID: "ses_late" },
+          text: "Finished before binding",
+        },
+      })
+      await waitFor(() => harness.calls.find > 0, "unmatched child lookup")
+      await sleep(1)
+
+      const output = await harness.execute()
+
+      expect(harness.run.orders[0]!.stage).toBe("returned")
+      expect(harness.run.orders[0]!.note).toBe("Finished before binding")
+      expect(output.orders).toEqual([
+        { id: "W1", stage: "returned", childSessionID: "ses_late" },
+      ])
+    } finally {
+      stop()
+    }
+  })
+})
+
+describe("registerDispatch baseline validation", () => {
+  const order = { goal: "g", prompt: "p", files: ["src/a.ts"] }
+
+  async function expectRejected(
+    status: unknown,
+    diff: unknown,
+    message: string,
+  ): Promise<void> {
+    const harness = await makeHarness({
+      orders: [order],
+      status: async () => status,
+      diff: async () => diff,
+    })
+
+    await expect(harness.execute()).rejects.toThrow(message)
+    expect(harness.calls.create).toBe(0)
+    expect(harness.spawns).toHaveLength(0)
+  }
+
+  test("accepts a real empty status and diff as a valid baseline", async () => {
+    for (const wrapper of [
+      (entries: unknown[]) => entries,
+      (entries: unknown[]) => ({ data: entries }),
+    ]) {
+      const harness = await makeHarness({
+        orders: [order],
+        status: async () => wrapper([]),
+        diff: async () => wrapper([]),
+      })
+
+      const output = await harness.execute()
+
+      expect(output.orders).toEqual([
+        { id: "W1", stage: "running", childSessionID: "ses_child" },
+      ])
+      expect(harness.calls.create).toBe(1)
+      expect(harness.spawns).toHaveLength(1)
+    }
+  })
+
+  test("rejects malformed status envelopes before creating or spawning", async () => {
+    for (const status of [null, undefined, {}, { data: null }, { data: {} }, "[]", 42]) {
+      await expectRejected(
+        status,
+        { data: [] },
+        "VCS status response is malformed",
+      )
+    }
+  })
+
+  test("rejects malformed diff envelopes before creating or spawning", async () => {
+    for (const diff of [null, undefined, {}, { data: null }, { data: {} }, "[]", 42]) {
+      await expectRejected(
+        { data: [] },
+        diff,
+        "VCS diff response is malformed",
+      )
+    }
+  })
+
+  test("rejects malformed status entries instead of treating them as a clean tree", async () => {
+    for (const status of [
+      [null],
+      [[]],
+      [{}],
+      [{ file: "" }],
+      [{ file: "   ", status: "modified" }],
+      [{ file: 42, status: "modified" }],
+      [{ file: "src/a.ts" }],
+      [{ file: "src/a.ts", status: 1 }],
+      [{ file: "src/a.ts", status: "" }],
+    ]) {
+      await expectRejected(
+        { data: status },
+        { data: [] },
+        "VCS status response is malformed",
+      )
+    }
+  })
+
+  test("rejects malformed diff entries instead of folding them into the baseline", async () => {
+    const valid = {
+      file: "src/a.ts",
+      patch: "@@ a @@",
+      additions: 1,
+      deletions: 0,
+      status: "modified",
+    }
+    for (const diff of [
+      [null],
+      [[]],
+      [{}],
+      [{ ...valid, file: "" }],
+      [{ ...valid, file: 42 }],
+      [{ ...valid, patch: undefined }],
+      [{ ...valid, patch: 1 }],
+      [{ ...valid, additions: "1" }],
+      [{ ...valid, additions: -1 }],
+      [{ ...valid, additions: 1.5 }],
+      [{ ...valid, deletions: undefined }],
+      [{ ...valid, deletions: null }],
+      [{ ...valid, status: undefined }],
+      [{ ...valid, status: 1 }],
+    ]) {
+      await expectRejected(
+        { data: [] },
+        { data: diff },
+        "VCS diff response is malformed",
+      )
+    }
+  })
+
+  test("a malformed entry in an otherwise valid response rejects the whole baseline", async () => {
+    await expectRejected(
+      { data: [{ file: "src/a.ts", status: "modified" }, { file: "" }] },
+      { data: [] },
+      "VCS status response is malformed",
+    )
   })
 })

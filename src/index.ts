@@ -1,55 +1,158 @@
 import { Plugin } from "@opencode/plugin"
 import { Orca } from "./rpc.ts"
 import { registerAgents, registerSkill } from "./orca/agents.ts"
-import type { OrcaContext } from "./orca/context.ts"
+import type { OrcaContext, OrcaRegistration } from "./orca/context.ts"
+import { disposeRegistrations } from "./orca/context.ts"
+import { configureDiagnostics, emitDiagnostic, exportDiagnostics } from "./orca/diagnostics.ts"
+import type { DiagnosticsExportFilter } from "./orca/diagnostics.ts"
+import { runDoctor } from "./orca/doctor.ts"
 import { StorageLedger } from "./orca/ledger.ts"
 import { registerDispatch } from "./orca/dispatch.ts"
 import { registerVerify } from "./orca/verify.ts"
-import { currentTreeFingerprint } from "./orca/verify.ts"
-import { syncRunSummary } from "./orca/summary.ts"
+import { displayTreeFingerprint, needsCurrentFingerprint } from "./orca/verify.ts"
+import { syncRunSummary, warmRunContext } from "./orca/summary.ts"
 import { trackSessions } from "./orca/track.ts"
 import type { OrcaOptions, Run, StorageLike } from "./orca/types.ts"
 import { toView } from "./orca/types.ts"
+
+/** Registration phases that may fail, named by the setup.error contract. */
+type SetupPhase = "agents" | "skill" | "tools" | "rpc" | "tracking"
 
 export default Plugin.define({
   id: "orca",
   async setup(ctx) {
     const options = (ctx.options ?? {}) as OrcaOptions
+    const orca = ctx as OrcaContext
     let changed: ((run: Run) => void) | undefined
+    let phase: SetupPhase = "agents"
+    let registeredAgents = 0
+    const startedAt = Date.now()
+    // Every host handle owned by this setup: five transforms plus the RPC
+    // registration. Both unload and a partial setup failure release them.
+    const registrations: OrcaRegistration[] = []
 
-    const store = new StorageLedger(ctx.storage as unknown as StorageLike, (run) => {
-      changed?.(run)
-    })
+    // Configuration must happen before any other registration so the very
+    // first event below is buffered under the user's chosen settings.
+    configureDiagnostics(orca, options.diagnostics)
+    emitDiagnostic(orca, { event: "setup.start", outcome: "ok" })
 
-    await registerAgents(ctx as OrcaContext, options)
-    await registerSkill(ctx as OrcaContext, options)
-    await registerDispatch(ctx as OrcaContext, store, options)
-    await registerVerify(ctx as OrcaContext, store, options)
+    try {
+      const store = new StorageLedger(ctx.storage as unknown as StorageLike, (run) => {
+        changed?.(run)
+      })
 
-    const rpc = await ctx.rpc.register(Orca, {
-      state: async (input) => {
-        const { rootSessionID } = input as { rootSessionID: string }
-        const runs = await store.list(rootSessionID)
-        const fingerprint = await currentTreeFingerprint(ctx as OrcaContext)
-        return { runs: runs.map((run) => toView(run, fingerprint)) }
-      },
-    })
+      registeredAgents = await registerAgents(orca, options, registrations)
 
-    changed = (run) => {
-      void syncRunSummary(ctx as OrcaContext, run)
-      void rpc.events
-        .emit("changed", {
-          rootSessionID: run.rootSessionID,
-          runID: run.id,
-          revision: run.revision,
-        })
-        .catch(() => {})
-    }
+      phase = "skill"
+      await registerSkill(orca, options, registrations)
 
-    const stopTracking = await trackSessions(ctx as OrcaContext, store)
+      phase = "tools"
+      await registerDispatch(orca, store, options, registrations)
+      await registerVerify(orca, store, options, registrations)
 
-    return () => {
-      stopTracking()
+      phase = "rpc"
+      const rpc = await ctx.rpc.register(Orca, {
+        state: async (input) => {
+          const requestStartedAt = Date.now()
+          const { rootSessionID } = input as { rootSessionID: string }
+          try {
+            const runs = await store.listForPanel(rootSessionID)
+            // Ordinary state access is also the natural point to migrate a
+            // restarted root's old per-run instructions. This is cached per
+            // root: the first call may scan once, later calls return with no
+            // instruction read or extra queue entry.
+            await warmRunContext(orca, rootSessionID)
+            // Staleness is the only view field that needs the tree. With no
+            // stored verdict there is nothing to mark stale, so skip the VCS
+            // read (and its cost) entirely.
+            const fingerprint = needsCurrentFingerprint(runs)
+              ? await displayTreeFingerprint(orca)
+              : undefined
+            emitDiagnostic(orca, {
+              event: "rpc.request",
+              rootSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "ok",
+              data: { method: "state" },
+            })
+            return { runs: runs.map((run) => toView(run, fingerprint)) }
+          } catch (error) {
+            emitDiagnostic(orca, {
+              event: "rpc.error",
+              rootSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "error",
+              errorKind: "unknown",
+              errorCode: "state_failed",
+              data: { method: "state" },
+            })
+            console.error("[orca] failed to read run state", error)
+            throw error
+          }
+        },
+        diagnosticsExport: async (input) => {
+          // The handler must return exactly the core export, including the
+          // disabled shape; diagnostics stay a passive reader here.
+          return exportDiagnostics(orca, (input ?? {}) as DiagnosticsExportFilter)
+        },
+        doctor: async () => runDoctor(orca),
+      })
+      registrations.push(rpc)
+
+      changed = (run) => {
+        const emitStartedAt = Date.now()
+        void syncRunSummary(orca, run)
+        void rpc.events
+          .emit("changed", {
+            rootSessionID: run.rootSessionID,
+            runID: run.id,
+            revision: run.revision,
+          })
+          .catch((error) => {
+            emitDiagnostic(orca, {
+              event: "rpc.error",
+              runID: run.id,
+              rootSessionID: run.rootSessionID,
+              durationMs: Date.now() - emitStartedAt,
+              outcome: "error",
+              errorKind: "unavailable",
+              errorCode: "changed_emit_failed",
+            })
+            console.error("[orca] failed to emit changed event", error)
+          })
+      }
+
+      phase = "tracking"
+      const stopTracking = await trackSessions(orca, store)
+
+      emitDiagnostic(orca, {
+        event: "setup.ok",
+        durationMs: Date.now() - startedAt,
+        outcome: "ok",
+        data: { agents: registeredAgents, skills: 1, tools: 2 },
+      })
+
+      return async () => {
+        try {
+          stopTracking()
+        } finally {
+          await disposeRegistrations(registrations)
+        }
+      }
+    } catch (error) {
+      emitDiagnostic(orca, {
+        event: "setup.error",
+        durationMs: Date.now() - startedAt,
+        outcome: "error",
+        errorKind: "unknown",
+        errorCode: "setup_failed",
+        data: { phase },
+      })
+      // Setup may have failed after some transforms or the RPC registration
+      // landed. Release everything this attempt created before rethrowing.
+      await disposeRegistrations(registrations)
+      console.error("[orca] setup failed", error)
+      throw error
     }
   },
 })

@@ -6,14 +6,31 @@
  *   orca/active/<rootSessionID>   the run ID currently shown for that root
  *   orca/index/<rootSessionID>    run IDs, newest first
  *   orca/child/<childSessionID>   { runID, orderID } that owns the child
+ *   orca/panel/<rootSessionID>    derived open/recent metadata for the Run panel
  *
  * Writes are serialized per run so two concurrent tool calls cannot lose an
- * update, and create/index/prune are serialized per root so two concurrent
- * dispatches cannot overwrite each other's run IDs. Every mutation bumps
- * `revision`; `onChange` is best-effort only and must never break a write.
+ * update, and create/index/prune/panel-metadata are serialized per root so two
+ * concurrent dispatches cannot overwrite each other's run IDs. Every applied
+ * mutation bumps `revision`; a mutation that leaves the run unchanged writes
+ * nothing and emits nothing. `onChange` is best-effort only and must never
+ * break a write.
+ *
+ * Storage offers no transaction, so multi-key writes are ordered and
+ * compensated rather than assumed atomic. A create writes its child bindings,
+ * then the run key, then the index, then the active pointer. Every crash
+ * prefix therefore keeps a valid previous active pointer: `active` is only
+ * replaced by a run that already exists, and the index never names a missing
+ * run. A run that landed before the index/active writes is still discoverable
+ * because `listOpen` scans run keys, so startup reconciliation can recover it;
+ * a child entry written before its run is inert because `findByChild` requires
+ * the run and its ownership. A rejected create rolls its own keys back and
+ * restores the previous index and active pointer. An update writes new child
+ * bindings before its run key. Compensation is best-effort: if storage keeps
+ * failing, a landed run is kept visible for startup reconciliation. There is
+ * no atomic commit across keys.
  */
 
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type {
   CreateRunInput,
   Decision,
@@ -28,8 +45,16 @@ const RUN_PREFIX = "orca/run/"
 const ACTIVE_PREFIX = "orca/active/"
 const INDEX_PREFIX = "orca/index/"
 const CHILD_PREFIX = "orca/child/"
+const PANEL_PREFIX = "orca/panel/"
 
 const MAX_RETAINED_RUNS = 10
+/**
+ * Closed runs the Run panel reads beyond the open/unsettled ones. This bounds
+ * the panel's history slice; `list` still returns the full history.
+ */
+export const PANEL_HISTORY_LIMIT = 10
+/** Version of the derived per-root panel index; a mismatch triggers a rebuild. */
+const PANEL_INDEX_VERSION = 1
 let warnedNoScan = false
 
 /** Stages that mean a run still has work owed, so pruning must never drop it. */
@@ -57,10 +82,43 @@ function childKey(childSessionID: string): string {
   return `${CHILD_PREFIX}${childSessionID}`
 }
 
+function panelKey(rootSessionID: string): string {
+  return `${PANEL_PREFIX}${rootSessionID}`
+}
+
 /** What a child index entry records: the run and order that spawned the child. */
 interface ChildRef {
   runID: string
   orderID: string
+}
+
+/** A child binding that belongs in the durable child index. */
+interface ChildBinding {
+  childSessionID: string
+  orderID: string
+}
+
+/**
+ * One run the panel may need to read without opening every run body: whether
+ * it is open and how recently it changed. Entries are the open runs plus a
+ * bounded settled slice, never the full history.
+ */
+interface PanelEntry {
+  id: string
+  updatedAt: number
+  open: boolean
+}
+
+/**
+ * Derived per-root panel metadata. `indexHash` fingerprints the root index the
+ * metadata was built from; a mismatch means a create/prune was interrupted or
+ * an older build wrote the root, so the next read rebuilds it once.
+ */
+interface PanelIndex {
+  version: number
+  /** Fingerprint of the root index this metadata was built from. */
+  indexHash: string
+  entries: PanelEntry[]
 }
 
 function randomSuffix(): string {
@@ -84,7 +142,16 @@ function isOpen(run: Run): boolean {
   return (run.decisions ?? []).some((decision) => decision.status === "open")
 }
 
-export class StorageLedger implements LedgerStore {
+/**
+ * The shared ledger contract plus the derived, bounded Run-panel read. Kept
+ * here so drivers that only need the persisted ledger do not depend on a
+ * panel-specific method; `StorageLedger` is the concrete implementation.
+ */
+export interface PanelLedgerStore extends LedgerStore {
+  listForPanel(rootSessionID: string): Promise<Run[]>
+}
+
+export class StorageLedger implements PanelLedgerStore {
   private readonly storage: StorageLike
   private readonly onChange?: (run: Run) => void
   /** Tail of the write queue for each run, so mutations apply in order. */
@@ -101,7 +168,7 @@ export class StorageLedger implements LedgerStore {
   }
 
   async create(input: CreateRunInput): Promise<Run> {
-    // Serialized per root: the whole write-run / set-active / update-index
+    // Serialized per root: the whole child-index / run / index / active write
     // sequence is one critical section, so concurrent creates cannot drop
     // each other from the index and the last create wins active.
     return this.enqueueRoot(input.rootSessionID, async () => {
@@ -122,20 +189,58 @@ export class StorageLedger implements LedgerStore {
         notified: {},
       }
 
-      await this.writeRun(run)
+      const previousIndex = await this.readIndex(run.rootSessionID)
+      const previousActive = await this.readActiveID(run.rootSessionID)
+      const nextIndex = [run.id, ...previousIndex.filter((id) => id !== run.id)]
+      const prebound: ChildBinding[] = run.orders
+        .filter((order) => Boolean(order.childSessionID))
+        .map((order) => ({
+          childSessionID: order.childSessionID as string,
+          orderID: order.id,
+        }))
+      const written: ChildBinding[] = []
 
-      // Orders that arrive pre-bound (rare) still get a child index entry.
-      for (const order of run.orders) {
-        if (order.childSessionID) {
-          await this.writeChildRef(order.childSessionID, run.id, order.id)
+      try {
+        // Storage has no transaction. Order the writes so no crash prefix can
+        // leave `active` (or the index) naming a run that does not exist:
+        //
+        //   1. child bindings  inert until the run exists; `findByChild`
+        //                      requires the run and its ownership
+        //   2. run key         from here on the run exists and is open, so
+        //                      `listOpen` can recover it on restart
+        //   3. index           the run is now listed as well as recoverable
+        //   4. active pointer  only now may the new run take over
+        //
+        // A crash between (2) and (3) leaves an unindexed open run, which
+        // startup reconciliation finds with `listOpen`. A crash before (2)
+        // leaves only inert child entries. The previous active run is never
+        // lost because its pointer is the last key replaced. Compensation
+        // below handles rejected writes; there is no atomic commit across
+        // keys.
+        for (const binding of prebound) {
+          // Record each binding before the write: a write that lands and then
+          // rejects must still be compensated.
+          written.push(binding)
+          await this.writeChildRef(binding.childSessionID, run.id, binding.orderID)
         }
+
+        // Publish the new open run in the panel metadata before the run key is
+        // written. A refresh after the create then reads a bounded set, and if
+        // the create is interrupted the index mismatch triggers a rebuild.
+        await this.writePanelRun(
+          run.rootSessionID,
+          run,
+          indexHash(previousIndex),
+          indexHash(nextIndex),
+        )
+
+        await this.writeRun(run)
+        await this.writeIndex(run.rootSessionID, nextIndex)
+        await this.storage.set(activeKey(run.rootSessionID), run.id)
+      } catch (error) {
+        await this.compensateCreate(run, previousIndex, previousActive, written)
+        throw error
       }
-
-      await this.storage.set(activeKey(run.rootSessionID), run.id)
-
-      const index = await this.readIndex(run.rootSessionID)
-      const next = [run.id, ...index.filter((id) => id !== run.id)]
-      await this.writeIndex(run.rootSessionID, next)
 
       this.emit(run)
       return run
@@ -146,7 +251,7 @@ export class StorageLedger implements LedgerStore {
     const value = await this.read<Run>(runKey(id))
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
     if (typeof value.id !== "string" || !Array.isArray(value.orders)) return undefined
-    return value
+    return normalizeRun(value)
   }
 
   async active(rootSessionID: string): Promise<Run | undefined> {
@@ -163,6 +268,165 @@ export class StorageLedger implements LedgerStore {
       if (run) runs.push(run)
     }
     return runs.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  /**
+   * The bounded history the Run panel shows: every run that still owes work or
+   * waits on a decision, the active run, and the most recent
+   * `PANEL_HISTORY_LIMIT` settled runs. Reading the metadata is cheap; only the
+   * selected run bodies are read, so repeated refreshes do not scan the whole
+   * history. Nothing is deleted and `list` keeps returning everything.
+   *
+   * The metadata is derived. A missing, old, or index-mismatched value is
+   * rebuilt once from the indexed runs, which is also the legacy fallback for
+   * roots that predate this key.
+   */
+  async listForPanel(rootSessionID: string): Promise<Run[]> {
+    const snapshot = await this.enqueueRoot<{
+      index: PanelIndex
+      activeID?: string
+      prefetched?: Map<string, Run>
+    }>(rootSessionID, async () => {
+      const ids = await this.readIndex(rootSessionID)
+      const activeID = await this.readActiveID(rootSessionID)
+      const stored = await this.readPanelIndex(rootSessionID)
+      if (stored && stored.indexHash === indexHash(ids)) return { index: stored, activeID }
+
+      // One-time fallback: legacy storage has no panel metadata, and recovery
+      // from an interrupted create/prune sees an id mismatch. Read every
+      // indexed body once, then keep the rebuilt metadata for later refreshes.
+      const runs: Run[] = []
+      for (const id of ids) {
+        const run = await this.get(id)
+        if (run) runs.push(run)
+      }
+      const index = panelIndexFromRuns(ids, runs)
+      try {
+        await this.writePanelIndex(rootSessionID, index)
+      } catch (error) {
+        console.warn("[orca] failed to rebuild the panel index", error)
+      }
+      return { index, activeID, prefetched: new Map(runs.map((run) => [run.id, run])) }
+    })
+
+    const wanted = new Set<string>()
+    for (const entry of snapshot.index.entries) wanted.add(entry.id)
+    if (snapshot.activeID !== undefined) wanted.add(snapshot.activeID)
+
+    const runs: Run[] = []
+    for (const id of wanted) {
+      const cached = snapshot.prefetched?.get(id)
+      if (cached) {
+        runs.push(cached)
+        continue
+      }
+      const run = await this.get(id)
+      if (run) runs.push(run)
+    }
+
+    return selectPanelRuns(runs, snapshot.activeID)
+  }
+
+  /** Read the derived panel metadata; an invalid or legacy value is ignored. */
+  private async readPanelIndex(rootSessionID: string): Promise<PanelIndex | undefined> {
+    return asPanelIndex(await this.read<unknown>(panelKey(rootSessionID)))
+  }
+
+  private async writePanelIndex(rootSessionID: string, index: PanelIndex): Promise<void> {
+    await this.storage.set(panelKey(rootSessionID), toJson(index))
+  }
+
+  /**
+   * Drop the derived metadata so the next read rebuilds it. Used when a write
+   * fails: stale metadata must never be trusted to hide a newly open run.
+   */
+  private async invalidatePanelIndex(rootSessionID: string): Promise<void> {
+    try {
+      await this.storage.remove(panelKey(rootSessionID))
+    } catch (error) {
+      console.warn("[orca] failed to invalidate the panel index", error)
+    }
+  }
+
+  /**
+   * Record a run in the panel metadata. The caller holds the root queue. The
+   * write only happens when the stored metadata still describes `expectedHash`;
+   * otherwise a rebuild is cheaper and safer than merging into a stale cache.
+   * Returns true when the metadata was written.
+   */
+  private async writePanelRun(
+    rootSessionID: string,
+    run: Run,
+    expectedHash: string,
+    nextHash: string = expectedHash,
+  ): Promise<boolean> {
+    const stored = await this.readPanelIndex(rootSessionID)
+    if (!stored || stored.indexHash !== expectedHash) return false
+    try {
+      await this.writePanelIndex(rootSessionID, {
+        version: PANEL_INDEX_VERSION,
+        indexHash: nextHash,
+        entries: upsertPanelEntry(stored.entries, run),
+      })
+      return true
+    } catch (error) {
+      console.warn("[orca] failed to update the panel index", error)
+      await this.invalidatePanelIndex(rootSessionID)
+      return false
+    }
+  }
+
+  /** Remove pruned runs from the metadata while preserving the rest. */
+  private async prunePanelIndex(
+    rootSessionID: string,
+    previousHash: string,
+    nextHash: string,
+    nextIds: readonly string[],
+  ): Promise<void> {
+    const stored = await this.readPanelIndex(rootSessionID)
+    if (!stored || stored.indexHash !== previousHash) return
+    const alive = new Set(nextIds)
+    try {
+      await this.writePanelIndex(rootSessionID, {
+        version: PANEL_INDEX_VERSION,
+        indexHash: nextHash,
+        entries: stored.entries.filter((entry) => alive.has(entry.id)),
+      })
+    } catch (error) {
+      console.warn("[orca] failed to prune the panel index", error)
+      await this.invalidatePanelIndex(rootSessionID)
+    }
+  }
+
+  /**
+   * Mark a run open before its body is written. Returns true when the metadata
+   * was written; on any failure the metadata is invalidated so the next read
+   * rebuilds rather than trusting a cache that could hide open work.
+   */
+  private async markPanelRun(rootSessionID: string, run: Run): Promise<boolean> {
+    try {
+      return await this.enqueueRoot(rootSessionID, async () => {
+        const ids = await this.readIndex(rootSessionID)
+        return this.writePanelRun(rootSessionID, run, indexHash(ids))
+      })
+    } catch (error) {
+      console.warn("[orca] failed to mark open work in the panel index", error)
+      await this.invalidatePanelIndex(rootSessionID)
+      return false
+    }
+  }
+
+  /** Refresh a run's timestamp/open flag after its body was written. */
+  private async syncPanelRun(rootSessionID: string, run: Run): Promise<void> {
+    try {
+      await this.enqueueRoot(rootSessionID, async () => {
+        const ids = await this.readIndex(rootSessionID)
+        await this.writePanelRun(rootSessionID, run, indexHash(ids))
+      })
+    } catch (error) {
+      console.warn("[orca] failed to sync the panel index", error)
+      await this.invalidatePanelIndex(rootSessionID)
+    }
   }
 
   /** The run and order that own a child session, via the durable child index. */
@@ -182,7 +446,10 @@ export class StorageLedger implements LedgerStore {
     const run = await this.get(ref.runID)
     if (!run) return undefined
     const order = run.orders.find((candidate) => candidate.id === ref.orderID)
-    if (!order) return undefined
+    // The run is authoritative. A stale index entry (a failed remove, or a
+    // write that landed before its run write) must not resolve an order that
+    // no longer owns this child.
+    if (!order || order.childSessionID !== childSessionID) return undefined
     return { run, order }
   }
 
@@ -232,11 +499,100 @@ export class StorageLedger implements LedgerStore {
 
       const next = structuredClone(current)
       mutate(next)
+      // A mutator that found its order missing, or reapplied values that are
+      // already stored, must not create a revision or a change event. The
+      // comparison runs inside the run's queue, so it sees every earlier write
+      // and a real change still gets the next revision in order.
+      if (runContentUnchanged(current, next)) return current
       next.updatedAt = Date.now()
       next.revision = current.revision + 1
 
-      await this.writeRun(next)
-      await this.syncChildIndex(current, next)
+      const previousChildren = new Map<string, string>()
+      for (const order of current.orders) {
+        if (order.childSessionID) previousChildren.set(order.id, order.childSessionID)
+      }
+      const nextChildren = new Map<string, string>()
+      for (const order of next.orders) {
+        if (order.childSessionID) nextChildren.set(order.id, order.childSessionID)
+      }
+
+      const added: ChildBinding[] = []
+      for (const [orderID, childSessionID] of nextChildren) {
+        if (previousChildren.get(orderID) !== childSessionID) {
+          added.push({ childSessionID, orderID })
+        }
+      }
+
+      const stillOwned = new Set(nextChildren.values())
+      const removed: ChildBinding[] = []
+      for (const [orderID, childSessionID] of previousChildren) {
+        if (nextChildren.get(orderID) === childSessionID) continue
+        if (stillOwned.has(childSessionID)) continue
+        removed.push({ childSessionID, orderID })
+      }
+
+      // Bind new children before the run write. If a child-index write fails,
+      // the run still says it owns no such child, so a report for it misses and
+      // buffers instead of resolving to a half-applied update.
+      const written: ChildBinding[] = []
+      try {
+        for (const binding of added) {
+          // Record before writing, so an ambiguous write is compensated too.
+          written.push(binding)
+          await this.writeChildRef(binding.childSessionID, next.id, binding.orderID)
+        }
+      } catch (error) {
+        await this.removeChildRefs(written)
+        throw error
+      }
+
+      // A closed run that becomes open must be visible in the metadata before
+      // its body can be read as open. The reverse transition removes it only
+      // after the run write, so stale metadata can only over-select, never hide.
+      const wasOpen = isOpen(current)
+      const nowOpen = isOpen(next)
+      const panelMarked = !wasOpen && nowOpen ? await this.markPanelRun(next.rootSessionID, next) : false
+
+      try {
+        await this.writeRun(next)
+      } catch (error) {
+        // The run write may have landed before it rejected. Restore the
+        // previous run so the durable run and the child index agree again.
+        let restored = false
+        try {
+          await this.writeRun(current)
+          restored = true
+        } catch {
+          // The outcome stays ambiguous; keep the new child entries so a run
+          // that did land remains resolvable. If it did not land, they are
+          // inert because `findByChild` checks ownership.
+          console.warn("[orca] failed to roll back a partially written run update")
+        }
+        if (restored) {
+          await this.removeChildRefs(written)
+          // The run is durable again in its old stage; undo a pre-write open
+          // marker so stale metadata cannot keep over-selecting it.
+          if (panelMarked) await this.syncPanelRun(next.rootSessionID, current)
+        }
+        throw error
+      }
+
+      // The run now owns the new bindings, so any stale entry left by a failed
+      // remove cannot resolve: `findByChild` checks ownership. Removal is
+      // cleanup, and it must not turn a committed update into a failure.
+      for (const binding of removed) {
+        try {
+          await this.storage.remove(childKey(binding.childSessionID))
+        } catch (error) {
+          console.warn("[orca] failed to remove a stale child index entry", error)
+        }
+      }
+
+      // Metadata is derived: a failure here must not turn a committed run
+      // update into a failed one. The sync above already made new open work
+      // visible; this refreshes the timestamp/open flag for every transition.
+      if (!panelMarked) await this.syncPanelRun(next.rootSessionID, next)
+
       this.emit(next)
       return next
     })
@@ -288,7 +644,13 @@ export class StorageLedger implements LedgerStore {
 
       const now = Date.now()
       if (stage === "running" && order.startedAt === undefined) order.startedAt = now
-      if (
+      if (stage === "failed") {
+        // A failure describes the current terminal event, so an earlier
+        // completion time belongs to older work and must be refreshed. A caller
+        // that knows the exact event time (a buffered terminal, a live
+        // execution failure) passes it in the patch and keeps it.
+        if (patch?.returnedAt === undefined) order.returnedAt = now
+      } else if (
         (stage === "returned" || stage === "needs-input") &&
         order.returnedAt === undefined
       ) {
@@ -380,7 +742,14 @@ export class StorageLedger implements LedgerStore {
       }
 
       if (removed.length > 0) {
-        await this.writeIndex(rootSessionID, [...new Set(nextIndex)])
+        const keptIds = [...new Set(nextIndex)]
+        await this.writeIndex(rootSessionID, keptIds)
+        await this.prunePanelIndex(
+          rootSessionID,
+          indexHash(index),
+          indexHash(keptIds),
+          keptIds,
+        )
       }
     })
   }
@@ -407,30 +776,79 @@ export class StorageLedger implements LedgerStore {
   }
 
   /**
-   * Keep `orca/child/<id>` in step with a run write. Runs inside the per-run
-   * queue, so a rename cannot interleave with another order binding.
+   * Roll back a create that failed partway. Storage has no transaction, so
+   * this is explicit compensation, and it must never guess that a run exists:
+   *
+   * - Try to remove the run key. If that succeeds, the run is gone.
+   * - If removal fails, read the run back. Only a run that is actually there
+   *   may be exposed at all; an absent or unreadable run is never indexed.
+   * - Restore the previous active pointer and index unconditionally. A failed
+   *   create must not keep `active` (even a run that did land stays indexed for
+   *   reconciliation but does not hijack the pointer).
+   *
+   * Every step is best-effort. There is no atomic commit across keys, so when
+   * storage keeps failing this warns instead of pretending recovery succeeded;
+   * a run whose existence could not be proven is still reachable by the
+   * startup scan (`listOpen`) rather than hidden behind a phantom active entry.
    */
-  private async syncChildIndex(previous: Run, next: Run): Promise<void> {
-    const before = new Map(
-      previous.orders.map((order) => [order.id, order.childSessionID] as const),
-    )
-
-    for (const order of next.orders) {
-      const oldChild = before.get(order.id)
-      const newChild = order.childSessionID
-
-      if (oldChild !== undefined && oldChild !== newChild) {
-        await this.storage.remove(childKey(oldChild))
-      }
-      if (newChild !== undefined && newChild !== oldChild) {
-        await this.writeChildRef(newChild, next.id, order.id)
+  private async compensateCreate(
+    run: Run,
+    previousIndex: readonly string[],
+    previousActive: string | undefined,
+    written: readonly ChildBinding[],
+  ): Promise<void> {
+    // `undefined` means existence could not be established either way.
+    let runExists: boolean | undefined
+    try {
+      await this.storage.remove(runKey(run.id))
+      runExists = false
+    } catch (error) {
+      console.warn("[orca] failed to roll back a partially created run", error)
+      try {
+        runExists = (await this.get(run.id)) !== undefined
+      } catch (readError) {
+        console.warn("[orca] failed to read back a partially created run", readError)
+        runExists = undefined
       }
     }
 
-    const keptOrders = new Set(next.orders.map((order) => order.id))
-    for (const [orderID, child] of before) {
-      if (child !== undefined && !keptOrders.has(orderID)) {
-        await this.storage.remove(childKey(child))
+    // A run proven absent cannot own any child. An existing or unproven run
+    // keeps its bindings: if it did land, its child index stays consistent, and
+    // if it did not, `findByChild` ignores the inert entries.
+    if (runExists === false) await this.removeChildRefs(written)
+
+    // Never lose the pointer that was active before this create, and never
+    // leave `active` naming a run that may not exist.
+    try {
+      if (previousActive === undefined) {
+        await this.storage.remove(activeKey(run.rootSessionID))
+      } else {
+        await this.storage.set(activeKey(run.rootSessionID), previousActive)
+      }
+    } catch (error) {
+      console.warn("[orca] failed to restore the active run pointer", error)
+    }
+
+    // Only a proven-existing run is worth listing; anything else must not be
+    // exposed as a run that can be read.
+    const restoredIndex =
+      runExists === true
+        ? [run.id, ...previousIndex.filter((id) => id !== run.id)]
+        : [...previousIndex]
+    try {
+      await this.writeIndex(run.rootSessionID, restoredIndex)
+    } catch (error) {
+      console.warn("[orca] failed to restore the run index", error)
+    }
+  }
+
+  /** Best-effort cleanup of child index entries written by a failed mutation. */
+  private async removeChildRefs(bindings: readonly ChildBinding[]): Promise<void> {
+    for (const binding of bindings) {
+      try {
+        await this.storage.remove(childKey(binding.childSessionID))
+      } catch (error) {
+        console.warn("[orca] failed to remove a child index entry", error)
       }
     }
   }
@@ -503,8 +921,28 @@ export class StorageLedger implements LedgerStore {
 }
 
 /** Ensure only JSON-safe values reach storage. */
-function toJson(run: Run): unknown {
-  return JSON.parse(JSON.stringify(run)) as unknown
+function toJson(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value)) as unknown
+}
+
+/**
+ * Fill fields a run stored by an older build may not have. They are the closed
+ * collections the view and the open-work scan need, not guesses about stages.
+ */
+function normalizeRun(run: Run): Run {
+  if (!Array.isArray(run.decisions)) run.decisions = []
+  if (!run.notified || typeof run.notified !== "object" || Array.isArray(run.notified)) {
+    run.notified = {}
+  }
+  if (typeof run.revision !== "number" || !Number.isFinite(run.revision)) run.revision = 0
+  if (typeof run.updatedAt !== "number" || !Number.isFinite(run.updatedAt)) {
+    run.updatedAt = typeof run.createdAt === "number" ? run.createdAt : 0
+  }
+  for (const order of run.orders) {
+    if (!Array.isArray(order.files)) order.files = []
+    if (!Array.isArray(order.acceptance)) order.acceptance = []
+  }
+  return run
 }
 
 /** Parse and shape-check a run read from storage or from a scan page. */
@@ -520,12 +958,152 @@ function asRun(value: unknown): Run | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
 
   const run = raw as Run
+  // A legacy run may predate `decisions`/`notified`; only the identity and
+  // orders are required to read it. The closed collections are filled below.
+  if (typeof run.id !== "string" || !Array.isArray(run.orders)) return undefined
+  return normalizeRun(run)
+}
+
+/**
+ * Deep equality for persisted run data. Optional keys set to `undefined` are
+ * absent, matching what `toJson` would store. Revision, `updatedAt` and the
+ * reassigned identity are deliberately excluded: they describe the write, not
+ * the mutation that preceded it.
+ */
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) {
+    return false
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    return left.every((value, index) => sameValue(value, right[index]))
+  }
+
+  const a = left as Record<string, unknown>
+  const b = right as Record<string, unknown>
+  const keys = Object.keys(a).filter((key) => a[key] !== undefined)
+  const otherKeys = Object.keys(b).filter((key) => b[key] !== undefined)
+  if (keys.length !== otherKeys.length) return false
+  return keys.every(
+    (key) =>
+      Object.hasOwn(b, key) && b[key] !== undefined && sameValue(a[key], b[key]),
+  )
+}
+
+/** True when a mutation left every persisted field as it already was. */
+function runContentUnchanged(current: Run, next: Run): boolean {
+  return (
+    current.id === next.id &&
+    current.rootSessionID === next.rootSessionID &&
+    current.createdAt === next.createdAt &&
+    sameValue(current.baseline, next.baseline) &&
+    sameValue(current.orders, next.orders) &&
+    sameValue(current.decisions, next.decisions) &&
+    sameValue(current.notified, next.notified)
+  )
+}
+
+function panelEntry(run: Run): PanelEntry {
+  return { id: run.id, updatedAt: run.updatedAt, open: isOpen(run) }
+}
+
+function newestFirst(left: PanelEntry, right: PanelEntry): number {
+  return right.updatedAt - left.updatedAt || left.id.localeCompare(right.id)
+}
+
+/**
+ * Keep every open entry but only the newest settled entries. The panel never
+ * needs old settled metadata: `list` reads the full root index directly.
+ */
+function boundPanelEntries(entries: readonly PanelEntry[]): PanelEntry[] {
+  const byID = new Map<string, PanelEntry>()
+  for (const entry of entries) byID.set(entry.id, entry)
+  const all = [...byID.values()]
+  const open = all.filter((entry) => entry.open)
+  const settled = all
+    .filter((entry) => !entry.open)
+    .sort(newestFirst)
+    .slice(0, PANEL_HISTORY_LIMIT)
+  return [...open, ...settled].sort(newestFirst)
+}
+
+function upsertPanelEntry(entries: readonly PanelEntry[], run: Run): PanelEntry[] {
+  return boundPanelEntries([...entries.filter((entry) => entry.id !== run.id), panelEntry(run)])
+}
+
+function panelIndexFromRuns(ids: readonly string[], runs: readonly Run[]): PanelIndex {
+  return {
+    version: PANEL_INDEX_VERSION,
+    indexHash: indexHash(ids),
+    entries: boundPanelEntries(runs.map(panelEntry)),
+  }
+}
+
+/** Stable fingerprint of the root index, so metadata stays a bounded value. */
+function indexHash(ids: readonly string[]): string {
+  return createHash("sha1").update(ids.join("\u0000")).digest("hex")
+}
+
+/** Parse the derived metadata; anything unrecognised forces a rebuild. */
+function asPanelIndex(value: unknown): PanelIndex | undefined {
+  let raw = value
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw) as unknown
+    } catch {
+      return undefined
+    }
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+
+  const index = raw as PanelIndex
   if (
-    typeof run.id !== "string" ||
-    !Array.isArray(run.orders) ||
-    !Array.isArray(run.decisions)
+    index.version !== PANEL_INDEX_VERSION ||
+    typeof index.indexHash !== "string" ||
+    !Array.isArray(index.entries)
   ) {
     return undefined
   }
-  return run
+
+  const entries: PanelEntry[] = []
+  for (const value of index.entries) {
+    if (!value || typeof value !== "object") return undefined
+    const entry = value as PanelEntry
+    if (
+      typeof entry.id !== "string" ||
+      typeof entry.updatedAt !== "number" ||
+      !Number.isFinite(entry.updatedAt) ||
+      typeof entry.open !== "boolean"
+    ) {
+      return undefined
+    }
+    entries.push({ id: entry.id, updatedAt: entry.updatedAt, open: entry.open })
+  }
+  return {
+    version: PANEL_INDEX_VERSION,
+    indexHash: index.indexHash,
+    entries: boundPanelEntries(entries),
+  }
+}
+
+/** Select open work, the active run, and the newest settled history. */
+function selectPanelRuns(runs: readonly Run[], activeID?: string): Run[] {
+  const sorted = [...runs].sort(
+    (left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id),
+  )
+  const keep = new Set<string>()
+  for (const run of sorted) {
+    if (isOpen(run) || run.id === activeID) keep.add(run.id)
+  }
+
+  let history = 0
+  for (const run of sorted) {
+    if (keep.has(run.id)) continue
+    if (history >= PANEL_HISTORY_LIMIT) break
+    keep.add(run.id)
+    history += 1
+  }
+
+  return sorted.filter((run) => keep.has(run.id))
 }

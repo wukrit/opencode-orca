@@ -71,10 +71,17 @@ class FakeStore {
   openRuns: Run[] = []
   findCalls = 0
   setStageCalls = 0
+  updateCalls = 0
   activeCalls = 0
+  listOpenCalls = 0
+  failNextSetStage = false
 
   constructor(runs: Run[] = []) {
     this.runs = runs
+  }
+
+  async get(runID: string): Promise<Run | undefined> {
+    return this.runs.find((candidate) => candidate.id === runID)
   }
 
   async findByChild(childSessionID: string): Promise<{ run: Run; order: Order } | undefined> {
@@ -87,12 +94,34 @@ class FakeStore {
   }
 
   async listOpen(): Promise<Run[]> {
-    return this.openRuns
+    this.listOpenCalls += 1
+    // A restart sees a snapshot; live writes after `listOpen` must not mutate it.
+    return structuredClone(this.openRuns)
   }
 
   async active(): Promise<Run | undefined> {
     this.activeCalls += 1
     return undefined
+  }
+
+  async update(runID: string, mutate: (run: Run) => void): Promise<Run | undefined> {
+    this.updateCalls += 1
+    const target = this.runs.find((candidate) => candidate.id === runID)
+    if (!target) return undefined
+
+    const next = structuredClone(target)
+    mutate(next)
+    const byId = new Map(next.orders.map((entry) => [entry.id, entry]))
+    // Preserve the order objects the tests hold so assertions see the update.
+    for (const entry of target.orders) {
+      const updated = byId.get(entry.id)
+      if (updated) Object.assign(entry, updated)
+    }
+    target.decisions = next.decisions
+    target.notified = next.notified
+    target.updatedAt = next.updatedAt
+    target.revision += 1
+    return target
   }
 
   async setStage(
@@ -102,13 +131,49 @@ class FakeStore {
     patch?: Partial<Order>,
   ): Promise<Run | undefined> {
     this.setStageCalls += 1
+    if (this.failNextSetStage) {
+      this.failNextSetStage = false
+      throw new Error("setStage failed")
+    }
     const target = this.runs.find((candidate) => candidate.id === runID)
     const targetOrder = target?.orders.find((candidate) => candidate.id === orderID)
     if (!target || !targetOrder) return undefined
     if (patch) Object.assign(targetOrder, patch)
     targetOrder.stage = stage
+    if (stage !== "verified") targetOrder.verify = undefined
+    // Mirror the durable ledger so tests exercise the production timing path.
+    const now = Date.now()
+    if (stage === "running" && targetOrder.startedAt === undefined) targetOrder.startedAt = now
+    if (
+      (stage === "returned" || stage === "needs-input") &&
+      targetOrder.returnedAt === undefined
+    ) {
+      targetOrder.returnedAt = now
+    }
     target.revision += 1
     return target
+  }
+}
+
+/**
+ * A store whose first `findByChild` after the gate is armed resolves a snapshot
+ * captured before the gate. This models a lookup that races a live write: the
+ * caller sees the pre-terminal order while the durable order has moved on.
+ */
+class GatedFindStore extends FakeStore {
+  gate?: Promise<void>
+  armed = false
+  gated = false
+
+  async findByChild(
+    childSessionID: string,
+  ): Promise<{ run: Run; order: Order } | undefined> {
+    const found = await super.findByChild(childSessionID)
+    if (!this.armed || !this.gate || this.gated) return found
+    this.gated = true
+    const snapshot = found ? { run: found.run, order: { ...found.order } } : undefined
+    await this.gate
+    return snapshot
   }
 }
 
@@ -158,7 +223,10 @@ function makeFeed() {
   }
 }
 
-function trackerContext(feed: ReturnType<typeof makeFeed>): OrcaContext {
+function trackerContext(
+  feed: ReturnType<typeof makeFeed>,
+  sessions: Record<string, any> = {},
+): OrcaContext {
   return {
     event: {
       subscribe: (options: any) => {
@@ -167,7 +235,7 @@ function trackerContext(feed: ReturnType<typeof makeFeed>): OrcaContext {
       },
     },
     session: {
-      get: async () => undefined,
+      get: async ({ sessionID }: any) => sessions[sessionID],
       context: async () => [],
     },
   } as unknown as OrcaContext
@@ -256,6 +324,36 @@ describe("applySubagentReport", () => {
     expect(target.orders[3]!.stage).toBe("returned")
   })
 
+  test("treats needs-review and needs-agent as attention, not returned work", () => {
+    const target = run([
+      order("W1", "ses_child_1"),
+      order("W2", "ses_child_2"),
+      order("W3", "ses_child_3"),
+    ])
+
+    applySubagentReport(target, "ses_child_1", "status: needs-review\nDiff is outside scope")
+    expect(target.orders[0]!.stage).toBe("needs-input")
+
+    applySubagentReport(target, "ses_child_2", "status: needs-agent\nMaster must decide")
+    expect(target.orders[1]!.stage).toBe("needs-input")
+
+    // Doctrine puts the status block after the summary, not at character zero.
+    applySubagentReport(
+      target,
+      "ses_child_3",
+      "summary: reworked the parser\nfiles: src/parser.ts (modified)\nstatus: needs-review",
+    )
+    expect(target.orders[2]!.stage).toBe("needs-input")
+  })
+
+  test("ignores a status token that is only part of prose", () => {
+    const target = run([order("W1", "ses_child_1")])
+
+    applySubagentReport(target, "ses_child_1", "I fixed the status: needs-review label in the UI.")
+
+    expect(target.orders[0]!.stage).toBe("returned")
+  })
+
   test("clears a previous verification when a report is applied", () => {
     const target = run([order("W1", "ses_child_1")])
     target.orders[0]!.stage = "verified"
@@ -334,6 +432,27 @@ describe("subagent reports", () => {
 
     expect(patch.stage).toBe("needs-input")
     expect(patch.note).toBe("status: needs-decision\nPick one")
+  })
+
+  test("the final status block wins over an earlier quoted one", () => {
+    // A child may quote the verdict it was replying to before its own block.
+    const addressed = [
+      "> status: needs-review",
+      "> summary: diff was outside scope",
+      "",
+      "status: done",
+      "summary: scope fixed",
+    ].join("\n")
+    expect(subagentReportPatch(addressed).stage).toBe("returned")
+
+    const stillOpen = [
+      "status: done",
+      "summary: initial pass",
+      "",
+      "status: needs-review",
+      "summary: found a regression",
+    ].join("\n")
+    expect(subagentReportPatch(stillOpen).stage).toBe("needs-input")
   })
 })
 
@@ -525,6 +644,156 @@ describe("trackSessions reports", () => {
     }
   })
 
+  test("applies one report once when both live channels deliver it", async () => {
+    for (const deliver of [
+      [inboxSynthetic, synthetic],
+      [synthetic, inboxSynthetic],
+    ] as const) {
+      const targetOrder = order("W1", "ses_child_1")
+      const target = run([targetOrder])
+      const store = new FakeStore([target])
+      const feed = makeFeed()
+      // The child went idle before the stored report, so the second channel is a
+      // repeated delivery, not a new execution. This drives `ranAgainAfter`.
+      const sessions = { ses_child_1: { time: { idle: 1 } } }
+      const stop = await trackSessions(
+        trackerContext(feed, sessions),
+        store as unknown as LedgerStore,
+      )
+
+      try {
+        feed.push(deliver[0]("ses_child_1", "One delivery"))
+        await waitFor(() => targetOrder.stage === "returned", "first channel report")
+        expect(store.setStageCalls).toBe(1)
+        expect(typeof targetOrder.returnedAt).toBe("number")
+
+        feed.push(deliver[1]("ses_child_1", "One delivery"))
+        await sleep(10)
+
+        expect(store.setStageCalls).toBe(1)
+        expect(targetOrder.stage).toBe("returned")
+        expect(targetOrder.note).toBe("One delivery")
+      } finally {
+        stop()
+      }
+    }
+  })
+
+  test("retries a delivery whose first persist failed", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+    const realError = console.error
+    console.error = () => undefined
+
+    try {
+      store.failNextSetStage = true
+      feed.push(synthetic("ses_child_1", "One delivery"))
+      await waitFor(() => store.setStageCalls === 1, "failed write")
+      await sleep(1)
+
+      // Nothing was persisted, so a late duplicate of the same text must retry
+      // rather than be suppressed as already applied.
+      expect(targetOrder.stage).toBe("running")
+
+      feed.push(synthetic("ses_child_1", "One delivery"))
+      await waitFor(() => targetOrder.stage === "returned", "retried delivery")
+
+      expect(store.setStageCalls).toBe(2)
+      expect(targetOrder.note).toBe("One delivery")
+    } finally {
+      console.error = realError
+      stop()
+    }
+  })
+
+  test("bounds live delivery evidence so old children are forgotten", async () => {
+    const orders = Array.from({ length: 101 }, (_, index) =>
+      order(`W${index + 1}`, `ses_child_${index}`),
+    )
+    const target = run(orders)
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      for (let index = 0; index < 101; index += 1) {
+        feed.push(synthetic(`ses_child_${index}`, `Report ${index}`))
+      }
+      await waitFor(() => store.setStageCalls >= 101, "bounded reports")
+
+      // The oldest child fell out of the window, so its duplicate is treated as
+      // new work. Bounded retention accepts that instead of leaking forever.
+      feed.push(synthetic("ses_child_0", "Report 0"))
+      await waitFor(() => store.setStageCalls === 102, "evicted child report")
+
+      // The newest child is still remembered and stays suppressed.
+      feed.push(synthetic("ses_child_100", "Report 100"))
+      await sleep(10)
+      expect(store.setStageCalls).toBe(102)
+    } finally {
+      stop()
+    }
+  })
+
+  test("applies identical text again when a later execution produced it", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_child_1", "Same report"))
+      await waitFor(() => targetOrder.stage === "returned", "first report")
+
+      feed.push({ type: "session.execution.started", data: { sessionID: "ses_child_1" } })
+      await waitFor(() => targetOrder.stage === "running", "later execution")
+
+      feed.push(synthetic("ses_child_1", "Same report"))
+      await waitFor(() => targetOrder.stage === "returned", "second report")
+
+      expect(store.setStageCalls).toBe(3)
+      expect(targetOrder.note).toBe("Same report")
+      expect(typeof targetOrder.returnedAt).toBe("number")
+    } finally {
+      stop()
+    }
+  })
+
+  test("applies identical text when the child's idle time proves a later execution", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const sessions: Record<string, any> = {}
+    const stop = await trackSessions(
+      trackerContext(feed, sessions),
+      store as unknown as LedgerStore,
+    )
+
+    try {
+      feed.push(synthetic("ses_child_1", "Same report"))
+      await waitFor(() => targetOrder.stage === "returned", "first report")
+      const firstReturnedAt = targetOrder.returnedAt!
+      expect(store.setStageCalls).toBe(1)
+
+      // No execution.started event; only the child's own idle time shows the
+      // report belongs to a later execution.
+      sessions.ses_child_1 = { time: { idle: firstReturnedAt + 1_000 } }
+
+      feed.push(synthetic("ses_child_1", "Same report"))
+      await waitFor(() => store.setStageCalls === 2, "second report")
+
+      expect(targetOrder.stage).toBe("returned")
+      expect(targetOrder.note).toBe("Same report")
+    } finally {
+      stop()
+    }
+  })
+
   test("ignores a shutdown interruption but still handles the next event", async () => {
     const interrupted = order("W1", "ses_child_1")
     const reporter = order("W2", "ses_child_2")
@@ -543,6 +812,546 @@ describe("trackSessions reports", () => {
 
       expect(interrupted.stage).toBe("running")
       expect(interrupted.returnedAt).toBeUndefined()
+    } finally {
+      stop()
+    }
+  })
+
+  test("marks a child failed when its execution fails", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_child_1", error: { message: "boom" } },
+      })
+      await waitFor(() => targetOrder.stage === "failed", "failed execution")
+
+      expect(targetOrder.note).toBe("boom")
+      expect(typeof targetOrder.returnedAt).toBe("number")
+    } finally {
+      stop()
+    }
+  })
+
+  test("records a completion time for a failure with no error message", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      // A final report is buffered before the order is bound.
+      feed.push(synthetic("ses_no_note", "Old buffered report"))
+      await waitFor(() => store.findCalls === 1, "buffered report")
+      await sleep(1)
+
+      // Binding lands, then the execution fails with no error message.
+      targetOrder.childSessionID = "ses_no_note"
+      feed.push({ type: "session.execution.failed", data: { sessionID: "ses_no_note" } })
+      await waitFor(() => targetOrder.stage === "failed", "failed execution")
+
+      const failedAt = targetOrder.returnedAt
+      expect(targetOrder.note).toBeUndefined()
+      expect(typeof failedAt).toBe("number")
+
+      // The older buffered report must not turn the failure into returned.
+      expect(await flushPendingReports("ses_no_note", store as unknown as LedgerStore)).toBe(false)
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBeUndefined()
+      expect(targetOrder.returnedAt).toBe(failedAt)
+    } finally {
+      stop()
+    }
+  })
+
+  test("keeps terminal evidence so a delayed duplicate cannot resurrect failed work", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_child_1", "Same report"))
+      await waitFor(() => targetOrder.stage === "returned", "first report")
+
+      feed.push({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_child_1", error: { message: "boom" } },
+      })
+      await waitFor(() => targetOrder.stage === "failed", "failed execution")
+      const failedAt = targetOrder.returnedAt
+      expect(typeof failedAt).toBe("number")
+      expect(store.setStageCalls).toBe(2)
+
+      // The other live channel delivers the same pre-failure report late.
+      feed.push(synthetic("ses_child_1", "Same report"))
+      await sleep(10)
+
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("boom")
+      expect(targetOrder.returnedAt).toBe(failedAt)
+      expect(store.setStageCalls).toBe(2)
+
+      // A new execution is genuinely new work, even for identical text.
+      feed.push({ type: "session.execution.started", data: { sessionID: "ses_child_1" } })
+      await waitFor(() => targetOrder.stage === "running", "resumed execution")
+
+      feed.push(synthetic("ses_child_1", "Same report"))
+      await waitFor(() => targetOrder.stage === "returned", "new execution report")
+      expect(store.setStageCalls).toBe(4)
+    } finally {
+      stop()
+    }
+  })
+
+  test("applies a failure that arrived before the child was bound", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_bind_fail", error: { message: "boom" } },
+      })
+      await waitFor(() => store.findCalls >= 2, "unbound failure")
+      await sleep(1)
+
+      // Nothing to bind to yet, so the failure is only buffered.
+      expect(targetOrder.stage).toBe("running")
+      expect(targetOrder.childSessionID).toBeUndefined()
+
+      await store.setStage(target.id, targetOrder.id, "running", {
+        childSessionID: "ses_bind_fail",
+      })
+      expect(await flushPendingReports("ses_bind_fail", store as unknown as LedgerStore)).toBe(true)
+
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("boom")
+      const failedAt = targetOrder.returnedAt
+      expect(typeof failedAt).toBe("number")
+
+      // The late error report from the same execution must not overwrite it.
+      feed.push(synthetic("ses_bind_fail", "boom", "error"))
+      await sleep(10)
+
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("boom")
+      expect(targetOrder.returnedAt).toBe(failedAt)
+      expect(await flushPendingReports("ses_bind_fail", store as unknown as LedgerStore)).toBe(false)
+    } finally {
+      stop()
+    }
+  })
+
+  test("applies an interruption that arrived before the child was bound", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({
+        type: "session.execution.interrupted",
+        data: { sessionID: "ses_bind_interrupted", reason: "user" },
+      })
+      await waitFor(() => store.findCalls >= 2, "unbound interruption")
+      await sleep(1)
+
+      await store.setStage(target.id, targetOrder.id, "running", {
+        childSessionID: "ses_bind_interrupted",
+      })
+      expect(
+        await flushPendingReports("ses_bind_interrupted", store as unknown as LedgerStore),
+      ).toBe(true)
+
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("user")
+      expect(typeof targetOrder.returnedAt).toBe("number")
+    } finally {
+      stop()
+    }
+  })
+
+  test("a buffered failure supersedes an older buffered report", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_bind_report_then_fail", "Finished first"))
+      await waitFor(() => store.findCalls === 1, "buffered report")
+      const beforeFailure = store.findCalls
+      feed.push({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_bind_report_then_fail", error: { message: "boom" } },
+      })
+      // The handler misses once and retries once after buffering the terminal.
+      await waitFor(() => store.findCalls >= beforeFailure + 2, "buffered failure")
+      await sleep(1)
+
+      await store.setStage(target.id, targetOrder.id, "running", {
+        childSessionID: "ses_bind_report_then_fail",
+      })
+      expect(
+        await flushPendingReports("ses_bind_report_then_fail", store as unknown as LedgerStore),
+      ).toBe(true)
+
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("boom")
+      // The binding used setStage; the buffered terminal applied through the
+      // serialized flush write, exactly once.
+      expect(store.setStageCalls).toBe(1)
+      expect(store.updateCalls).toBe(1)
+    } finally {
+      stop()
+    }
+  })
+
+  test("a buffered failure cannot overwrite a newer report that already landed", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_bind_old_fail", error: { message: "boom" } },
+      })
+      await waitFor(() => store.findCalls >= 2, "unbound failure")
+      await sleep(1)
+
+      targetOrder.childSessionID = "ses_bind_old_fail"
+      targetOrder.stage = "returned"
+      targetOrder.note = "newer work"
+      targetOrder.returnedAt = Date.now() + 1_000
+
+      expect(await flushPendingReports("ses_bind_old_fail", store as unknown as LedgerStore)).toBe(
+        false,
+      )
+      expect(targetOrder.stage).toBe("returned")
+      expect(targetOrder.note).toBe("newer work")
+    } finally {
+      stop()
+    }
+  })
+
+  test("a new execution drops buffered failure evidence before binding", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_bind_new_exec", error: { message: "boom" } },
+      })
+      await waitFor(() => store.findCalls >= 2, "unbound failure")
+      await sleep(5)
+      const beforeStart = store.findCalls
+      feed.push({
+        type: "session.execution.started",
+        data: { sessionID: "ses_bind_new_exec" },
+      })
+      await waitFor(() => store.findCalls > beforeStart, "new execution")
+      await sleep(1)
+
+      await store.setStage(target.id, targetOrder.id, "running", {
+        childSessionID: "ses_bind_new_exec",
+      })
+      expect(await flushPendingReports("ses_bind_new_exec", store as unknown as LedgerStore)).toBe(
+        false,
+      )
+      expect(targetOrder.stage).toBe("running")
+    } finally {
+      stop()
+    }
+  })
+
+  test("marks a child failed when a non-shutdown execution is interrupted", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({
+        type: "session.execution.interrupted",
+        data: { sessionID: "ses_child_1", reason: "user" },
+      })
+      await waitFor(() => targetOrder.stage === "failed", "interrupted execution")
+
+      expect(targetOrder.note).toBe("user")
+      expect(typeof targetOrder.returnedAt).toBe("number")
+    } finally {
+      stop()
+    }
+  })
+
+  test("ignores execution.started for a stage that cannot resume", async () => {
+    const targetOrder = {
+      ...order("W1", "ses_child_1"),
+      stage: "verified" as Stage,
+      note: "already done",
+      returnedAt: 10,
+      verify: verifiedResult(),
+    }
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({ type: "session.execution.started", data: { sessionID: "ses_child_1" } })
+      await sleep(5)
+
+      expect(targetOrder.stage).toBe("verified")
+      expect(targetOrder.note).toBe("already done")
+      expect(targetOrder.returnedAt).toBe(10)
+      expect(store.setStageCalls).toBe(0)
+    } finally {
+      stop()
+    }
+  })
+})
+
+describe("pending reports", () => {
+  test("drops a buffered report when a newer report landed before binding", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_race", "Old report"))
+      await waitFor(() => store.findCalls === 1, "buffered report")
+      await sleep(1)
+
+      targetOrder.childSessionID = "ses_race"
+      feed.push(synthetic("ses_race", "New report"))
+      await waitFor(() => targetOrder.note === "New report", "newer report")
+
+      // Make the newer report unmistakably later than the buffered one.
+      targetOrder.returnedAt = Date.now() + 1_000
+
+      expect(await flushPendingReports("ses_race", store as unknown as LedgerStore)).toBe(false)
+      expect(targetOrder.note).toBe("New report")
+      expect(await flushPendingReports("ses_race", store as unknown as LedgerStore)).toBe(false)
+    } finally {
+      stop()
+    }
+  })
+
+  test("treats a same-millisecond report as newer than the buffered one", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      const realNow = Date.now
+      Date.now = () => 5_000
+      try {
+        feed.push(synthetic("ses_equal", "Old report"))
+        await waitFor(() => store.findCalls === 1, "buffered report")
+        await sleep(1)
+      } finally {
+        Date.now = realNow
+      }
+
+      targetOrder.childSessionID = "ses_equal"
+      feed.push(synthetic("ses_equal", "New report"))
+      await waitFor(() => targetOrder.note === "New report", "newer report")
+
+      // Same millisecond: still newer than the buffered report.
+      targetOrder.returnedAt = 5_000
+
+      expect(await flushPendingReports("ses_equal", store as unknown as LedgerStore)).toBe(false)
+      expect(targetOrder.note).toBe("New report")
+    } finally {
+      stop()
+    }
+  })
+
+  test("buffers one copy when both channels deliver before binding", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_dup_channels", "Queued report"))
+      await waitFor(() => store.findCalls === 1, "buffered report")
+      feed.push(inboxSynthetic("ses_dup_channels", "Queued report"))
+      await sleep(10)
+
+      targetOrder.childSessionID = "ses_dup_channels"
+      expect(
+        await flushPendingReports("ses_dup_channels", store as unknown as LedgerStore),
+      ).toBe(true)
+      expect(targetOrder.stage).toBe("returned")
+      expect(targetOrder.note).toBe("Queued report")
+      // Both channels buffered one copy, so the flush applied exactly one write.
+      expect(store.updateCalls).toBe(1)
+    } finally {
+      stop()
+    }
+  })
+
+  test("a buffered report cannot resurrect a legacy failed order without a completion time", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_legacy", "Old buffered report"))
+      await waitFor(() => store.findCalls === 1, "buffered report")
+      await sleep(1)
+
+      // A pre-fix failed order: terminal, but with no `returnedAt` watermark.
+      targetOrder.childSessionID = "ses_legacy"
+      targetOrder.stage = "failed"
+      targetOrder.note = "legacy failure"
+
+      expect(await flushPendingReports("ses_legacy", store as unknown as LedgerStore)).toBe(false)
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("legacy failure")
+      expect(targetOrder.returnedAt).toBeUndefined()
+
+      // A genuinely later execution moves the order off failed, so its reports
+      // are still allowed through.
+      feed.push({ type: "session.execution.started", data: { sessionID: "ses_legacy" } })
+      await waitFor(() => targetOrder.stage === "running", "resumed legacy order")
+
+      feed.push(synthetic("ses_legacy", "Fresh report"))
+      await waitFor(() => targetOrder.stage === "returned", "fresh report")
+      expect(targetOrder.note).toBe("Fresh report")
+      expect(typeof targetOrder.returnedAt).toBe("number")
+    } finally {
+      stop()
+    }
+  })
+
+  test("a terminal landing after the flush read is not overwritten", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new GatedFindStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(synthetic("ses_gate", "Old buffered report"))
+      await waitFor(() => store.findCalls === 1, "buffered report")
+      await sleep(1)
+
+      // Bind the order while the pre-bind report is buffered.
+      targetOrder.childSessionID = "ses_gate"
+
+      // Arm the gate, then start the flush. Its `findByChild` captures the
+      // running order and parks, like a lookup racing a live write.
+      let release!: () => void
+      store.gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      store.armed = true
+      const flushing = flushPendingReports("ses_gate", store as unknown as LedgerStore)
+      await waitFor(() => store.gated, "flush read in flight")
+
+      // A terminal write lands after the flush's initial read.
+      const terminalAt = Date.now() + 10_000
+      await store.setStage(target.id, targetOrder.id, "failed", {
+        note: "boom",
+        returnedAt: terminalAt,
+      })
+      release()
+
+      expect(await flushing).toBe(false)
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("boom")
+      expect(targetOrder.returnedAt).toBe(terminalAt)
+      // The stale snapshot caused no write, so the revision only reflects the
+      // terminal transition; the buffered report is not resurrected.
+      expect(store.updateCalls).toBe(0)
+      expect(target.revision).toBe(1)
+    } finally {
+      stop()
+    }
+  })
+
+  test("evicts the oldest buffered report past the cap", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      const before = store.findCalls
+      for (let index = 0; index <= 100; index += 1) {
+        feed.push(synthetic(`ses_evict_${index}`, `Report ${index}`))
+      }
+      await waitFor(() => store.findCalls >= before + 101, "buffered reports")
+      await sleep(5)
+
+      targetOrder.childSessionID = "ses_evict_0"
+      expect(await flushPendingReports("ses_evict_0", store as unknown as LedgerStore)).toBe(false)
+
+      targetOrder.childSessionID = "ses_evict_100"
+      expect(await flushPendingReports("ses_evict_100", store as unknown as LedgerStore)).toBe(true)
+      expect(targetOrder.note).toBe("Report 100")
+    } finally {
+      stop()
+    }
+  })
+
+  test("evicts the oldest buffered terminal past the cap", async () => {
+    const targetOrder = order("W1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      for (let index = 0; index <= 100; index += 1) {
+        feed.push({
+          type: "session.execution.failed",
+          data: { sessionID: `ses_term_${index}`, error: { message: `boom ${index}` } },
+        })
+      }
+      // Each unbound failure looks up once and retries once after buffering.
+      await waitFor(() => store.findCalls >= 202, "buffered terminals")
+      await sleep(5)
+
+      targetOrder.childSessionID = "ses_term_0"
+      expect(await flushPendingReports("ses_term_0", store as unknown as LedgerStore)).toBe(false)
+
+      targetOrder.childSessionID = "ses_term_100"
+      expect(await flushPendingReports("ses_term_100", store as unknown as LedgerStore)).toBe(true)
+      expect(targetOrder.stage).toBe("failed")
+      expect(targetOrder.note).toBe("boom 100")
+      expect(await flushPendingReports("ses_term_100", store as unknown as LedgerStore)).toBe(false)
     } finally {
       stop()
     }
@@ -593,6 +1402,67 @@ describe("reconcileRuns", () => {
     expect(busy.note).toBeUndefined()
   })
 
+  test("records completion times for reconcile-driven failures", async () => {
+    const failed = order("W1", "ses_failed")
+    const missing = order("W2", "ses_missing")
+    const target = run([failed, missing])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext({
+      ses_failed: { outcome: "failed", time: { busy: 5, idle: 10 } },
+    })
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    expect(failed.stage).toBe("failed")
+    expect(failed.note).toBe("child session failed")
+    expect(typeof failed.returnedAt).toBe("number")
+
+    expect(missing.stage).toBe("failed")
+    expect(missing.note).toBe("child session missing")
+    expect(typeof missing.returnedAt).toBe("number")
+  })
+
+  test("does not overwrite a live report that landed while context was in flight", async () => {
+    const stale = order("W1", "ses_child_1")
+    const target = run([stale])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let contextCalls = 0
+    const ctx = {
+      session: {
+        get: async () => ({ outcome: "succeeded", time: { busy: 5, idle: 10 } }),
+        context: async () => {
+          contextCalls += 1
+          // Reconciliation waits here while the snapshot (R1-old) is in flight.
+          await gate
+          return [{ type: "assistant", content: [{ type: "text", text: "R1-old" }] }]
+        },
+      },
+    } as unknown as OrcaContext
+
+    const pendingReconcile = reconcileRuns(ctx, store as unknown as LedgerStore)
+    await waitFor(() => contextCalls === 1, "context in flight")
+
+    // R2-new arrives live before the stale context resolves.
+    await store.setStage(target.id, "W1", "returned", { note: "R2-new", returnedAt: 500 })
+
+    release()
+    await pendingReconcile
+
+    expect(stale.stage).toBe("returned")
+    expect(stale.note).toBe("R2-new")
+    expect(stale.returnedAt).toBe(500)
+    // The stale snapshot was abandoned before any write was queued.
+    expect(store.updateCalls).toBe(0)
+  })
+
   test("fails closed an order left queued before its child was bound", async () => {
     const unbound = { ...order("W1"), stage: "queued" as Stage }
     const target = run([unbound])
@@ -636,5 +1506,436 @@ describe("reconcileRuns", () => {
 
     expect(stopped.stage).toBe("needs-input")
     expect(stopped.note).toBe("child interrupted; resume or retry")
+  })
+
+  test("does not reapply an already-returned report on the next startup", async () => {
+    const returned = {
+      ...order("W1", "ses_child_1"),
+      stage: "returned" as Stage,
+      note: "Implemented the fix.",
+      returnedAt: 100,
+    }
+    const target = run([returned])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext(
+      { ses_child_1: { outcome: "succeeded", time: { busy: 5, idle: 10 } } },
+      {
+        ses_child_1: [
+          { type: "assistant", content: [{ type: "text", text: "Implemented the fix." }] },
+        ],
+      },
+    )
+
+    expect(await reconcileRuns(ctx, store as unknown as LedgerStore)).toBe(1)
+    expect(store.setStageCalls).toBe(0)
+    expect(returned.note).toBe("Implemented the fix.")
+    expect(returned.returnedAt).toBe(100)
+
+    // A second restart must behave the same way.
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+    expect(store.setStageCalls).toBe(0)
+  })
+
+  test("reapplies a returned order when the child ran again after its report", async () => {
+    const returned = {
+      ...order("W1", "ses_child_1"),
+      stage: "returned" as Stage,
+      note: "First report",
+      returnedAt: 100,
+    }
+    const target = run([returned])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext(
+      { ses_child_1: { outcome: "succeeded", time: { busy: 200, idle: 300 } } },
+      {
+        ses_child_1: [
+          { type: "assistant", content: [{ type: "text", text: "Second report" }] },
+        ],
+      },
+    )
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    expect(returned.stage).toBe("returned")
+    expect(returned.note).toBe("Second report")
+    expect(returned.returnedAt).toBeGreaterThan(100)
+  })
+
+  test("reapplies identical text once when a later execution produced it", async () => {
+    const returned = {
+      ...order("W1", "ses_child_1"),
+      stage: "returned" as Stage,
+      note: "Same report",
+      returnedAt: 100,
+    }
+    const target = run([returned])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext(
+      { ses_child_1: { outcome: "succeeded", time: { busy: 200, idle: 300 } } },
+      {
+        ses_child_1: [
+          { type: "assistant", content: [{ type: "text", text: "Same report" }] },
+        ],
+      },
+    )
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+    expect(store.updateCalls).toBe(1)
+    const appliedAt = returned.returnedAt
+    expect(appliedAt).toBeGreaterThan(100)
+
+    // The next restart sees no later execution, so it leaves the order alone.
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+    expect(store.updateCalls).toBe(1)
+    expect(returned.returnedAt).toBe(appliedAt)
+  })
+
+  test("leaves a running order alone when success has no assistant text", async () => {
+    const running = order("W1", "ses_child_1")
+    const empty = {
+      ...order("W2", "ses_child_2"),
+      stage: "returned" as Stage,
+      note: "previous",
+      returnedAt: 20,
+    }
+    const target = run([running, empty])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext(
+      {
+        ses_child_1: { outcome: "succeeded", time: { busy: 5, idle: 10 } },
+        ses_child_2: { outcome: "succeeded", time: { busy: 5, idle: 10 } },
+      },
+      {
+        ses_child_1: [],
+        ses_child_2: [{ type: "assistant", content: [{ type: "text", text: "   " }] }],
+      },
+    )
+
+    expect(await reconcileRuns(ctx, store as unknown as LedgerStore)).toBe(2)
+
+    expect(running.stage).toBe("running")
+    expect(running.note).toBeUndefined()
+    expect(empty.stage).toBe("returned")
+    expect(empty.note).toBe("previous")
+    expect(store.setStageCalls).toBe(0)
+  })
+
+  test("leaves an order unchanged for an unknown session outcome", async () => {
+    const running = order("W1", "ses_child_1")
+    const returned = {
+      ...order("W2", "ses_child_2"),
+      stage: "returned" as Stage,
+      note: "previous",
+      returnedAt: 20,
+    }
+    const target = run([running, returned])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext(
+      {
+        ses_child_1: { outcome: "mystery", time: { busy: 5, idle: 10 } },
+        ses_child_2: { outcome: undefined, time: { busy: 5, idle: 10 } },
+      },
+      {
+        ses_child_1: [
+          { type: "assistant", content: [{ type: "text", text: "Ignored" }] },
+        ],
+      },
+    )
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    expect(running.stage).toBe("running")
+    expect(running.note).toBeUndefined()
+    expect(returned.stage).toBe("returned")
+    expect(returned.note).toBe("previous")
+    expect(store.setStageCalls).toBe(0)
+  })
+})
+
+describe("startup reconciliation lifecycle", () => {
+  test("skips the context read for a returned report with no newer idle evidence", async () => {
+    const returned = {
+      ...order("W1", "ses_child_1"),
+      stage: "returned" as Stage,
+      note: "Stored report",
+      returnedAt: 100,
+    }
+    const target = run([returned])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    let contextCalls = 0
+    const ctx = {
+      session: {
+        get: async () => ({ outcome: "succeeded", time: { busy: 5, idle: 100 } }),
+        context: async () => {
+          contextCalls += 1
+          return [{ type: "assistant", content: [{ type: "text", text: "Unexpected" }] }]
+        },
+      },
+    } as unknown as OrcaContext
+
+    expect(await reconcileRuns(ctx, store as unknown as LedgerStore)).toBe(1)
+    expect(contextCalls).toBe(0)
+    expect(store.updateCalls).toBe(0)
+    expect(returned.note).toBe("Stored report")
+    expect(returned.returnedAt).toBe(100)
+  })
+
+  test("still reads context when the child went idle after the stored report", async () => {
+    const returned = {
+      ...order("W1", "ses_child_1"),
+      stage: "returned" as Stage,
+      note: "First report",
+      returnedAt: 100,
+    }
+    const target = run([returned])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    let contextCalls = 0
+    const ctx = {
+      session: {
+        get: async () => ({ outcome: "succeeded", time: { busy: 200, idle: 300 } }),
+        context: async () => {
+          contextCalls += 1
+          return [{ type: "assistant", content: [{ type: "text", text: "Newer report" }] }]
+        },
+      },
+    } as unknown as OrcaContext
+
+    expect(await reconcileRuns(ctx, store as unknown as LedgerStore)).toBe(1)
+    expect(contextCalls).toBe(1)
+    expect(store.updateCalls).toBe(1)
+    expect(returned.note).toBe("Newer report")
+    expect(returned.returnedAt).toBeGreaterThan(100)
+  })
+
+  test("aborting during context leaves the order and ledger untouched", async () => {
+    const running = order("W1", "ses_child_1")
+    const target = run([running])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const controller = new AbortController()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let contextCalls = 0
+    const ctx = {
+      session: {
+        get: async () => ({ outcome: "succeeded", time: { busy: 5, idle: 10 } }),
+        context: async () => {
+          contextCalls += 1
+          await gate
+          return [{ type: "assistant", content: [{ type: "text", text: "Late report" }] }]
+        },
+      },
+    } as unknown as OrcaContext
+
+    const pending = reconcileRuns(ctx, store as unknown as LedgerStore, {
+      signal: controller.signal,
+    })
+    await waitFor(() => contextCalls === 1, "startup context in flight")
+    controller.abort()
+    release()
+
+    expect(await pending).toBe(1)
+    expect(store.updateCalls).toBe(0)
+    expect(running.stage).toBe("running")
+    expect(running.note).toBeUndefined()
+    expect(running.returnedAt).toBeUndefined()
+  })
+
+  test("shares one startup scan across concurrent calls for the same context", async () => {
+    const running = order("W1", "ses_child_1")
+    const target = run([running])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let getCalls = 0
+    const ctx = {
+      session: {
+        get: async () => {
+          getCalls += 1
+          await gate
+          return { outcome: "succeeded", time: { busy: 5, idle: 10 } }
+        },
+        context: async () => [
+          { type: "assistant", content: [{ type: "text", text: "Shared report" }] },
+        ],
+      },
+    } as unknown as OrcaContext
+
+    const first = reconcileRuns(ctx, store as unknown as LedgerStore)
+    const second = reconcileRuns(ctx, store as unknown as LedgerStore)
+    await waitFor(() => getCalls === 1, "shared startup read")
+    release()
+
+    expect(await first).toBe(1)
+    expect(await second).toBe(1)
+    expect(store.listOpenCalls).toBe(1)
+    expect(getCalls).toBe(1)
+    expect(store.updateCalls).toBe(1)
+    expect(running.stage).toBe("returned")
+    expect(running.note).toBe("Shared report")
+  })
+
+  test("a call after an abort starts a fresh flight instead of joining the dead one", async () => {
+    const running = order("W1", "ses_child_1")
+    const target = run([running])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let getCalls = 0
+    const ctx = {
+      session: {
+        get: async () => {
+          getCalls += 1
+          if (getCalls === 1) await gate
+          return { outcome: "succeeded", time: { busy: 5, idle: 10 } }
+        },
+        context: async () => [
+          { type: "assistant", content: [{ type: "text", text: "Recovered report" }] },
+        ],
+      },
+    } as unknown as OrcaContext
+
+    const controller = new AbortController()
+    const abandoned = reconcileRuns(ctx, store as unknown as LedgerStore, {
+      signal: controller.signal,
+    })
+    await waitFor(() => getCalls === 1, "abandoned startup read")
+    controller.abort()
+
+    const reloaded = reconcileRuns(ctx, store as unknown as LedgerStore)
+    release()
+
+    expect(await abandoned).toBe(1)
+    expect(await reloaded).toBe(1)
+    expect(store.listOpenCalls).toBe(2)
+    expect(running.stage).toBe("returned")
+    expect(running.note).toBe("Recovered report")
+  })
+
+  test("a pre-aborted signal does not scan or write", async () => {
+    const running = order("W1", "ses_child_1")
+    const target = run([running])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+    const controller = new AbortController()
+    controller.abort()
+
+    const ctx = reconcileContext({
+      ses_child_1: { outcome: "succeeded", time: { busy: 5, idle: 10 } },
+    })
+
+    expect(
+      await reconcileRuns(ctx, store as unknown as LedgerStore, { signal: controller.signal }),
+    ).toBe(0)
+    expect(store.listOpenCalls).toBe(0)
+    expect(store.updateCalls).toBe(0)
+  })
+
+  test("aborting an old generation does not cancel a newer one that joined it", async () => {
+    const running = order("W1", "ses_child_1")
+    const target = run([running])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const controller = new AbortController()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let getCalls = 0
+    const ctx = {
+      session: {
+        get: async () => {
+          getCalls += 1
+          await gate
+          return { outcome: "succeeded", time: { busy: 5, idle: 10 } }
+        },
+        context: async () => [
+          { type: "assistant", content: [{ type: "text", text: "Joined report" }] },
+        ],
+      },
+    } as unknown as OrcaContext
+
+    const older = reconcileRuns(ctx, store as unknown as LedgerStore, {
+      signal: controller.signal,
+    })
+    const newer = reconcileRuns(ctx, store as unknown as LedgerStore)
+    await waitFor(() => getCalls === 1, "shared startup read")
+    controller.abort()
+    release()
+
+    expect(await older).toBe(1)
+    expect(await newer).toBe(1)
+    expect(store.listOpenCalls).toBe(1)
+    expect(running.stage).toBe("returned")
+    expect(running.note).toBe("Joined report")
+  })
+
+  test("trackSessions aborts in-flight startup reconciliation on teardown", async () => {
+    const running = order("W1", "ses_child_1")
+    const target = run([running])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+    const feed = makeFeed()
+
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let contextCalls = 0
+    const ctx = {
+      event: {
+        subscribe: (options: any) => {
+          options?.signal?.addEventListener("abort", () => feed.end())
+          return feed.iterable
+        },
+      },
+      session: {
+        get: async () => ({ outcome: "succeeded", time: { busy: 5, idle: 10 } }),
+        context: async () => {
+          contextCalls += 1
+          await gate
+          return [{ type: "assistant", content: [{ type: "text", text: "Late report" }] }]
+        },
+      },
+    } as unknown as OrcaContext
+
+    const stop = await trackSessions(ctx, store as unknown as LedgerStore)
+    try {
+      await waitFor(() => contextCalls === 1, "startup context in flight")
+      stop()
+    } finally {
+      release()
+    }
+
+    await sleep(5)
+    expect(store.updateCalls).toBe(0)
+    expect(running.stage).toBe("running")
+    expect(running.note).toBeUndefined()
   })
 })
