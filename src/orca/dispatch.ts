@@ -496,9 +496,9 @@ export function childSessionIDFrom(result: unknown): string | undefined {
  * Register the `orca_dispatch` tool. It is direct-only (`codemode: false`) because it
  * has side effects: a run is created and children are spawned.
  *
- * Code Mode boundary: do not enable Code Mode on this tool. Future Code Mode read-only
- * fan-out must ship as a separate tool and reuse this ledger, the report tracker and the
- * `orca_verify` evidence model, so every child stays attributable and verifiable.
+ * Code Mode boundary: do not enable Code Mode on this tool. Batched reads of existing run
+ * and child state belong to the separate `orca_status` Code Mode tool; starting or steering
+ * a worker stays direct here, so every child stays attributable and verifiable.
  */
 export async function registerDispatch(
   ctx: OrcaContext,

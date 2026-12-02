@@ -39,6 +39,7 @@ export const DOCTOR_CHECK_CODES = [
   "agent_missing",
   "tool_missing",
   "tool_codemode_enabled",
+  "tool_codemode_disabled",
   "skill_missing",
   "skill_unreadable",
   "vcs_provider_missing",
@@ -73,7 +74,18 @@ const REQUIRED_AGENTS = [
   "orca-researcher",
 ] as const
 
-const REQUIRED_TOOLS = ["orca_dispatch", "orca_verify"] as const
+/**
+ * The tool registry Orca commits to. Dispatch and verify are direct-only because they
+ * have side effects; status is the one read-only Code Mode tool. Any other enabled tool
+ * is a regression the guardrails catch against the real registrations.
+ */
+const REQUIRED_TOOLS = [
+  { name: "orca_dispatch", codemode: false },
+  { name: "orca_verify", codemode: false },
+  { name: "orca_status", codemode: true },
+] as const
+
+type RequiredTool = (typeof REQUIRED_TOOLS)[number]
 
 class DoctorTimeout extends Error {}
 
@@ -264,13 +276,19 @@ async function checkAgents(ctx: OrcaContext): Promise<DoctorCheckCode | undefine
   return missing ? "agent_missing" : undefined
 }
 
-/** Both tools must be present and must not run in Code Mode. */
+/**
+ * Every committed tool must be present with its exact Code Mode posture: dispatch and
+ * verify direct-only, status enabled as the read-only batched-read surface. A missing
+ * tool and a wrong posture are distinct codes so the report never hides which broke.
+ */
 async function checkTools(ctx: OrcaContext): Promise<DoctorCheckCode | undefined> {
   const tool = (ctx as { tool?: any }).tool
 
-  const inspect = (value: any): DoctorCheckCode | undefined => {
+  const inspect = (value: any, required: RequiredTool): DoctorCheckCode | undefined => {
     if (!value) return "tool_missing"
-    if (value.options?.codemode !== false) return "tool_codemode_enabled"
+    const codemode = value.options?.codemode
+    if (required.codemode && !codemode) return "tool_codemode_disabled"
+    if (!required.codemode && codemode !== false) return "tool_codemode_enabled"
     return undefined
   }
 
@@ -278,9 +296,11 @@ async function checkTools(ctx: OrcaContext): Promise<DoctorCheckCode | undefined
     const entries = readEntries(await tool.list())
     if (!entries) return "invalid_response"
     let code: DoctorCheckCode | undefined
-    for (const name of REQUIRED_TOOLS) {
-      const found = entries.find((entry: any) => entry?.name === name || entry?.id === name)
-      code = code ?? inspect(found)
+    for (const required of REQUIRED_TOOLS) {
+      const found = entries.find(
+        (entry: any) => entry?.name === required.name || entry?.id === required.name,
+      )
+      code = code ?? inspect(found, required)
     }
     return code
   }
@@ -294,12 +314,17 @@ async function checkTools(ctx: OrcaContext): Promise<DoctorCheckCode | undefined
   try {
     registration = await tool.transform((editor: any) => {
       sawEditor = true
-      for (const name of REQUIRED_TOOLS) {
-        let value = typeof editor?.get === "function" ? editor.get(name) : undefined
+      for (const required of REQUIRED_TOOLS) {
+        let value =
+          typeof editor?.get === "function" ? editor.get(required.name) : undefined
         if (!value && typeof editor?.list === "function") {
-          value = editor.list().find((entry: any) => entry?.name === name || entry?.id === name)
+          value = editor
+            .list()
+            .find(
+              (entry: any) => entry?.name === required.name || entry?.id === required.name,
+            )
         }
-        code = code ?? inspect(value)
+        code = code ?? inspect(value, required)
       }
     })
   } finally {

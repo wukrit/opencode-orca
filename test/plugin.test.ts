@@ -238,9 +238,15 @@ function createHarness(options: HarnessOptions = {}): Harness {
   const toolEditor = {
     list: () => [...tools.values()],
     get: (id: string) => tools.get(id),
-    namespace: () => {},
+    namespace: (_namespace: { name: string; description: string }) => {},
     add: (tool: any) => {
-      tools.set(tool.name, tool)
+      // The host keys a namespaced tool by its effective id.
+      const namespace = tool.options?.namespace
+      const name =
+        typeof namespace === "string"
+          ? `${namespace.replaceAll(".", "_")}_${String(tool.name).replace(/[^a-zA-Z0-9_-]/g, "_")}`
+          : tool.name
+      tools.set(name, { ...tool, name })
     },
     update: (id: string, update: (tool: any) => void) => {
       const tool = tools.get(id)
@@ -529,13 +535,21 @@ describe("plugin setup", () => {
     })
     expect(harness.skills[0]!.content).toContain("Orca")
 
-    expect([...harness.tools.keys()].sort()).toEqual(["orca_dispatch", "orca_verify"])
+    expect([...harness.tools.keys()].sort()).toEqual([
+      "orca_dispatch",
+      "orca_status",
+      "orca_verify",
+    ])
     for (const name of ["orca_dispatch", "orca_verify"]) {
       const tool = harness.tools.get(name)
       expect(tool).toBeDefined()
       expect(tool.options).toEqual({ codemode: false })
       expect(typeof tool.execute).toBe("function")
     }
+    const status = harness.tools.get("orca_status")
+    expect(status).toBeDefined()
+    expect(status.options).toEqual({ namespace: "orca", codemode: true })
+    expect(typeof status.execute).toBe("function")
 
     expect(harness.rpcRegistrations).toHaveLength(1)
     const registration = harness.rpcRegistrations[0]!
@@ -571,11 +585,12 @@ describe("plugin setup", () => {
       "skill",
       "tool",
       "tool",
+      "tool",
     ])
 
     // A second unload is a no-op rather than a second disposal.
     await cleanup()
-    expect(harness.disposals).toHaveLength(6)
+    expect(harness.disposals).toHaveLength(7)
   })
 
   test("releases earlier registrations when a later setup phase fails", async () => {
@@ -590,6 +605,7 @@ describe("plugin setup", () => {
         "agent",
         "agent",
         "skill",
+        "tool",
         "tool",
         "tool",
       ])
@@ -1276,7 +1292,7 @@ describe("diagnostics setup events", () => {
 
       const ok = exported.events.find((event: any) => event.event === "setup.ok")
       expect(ok?.outcome).toBe("ok")
-      expect(ok?.data).toEqual({ agents: 5, skills: 1, tools: 2 })
+      expect(ok?.data).toEqual({ agents: 5, skills: 1, tools: 3 })
       expect(JSON.stringify(exported)).not.toContain(process.cwd())
     } finally {
       await cleanup()

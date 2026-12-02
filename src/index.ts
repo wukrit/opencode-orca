@@ -8,6 +8,7 @@ import type { DiagnosticsExportFilter } from "./orca/diagnostics.ts"
 import { runDoctor } from "./orca/doctor.ts"
 import { StorageLedger } from "./orca/ledger.ts"
 import { registerDispatch } from "./orca/dispatch.ts"
+import { registerStatus } from "./orca/status.ts"
 import { registerVerify } from "./orca/verify.ts"
 import { displayTreeFingerprint, needsCurrentFingerprint } from "./orca/verify.ts"
 import { syncRunSummary, warmRunContext } from "./orca/summary.ts"
@@ -50,6 +51,7 @@ export default Plugin.define({
       phase = "tools"
       await registerDispatch(orca, store, options, registrations)
       await registerVerify(orca, store, options, registrations)
+      await registerStatus(orca, store, registrations)
 
       phase = "rpc"
       const rpc = await ctx.rpc.register(Orca, {
@@ -139,7 +141,7 @@ export default Plugin.define({
         event: "setup.ok",
         durationMs: Date.now() - startedAt,
         outcome: "ok",
-        data: { agents: registeredAgents, skills: 1, tools: 2 },
+        data: { agents: registeredAgents, skills: 1, tools: 3 },
       })
 
       return async () => {

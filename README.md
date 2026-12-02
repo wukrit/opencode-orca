@@ -24,6 +24,9 @@ has and has not been run.
 - `orca_verify` — run-scoped verification: requires VCS and baseline evidence, subtracts
   the baseline, attributes paths, runs acceptance checks, re-reads the tree after checks,
   fingerprints the verdict, and fails closed on incomplete evidence
+- Code Mode batched reads of existing run and child state through `orca_status`, discovered
+  with `search('orca_status')`; read-only, separate from the direct dispatch and verify tools,
+  and never a path to start or steer a worker
 - Durable ledger (`ctx.storage`) with stages, child index, root-scoped queues, and startup
   reconciliation; a new report or resume clears old verdicts
 - Ledger-level decision records and notification dedupe are implemented and tested, but no
@@ -48,8 +51,10 @@ has and has not been run.
   removed in full, so runs survive compaction without unbounded growth
 - Single `bun run check` gate covering typecheck, all tests, and the GUI bundle build
 
-Phase 3 (worktree isolation, budgets, Code Mode read-only fan-out, history) is deferred
-until real usage demonstrates a need.
+Phase 3 (worktree isolation, budgets, history) is deferred until real usage demonstrates a
+need. Code Mode batched reads of existing run and child state are routed through `orca_status`;
+starting any worker, read-only included, remains direct `orca_dispatch`, and the roster stays
+read-only restricted.
 
 Known limitations:
 
@@ -177,6 +182,15 @@ facts plus that lane's deliverable, sources, and acceptance, never a transcript.
 Children run in the background; reports arrive as native `<background-result>` messages.
 The Orca Run panel lists the session's subagents.
 
+Routing follows the evidence: check the existing conversation first rather than re-reading
+it. For combined reads of existing run or child state, use Code Mode: run
+`search('orca_status')`, then call the exact path and input it advertises; do not invent a
+namespace, syntax, or filter. Start every worker, including a read-only order, with direct
+`orca_dispatch`, and run checks with direct `orca_verify`. Decisions and resumes stay in the
+child's native session. Code Mode never starts, resumes, or steers a worker, never runs
+arbitrary scripts, and never reconfigures the host. The roster is unchanged:
+`orca-reviewer` and `orca-researcher` remain read-only.
+
 Run ids look like `run_94b9c47da398`.
 
 ## Decisions and worker models
@@ -277,15 +291,17 @@ token `code`:
 - `storage` — set, get, remove roundtrip
 - `storage_scan` — durable scan used by startup reconciliation
 - `agents` — `orca` and the four roster ids registered
-- `tools` — `orca_dispatch` and `orca_verify` present and `codemode: false`
+- `tools` — `orca_dispatch` and `orca_verify` present and `codemode: false`, and the
+  read-only `orca_status` present with Code Mode enabled
 - `skill` — the `orca` skill registered and readable
 - `vcs` — a provider and readable tree-fingerprint evidence
 - `worktree` — a coherent location, and a linked worktree listed in the project inventory
 
 Each check has a 2 s timeout and its own guard, so one failure does not hide the rest.
-Codes such as `agent_missing`, `tool_codemode_enabled`, `vcs_evidence_unavailable`,
-`worktree_not_listed`, and `timeout` name the failure without exposing paths, host values,
-prompts, or raw errors. A healthy report has `ok: true` with every check `ok`.
+Codes such as `agent_missing`, `tool_codemode_enabled`, `tool_codemode_disabled`,
+`vcs_evidence_unavailable`, `worktree_not_listed`, and `timeout` name the failure without
+exposing paths, host values, prompts, or raw errors. A healthy report has `ok: true` with
+every check `ok`.
 
 ## Develop
 
@@ -327,7 +343,12 @@ host and read the printed verdict. The results on the development host are recor
   `POST /api/rpc/orca/doctor?location[directory]=<scratch>` with `{ "input": {} }`,
   requires every doctor check and `ok: true`, then exports diagnostics and asserts
   `enabled`, `setup.start`/`setup.ok`, and the closed event/data allowlist (no prompts,
-  commands, paths, contents, raw session ids, or password).
+  commands, paths, contents, raw session ids, or password). Its `tools` check is real
+  discovery from the host's registered tool list and proves the boundary with no model
+  call: direct `orca_dispatch`/`orca_verify` and Code Mode-enabled `orca_status`. The
+  installed CLI exposes no public provider-free tool-execution route, so actually invoking
+  `orca_status` through Code Mode still needs a model turn; execution is covered by the
+  guardrails fixture instead.
 - `canonical` uses `opencode-go/deepseek-v4.1-flash` with agent `orca`. It performs the
   same no-model doctor check, creates an explicit root session, and spends **at most two
   provider-backed root prompts** in that session: one `orca_dispatch` of a single
@@ -375,8 +396,9 @@ been re-smoked there because the sign-off brief prohibited provider calls.
 - [x] Deterministic lifecycle, restart reconciliation, plugin setup, RPC, GUI controller,
       and view tests pass.
 - [x] Guardrails prove `orca_dispatch` and `orca_verify` remain registered `codemode: false`
-      and the roster stays read-only restricted. Code Mode read-only fan-out remains future,
-      separate work.
+      and the roster stays read-only restricted. Batched reads of existing run and child state
+      route through the separate `orca_status` Code Mode tool; spawning workers, read-only
+      included, stays direct and is never a Code Mode path.
 - [x] `doctor` reports 7/7 healthy on both the live candidate and an isolated no-provider
       host, including storage, agents, tools, skill, VCS, and worktree checks.
 - [x] An isolated diagnostics run recorded `setup.start` and `setup.ok` with `dropped: 0`.

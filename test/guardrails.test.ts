@@ -4,9 +4,10 @@
  * These tests register the production agents, skill and tools against a small fake
  * host. They pin three boundaries:
  *
- * 1. `orca_dispatch` and `orca_verify` stay direct-only (`options.codemode === false`).
- *    Future Code Mode read-only fan-out must be *separate* tools that reuse the
- *    ledger, report tracker and verify model; it must not flip `codemode` here.
+ * 1. `orca_dispatch` and `orca_verify` stay direct-only (`options.codemode === false`),
+ *    while the separate read-only `orca_status` is the one tool enabled in Code Mode.
+ *    Batched reads of existing run and child state go through status; it never starts
+ *    or steers a worker, and dispatch/verify must not be folded into it.
  * 2. Every `execute` guard rejects an agent other than `orca` (and a child session),
  *    before any run is created or modified.
  * 3. Reviewer and researcher get a deny-all baseline plus only read/search/web
@@ -28,6 +29,7 @@ import type { OrcaContext } from "../src/orca/context.ts"
 import { configureDiagnostics } from "../src/orca/diagnostics.ts"
 import { registerDispatch } from "../src/orca/dispatch.ts"
 import { StorageLedger } from "../src/orca/ledger.ts"
+import { registerStatus } from "../src/orca/status.ts"
 import { registerVerify } from "../src/orca/verify.ts"
 import type { OrcaOptions, StorageLike } from "../src/orca/types.ts"
 
@@ -177,9 +179,15 @@ function makeHarness(seed: Record<string, Partial<RegisteredAgent>> = {}): Harne
   const toolEditor = {
     list: () => [...tools.values()],
     get: (id: string) => tools.get(id),
-    namespace: () => {},
+    namespace: (_namespace: { name: string; description: string }) => {},
     add: (tool: RegisteredTool) => {
-      tools.set(tool.name, tool)
+      // Mirror the host's effective registry id for a namespaced tool.
+      const namespace = tool.options?.namespace
+      const name =
+        typeof namespace === "string"
+          ? `${namespace.replaceAll(".", "_")}_${tool.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`
+          : tool.name
+      tools.set(name, { ...tool, name })
     },
     update: (id: string, update: (tool: RegisteredTool) => void) => {
       const tool = tools.get(id)
@@ -255,6 +263,7 @@ async function registerAll(
   const store = new StorageLedger(harness.ctx.storage as unknown as StorageLike)
   await registerDispatch(harness.ctx, store, options)
   await registerVerify(harness.ctx, store, options)
+  await registerStatus(harness.ctx, store)
   return harness
 }
 
@@ -314,48 +323,88 @@ function assertRealAgentInfo(agent: RegisteredAgent): void {
   expect(decoded.permissions).toEqual(agent.permissions)
 }
 
-const ORCA_TOOLS = ["orca_dispatch", "orca_verify"]
+const ORCA_TOOLS = ["orca_dispatch", "orca_verify", "orca_status"]
+const DIRECT_TOOLS = ["orca_dispatch", "orca_verify"]
+const CODEMODE_TOOLS = ["orca_status"]
 const READ_ONLY_IDS = ["orca-reviewer", "orca-researcher"]
 const WRITER_IDS = ["orca-builder", "orca-general"]
 const SAFE_READ_ONLY_ACTIONS = ["glob", "grep", "read", "webfetch", "websearch"]
 const FORBIDDEN_ALLOW_ACTIONS = ["bash", "edit", "execute", "patch", "shell", "subagent", "write"]
+const NON_ORCA_AGENTS: unknown[] = [
+  "orca-builder",
+  "orca-general",
+  "orca-reviewer",
+  "orca-researcher",
+  "build",
+  "plan",
+  undefined,
+]
 
 describe("Code Mode tool boundary", () => {
-  test("registers only direct-only orca_dispatch and orca_verify", async () => {
+  test("registers direct dispatch and verify plus the enabled status read tool", async () => {
     const harness = await registerAll()
 
     expect([...harness.tools.keys()].sort()).toEqual([...ORCA_TOOLS].sort())
-    for (const name of ORCA_TOOLS) {
+    for (const name of DIRECT_TOOLS) {
       const tool = harness.tools.get(name)
       expect(tool).toBeDefined()
       expect(tool?.options).toEqual({ codemode: false })
       expect(tool?.options?.codemode).toBe(false)
     }
+    const status = harness.tools.get("orca_status")
+    expect(status).toBeDefined()
+    expect(status?.options).toEqual({ namespace: "orca", codemode: true })
+    expect(status?.options?.codemode).toBe(true)
   })
 
-  test("keeps future Code Mode read-only fan-out out of these tools", async () => {
-    // Contract: a Code Mode read-only fan-out tool, when it lands, is a separate
-    // registration that reuses the ledger/report/verify evidence model. It must not
-    // appear here by enabling Code Mode on dispatch or verify.
+  test("enables exactly the one read tool in Code Mode", async () => {
     const harness = await registerAll()
-    const codemodeTools = [...harness.tools.values()].filter(
-      (tool) => tool.options?.codemode !== false,
+    const codemodeTools = [...harness.tools.entries()]
+      .filter(([, tool]) => tool.options?.codemode !== false)
+      .map(([name]) => name)
+      .sort()
+
+    expect(codemodeTools).toEqual([...CODEMODE_TOOLS].sort())
+    for (const name of DIRECT_TOOLS) {
+      expect(codemodeTools).not.toContain(name)
+    }
+  })
+
+  test("status reads the current root only and never a child or another agent", async () => {
+    const harness = await registerAll()
+    const status = harness.tools.get("orca_status")
+    expect(status).toBeDefined()
+    if (!status) return
+
+    for (const agent of NON_ORCA_AGENTS) {
+      await expect(status.execute({}, execution(agent))).rejects.toThrow(
+        "orca_status is only available to the Orca agent.",
+      )
+    }
+
+    harness.session.parentID = "ses_parent"
+    await expect(status.execute({}, execution("orca"))).rejects.toThrow(
+      "orca_status is only available to the Orca agent.",
     )
-    expect(codemodeTools).toEqual([])
+    expect([...harness.storage.values.keys()]).toEqual([])
+  })
+
+  test("status returns the current root snapshot without writing", async () => {
+    const harness = await registerAll()
+    const status = harness.tools.get("orca_status")
+    expect(status).toBeDefined()
+    if (!status) return
+
+    const executed = (await status.execute({}, execution("orca"))) as any
+    const output = executed?.output ?? executed
+    expect(output.rootSessionID).toBe("ses_root")
+    expect(output.runs).toEqual([])
+    expect(output.summary.runsShown).toBe(0)
+    expect([...harness.storage.values.keys()]).toEqual([])
   })
 })
 
 describe("execute guards", () => {
-  const nonOrcaAgents: unknown[] = [
-    "orca-builder",
-    "orca-general",
-    "orca-reviewer",
-    "orca-researcher",
-    "build",
-    "plan",
-    undefined,
-  ]
-
   test("orca_dispatch rejects every non-Orca agent before creating a run", async () => {
     const harness = await registerAll()
     const tool = harness.tools.get("orca_dispatch")
@@ -365,7 +414,7 @@ describe("execute guards", () => {
     const input = {
       orders: [{ id: "W1", goal: "change a", files: ["a.ts"], prompt: "Change a." }],
     }
-    for (const agent of nonOrcaAgents) {
+    for (const agent of NON_ORCA_AGENTS) {
       await expect(tool.execute(input, execution(agent))).rejects.toThrow(
         "orca_dispatch is only available to the Orca agent.",
       )
@@ -379,7 +428,7 @@ describe("execute guards", () => {
     expect(tool).toBeDefined()
     if (!tool) return
 
-    for (const agent of nonOrcaAgents) {
+    for (const agent of NON_ORCA_AGENTS) {
       await expect(tool.execute({}, execution(agent))).rejects.toThrow(
         "orca_verify is only available to the Orca agent.",
       )
@@ -462,6 +511,8 @@ describe("read-only roster guardrails", () => {
       expect(allows.map((permission) => permission.action).sort()).toEqual(
         [...SAFE_READ_ONLY_ACTIONS].sort(),
       )
+      // Code Mode is reached through `execute`; a read-only worker never gets it.
+      expect(allows.map((permission) => permission.action)).not.toContain("execute")
       for (const permission of allows) {
         expect(permission.resource).toBe("*")
         expect(FORBIDDEN_ALLOW_ACTIONS).not.toContain(permission.action)

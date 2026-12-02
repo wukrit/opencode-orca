@@ -1,0 +1,746 @@
+/**
+ * `orca_status`: one compact, strictly read-only answer for the current root's
+ * existing runs.
+ *
+ * This is the Code Mode batched-read surface. It opens a bounded number of
+ * existing run bodies and returns only what the orchestrator needs to route:
+ * goals, stages, child bindings, actual session model/token evidence, and what
+ * needs attention. It never dispatches, resumes, verifies, hydrates, compacts,
+ * rebuilds a derived index, or calls a model, command or child tool.
+ *
+ * Verification is reported as recorded evidence, never as a current verdict:
+ * a read-only snapshot cannot re-read the tree, so a ledger stage of `verified`
+ * is rendered as returned work with a recorded verification. Raw prompts,
+ * reports, checks and check output never enter the result.
+ */
+
+import type { OrcaContext, OrcaRegistration } from "./context.ts"
+import type { Decision, Order, Run, Stage } from "./types.ts"
+import { STATUS_RUN_LIMIT } from "./ledger.ts"
+import type { StatusLedgerStore } from "./ledger.ts"
+
+export const STATUS_TOOL_NAME = "status"
+export const STATUS_TOOL_NAMESPACE = "orca"
+/** Effective registry id: namespace `orca` + tool `status`. */
+export const STATUS_EFFECTIVE_NAME = `${STATUS_TOOL_NAMESPACE}_${STATUS_TOOL_NAME}`
+/** Exact Code Mode path the host exposes for this tool. */
+export const STATUS_CODEMODE_PATH = `tools.${STATUS_TOOL_NAMESPACE}.${STATUS_TOOL_NAME}`
+export const STATUS_MAX_ORDERS_PER_RUN = 50
+export const STATUS_MAX_OPEN_DECISIONS = 10
+export const STATUS_MAX_GOAL_CHARS = 240
+export const STATUS_MAX_QUESTION_CHARS = 240
+export const STATUS_MAX_OPTION_CHARS = 160
+export const STATUS_MAX_OPTIONS = 8
+export const STATUS_MAX_MODEL_CHARS = 160
+
+const STATUS_DESCRIPTION = [
+  "Read compact state for existing Orca runs of the current root session: goals, stages,",
+  "child session ids, actual child-session model and token evidence, which orders need",
+  "intervention or a decision, and separately which work awaits or has recorded verification.",
+  "Code Mode tool `orca_status`; call it as `tools.orca.status({})`. `needsYou` counts",
+  "unique interventions as `ordersNeedingYou + standaloneDecisions`; do not add",
+  "`openDecisions` again. Verification counts are separate, and no stored success is presented",
+  "as a current verdict. Strictly read-only and bounded; it never dispatches, resumes, verifies,",
+  "hydrates, or claims a current verdict. Raw prompts and check output are never returned.",
+].join(" ")
+
+/**
+ * Intervention kinds. Routine verification is deliberately not here: a stored
+ * success is historical, and returned work awaiting a check is reported through
+ * `verification`, not as an intervention the user must answer.
+ */
+export type StatusNeed = "input" | "decision" | "review" | "agent" | "info" | "failure"
+
+export type StatusVerification = "recorded" | "pending"
+
+export type StatusStage =
+  | "queued"
+  | "running"
+  | "returned"
+  | "verifying"
+  | "failed"
+  | "needs-input"
+
+export interface StatusOrderView {
+  id: string
+  goal: string
+  stage: StatusStage
+  agent: string
+  childSessionID: string | null
+  model: string | null
+  /** Total child-session tokens; `null` means unknown, `0` is a real zero. */
+  tokens: number | null
+  /** An intervention, including a decision request; never routine verification. */
+  need: StatusNeed | null
+  /**
+   * `recorded`: stored evidence exists but is historical, not a current verdict.
+   * `pending`: returned work still awaiting a check.
+   */
+  verification: StatusVerification | null
+}
+
+export interface StatusDecisionView {
+  id: string
+  /** `ledger` is structured state; `report` is a needs-decision order report. */
+  source: "ledger" | "report"
+  /** The order that reported this decision, when the source is a report. */
+  orderID: string | null
+  question: string
+  options: string[]
+  recommendation: string | null
+}
+
+export interface StatusRunView {
+  id: string
+  active: boolean
+  updatedAt: number
+  /** Unique intervention units: order attention plus standalone decisions. */
+  needsYou: number
+  ordersNeedingYou: number
+  /** Open decisions beyond the needs-decision orders that already account for them. */
+  standaloneDecisions: number
+  awaitingVerification: number
+  recordedVerifications: number
+  ordersTotal: number
+  ordersShown: number
+  ordersTruncated: boolean
+  openDecisions: StatusDecisionView[]
+  decisionsTotal: number
+  decisionsTruncated: boolean
+  orders: StatusOrderView[]
+}
+
+export interface StatusTokens {
+  /** Orders with a reported total. */
+  known: number
+  /** Orders whose usage is unavailable. */
+  unknown: number
+  /** Sum over known orders; never zero-filled for unknown usage. */
+  total: number
+}
+
+export interface StatusSummary {
+  runsShown: number
+  runsIndexed: number
+  runsTruncated: boolean
+  ordersShown: number
+  ordersTotal: number
+  ordersTruncated: boolean
+  running: number
+  queued: number
+  /**
+   * Unique intervention units. `needsYou = ordersNeedingYou + standaloneDecisions`;
+   * do not add `openDecisions` on top, because a needs-decision order and its
+   * ledger decision are one unit.
+   */
+  needsYou: number
+  ordersNeedingYou: number
+  standaloneDecisions: number
+  awaitingVerification: number
+  recordedVerifications: number
+  openDecisions: number
+  decisionsTruncated: boolean
+  failed: number
+  unreadableRuns: number
+  textTruncated: boolean
+  partial: boolean
+  tokens: StatusTokens
+}
+
+export interface StatusBounds {
+  maxRuns: number
+  maxOrdersPerRun: number
+  maxOpenDecisionsPerRun: number
+  maxGoalChars: number
+  maxQuestionChars: number
+  maxOptionChars: number
+  maxModelChars: number
+}
+
+export interface StatusOutput {
+  rootSessionID: string
+  runs: StatusRunView[]
+  summary: StatusSummary
+  bounds: StatusBounds
+}
+
+interface TextFlags {
+  truncated: boolean
+}
+
+/**
+ * Validate the tool input. The current root session comes only from the tool
+ * context, so any caller-supplied field (especially a root id) is rejected.
+ */
+export function validateStatusInput(raw: unknown): void {
+  if (raw === undefined || raw === null) return
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("orca_status takes no input; call tools.orca.status({}).")
+  }
+  const keys = Object.keys(raw as Record<string, unknown>)
+  if (keys.length === 0) return
+  const shown = keys
+    .slice(0, 4)
+    .map((key) => JSON.stringify(key.length > 48 ? `${key.slice(0, 48)}…` : key))
+    .join(", ")
+  throw new Error(
+    `orca_status takes no input; the current root session is implicit. Unexpected: ${shown}.`,
+  )
+}
+
+function clip(value: unknown, max: number, flags: TextFlags): string {
+  if (typeof value !== "string") return ""
+  const clean = value.trim().replace(/\s+/g, " ")
+  if (clean.length <= max) return clean
+  flags.truncated = true
+  return `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`
+}
+
+function reportedTokens(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function reportedModel(value: unknown, flags: TextFlags): string | null {
+  if (typeof value !== "string" || value.trim().length === 0) return null
+  return clip(value, STATUS_MAX_MODEL_CHARS, flags)
+}
+
+/**
+ * A read-only stage: `verified` is historical evidence, not a current verdict,
+ * so it is shown as returned work. The verification field carries the fact that
+ * a result was recorded without asserting it still holds.
+ */
+function statusStage(stage: Stage): StatusStage {
+  return stage === "verified" ? "returned" : stage
+}
+
+function orderNeed(order: Order): StatusNeed | null {
+  if (order.stage === "needs-input") {
+    switch (order.report?.status) {
+      case "needs-decision":
+        return "decision"
+      case "needs-review":
+        return "review"
+      case "needs-agent":
+        return "agent"
+      case "needs-info":
+        return "info"
+      default:
+        return "input"
+    }
+  }
+  if (order.stage === "failed") return "failure"
+  // Returned/verified work is a verification concern, not an intervention.
+  return null
+}
+
+function orderVerification(order: Order): StatusVerification | null {
+  // Any stored verify result is historical. The stage decides whether the
+  // work is recorded or still awaiting a check; a stored success is never
+  // presented as current proof.
+  if (order.verify !== undefined) return "recorded"
+  if (
+    order.stage === "returned" ||
+    order.stage === "verifying" ||
+    order.stage === "verified"
+  ) {
+    return "pending"
+  }
+  return null
+}
+
+function orderUrgency(order: Order): number {
+  if (orderNeed(order) !== null) return 0
+  if (orderVerification(order) === "pending") return 1
+  if (order.stage === "running") return 2
+  if (order.stage === "queued") return 3
+  if (order.stage === "verifying") return 4
+  return 5
+}
+
+function newestFirst(left: StatusRunView, right: StatusRunView): number {
+  return right.updatedAt - left.updatedAt || left.id.localeCompare(right.id)
+}
+
+/**
+ * Visible open decisions for one run.
+ *
+ * Structured ledger decisions win when present. When they are absent (the
+ * current production path for a child's needs-decision report), each
+ * needs-decision order report contributes its own decision surface so the
+ * question is still visible. Counting is explicit: `standaloneDecisions` is the
+ * number beyond the needs-decision orders already counted by
+ * `ordersNeedingYou`, so `needsYou` never double-counts the same unit.
+ */
+function decisionViews(run: Run, flags: TextFlags): {
+  views: StatusDecisionView[]
+  total: number
+  truncated: boolean
+  standalone: number
+} {
+  const time = (decision: Decision): number =>
+    Number.isFinite(decision.at) ? decision.at : 0
+  const ledgerOpen = (run.decisions ?? [])
+    .filter((decision) => decision.status === "open")
+    .sort((left, right) => time(right) - time(left) || left.id.localeCompare(right.id))
+  const decisionOrders = run.orders.filter((order) => orderNeed(order) === "decision")
+
+  if (ledgerOpen.length > 0) {
+    const selected = ledgerOpen.slice(0, STATUS_MAX_OPEN_DECISIONS)
+    return {
+      views: selected.map((decision) => ({
+        id: decision.id,
+        source: "ledger" as const,
+        orderID: null,
+        question: clip(decision.question, STATUS_MAX_QUESTION_CHARS, flags),
+        options: (Array.isArray(decision.options) ? decision.options : [])
+          .slice(0, STATUS_MAX_OPTIONS)
+          .map((option) => clip(option, STATUS_MAX_OPTION_CHARS, flags)),
+        recommendation:
+          decision.recommendation === undefined
+            ? null
+            : clip(decision.recommendation, STATUS_MAX_OPTION_CHARS, flags),
+      })),
+      total: ledgerOpen.length,
+      truncated: ledgerOpen.length > selected.length,
+      // A needs-decision order and a ledger decision are one intervention unit
+      // when the run has both; only decisions beyond the order count add.
+      standalone: Math.max(0, ledgerOpen.length - decisionOrders.length),
+    }
+  }
+
+  const selected = decisionOrders.slice(0, STATUS_MAX_OPEN_DECISIONS)
+  return {
+    views: selected.map((order) => {
+      const decision = order.report?.decision
+      return {
+        id: `report:${order.id}`,
+        source: "report" as const,
+        orderID: order.id,
+        question: clip(decision?.question, STATUS_MAX_QUESTION_CHARS, flags),
+        options: (Array.isArray(decision?.options) ? decision.options : [])
+          .slice(0, STATUS_MAX_OPTIONS)
+          .map((option) => clip(option, STATUS_MAX_OPTION_CHARS, flags)),
+        recommendation:
+          decision?.recommendation === undefined
+            ? null
+            : clip(decision.recommendation, STATUS_MAX_OPTION_CHARS, flags),
+      }
+    }),
+    total: decisionOrders.length,
+    truncated: decisionOrders.length > selected.length,
+    // Every report decision corresponds to a needs-decision order already in
+    // `ordersNeedingYou`, so none is standalone.
+    standalone: 0,
+  }
+}
+
+function orderView(order: Order, flags: TextFlags): StatusOrderView {
+  return {
+    id: order.id,
+    goal: clip(order.goal, STATUS_MAX_GOAL_CHARS, flags),
+    stage: statusStage(order.stage),
+    agent: typeof order.agent === "string" ? order.agent : "",
+    childSessionID:
+      typeof order.childSessionID === "string" && order.childSessionID.length > 0
+        ? order.childSessionID
+        : null,
+    model: reportedModel(order.sessionModel, flags),
+    tokens: reportedTokens(order.tokens),
+    need: orderNeed(order),
+    verification: orderVerification(order),
+  }
+}
+
+/** Keep urgent work visible when one run has more orders than the bound. */
+function selectOrders(run: Run): Order[] {
+  const ranked = run.orders.map((order, index) => ({ order, index, urgency: orderUrgency(order) }))
+  ranked.sort((left, right) => left.urgency - right.urgency || left.index - right.index)
+  return ranked
+    .slice(0, STATUS_MAX_ORDERS_PER_RUN)
+    .sort((left, right) => left.index - right.index)
+    .map((entry) => entry.order)
+}
+
+function runView(run: Run, activeID: string | undefined, flags: TextFlags): StatusRunView {
+  const decisions = decisionViews(run, flags)
+  const shown = selectOrders(run)
+  const ordersNeedingYou = run.orders.filter((order) => orderNeed(order) !== null).length
+  const verification = run.orders.map(orderVerification)
+  return {
+    id: run.id,
+    active: run.id === activeID,
+    updatedAt: run.updatedAt,
+    needsYou: ordersNeedingYou + decisions.standalone,
+    ordersNeedingYou,
+    standaloneDecisions: decisions.standalone,
+    awaitingVerification: verification.filter((value) => value === "pending").length,
+    recordedVerifications: verification.filter((value) => value === "recorded").length,
+    ordersTotal: run.orders.length,
+    ordersShown: shown.length,
+    ordersTruncated: run.orders.length > shown.length,
+    openDecisions: decisions.views,
+    decisionsTotal: decisions.total,
+    decisionsTruncated: decisions.truncated,
+    orders: shown.map((order) => orderView(order, flags)),
+  }
+}
+
+/**
+ * Build the public result from an already-read, root-scoped snapshot. Pure, so
+ * tests can exercise bounds and unknown-vs-zero usage without a host.
+ */
+export function buildStatusOutput(
+  rootSessionID: string,
+  snapshot: {
+    runs: readonly Run[]
+    indexedRuns: number
+    truncated: boolean
+    unreadable: number
+    activeID?: string
+  },
+): StatusOutput {
+  const flags: TextFlags = { truncated: false }
+  const byRunID = new Map(snapshot.runs.map((run) => [run.id, run] as const))
+  const runs = snapshot.runs
+    .map((run) => runView(run, snapshot.activeID, flags))
+    .sort((left, right) => {
+      // The view is already filtered to this root by the ledger read; urgency
+      // here is presentation only. Open decisions lead, then interventions,
+      // then routine verification, then in-flight work.
+      const urgency = (view: StatusRunView): number => {
+        if (view.decisionsTotal > 0) return 0
+        if (view.ordersNeedingYou > 0) return 1
+        if (view.awaitingVerification > 0) return 2
+        const run = byRunID.get(view.id)
+        if (run?.orders.some((order) => order.stage === "running")) return 3
+        if (run?.orders.some((order) => order.stage === "queued")) return 4
+        return 5
+      }
+      return urgency(left) - urgency(right) || newestFirst(left, right)
+    })
+
+  let running = 0
+  let queued = 0
+  let failed = 0
+  let ordersNeedingYou = 0
+  let standaloneDecisions = 0
+  let awaitingVerification = 0
+  let recordedVerifications = 0
+  let openDecisions = 0
+  let ordersTotal = 0
+  let ordersShown = 0
+  let decisionsTruncated = false
+  let tokensKnown = 0
+  let tokensUnknown = 0
+  let tokensTotal = 0
+
+  for (const run of snapshot.runs) {
+    ordersTotal += run.orders.length
+    for (const order of run.orders) {
+      if (order.stage === "running") running += 1
+      if (order.stage === "queued") queued += 1
+      if (order.stage === "failed") failed += 1
+      if (orderNeed(order) !== null) ordersNeedingYou += 1
+      const verification = orderVerification(order)
+      if (verification === "pending") awaitingVerification += 1
+      if (verification === "recorded") recordedVerifications += 1
+      const tokens = reportedTokens(order.tokens)
+      if (tokens === null) {
+        tokensUnknown += 1
+      } else {
+        tokensKnown += 1
+        tokensTotal += tokens
+      }
+    }
+    const decisions = decisionViews(run, flags)
+    openDecisions += decisions.total
+    standaloneDecisions += decisions.standalone
+    if (decisions.truncated) decisionsTruncated = true
+  }
+  for (const run of runs) {
+    ordersShown += run.ordersShown
+    if (run.decisionsTruncated) decisionsTruncated = true
+  }
+
+  const needsYou = ordersNeedingYou + standaloneDecisions
+  const ordersTruncated = ordersTotal > ordersShown
+  const partial =
+    snapshot.truncated ||
+    snapshot.unreadable > 0 ||
+    ordersTruncated ||
+    decisionsTruncated ||
+    flags.truncated
+
+  return {
+    rootSessionID,
+    runs,
+    summary: {
+      runsShown: runs.length,
+      runsIndexed: snapshot.indexedRuns,
+      runsTruncated: snapshot.truncated,
+      ordersShown,
+      ordersTotal,
+      ordersTruncated,
+      running,
+      queued,
+      needsYou,
+      ordersNeedingYou,
+      standaloneDecisions,
+      awaitingVerification,
+      recordedVerifications,
+      openDecisions,
+      decisionsTruncated,
+      failed,
+      unreadableRuns: snapshot.unreadable,
+      textTruncated: flags.truncated,
+      partial,
+      tokens: {
+        known: tokensKnown,
+        unknown: tokensUnknown,
+        total: tokensTotal,
+      },
+    },
+    bounds: {
+      maxRuns: STATUS_RUN_LIMIT,
+      maxOrdersPerRun: STATUS_MAX_ORDERS_PER_RUN,
+      maxOpenDecisionsPerRun: STATUS_MAX_OPEN_DECISIONS,
+      maxGoalChars: STATUS_MAX_GOAL_CHARS,
+      maxQuestionChars: STATUS_MAX_QUESTION_CHARS,
+      maxOptionChars: STATUS_MAX_OPTION_CHARS,
+      maxModelChars: STATUS_MAX_MODEL_CHARS,
+    },
+  }
+}
+
+const nullableString = { type: ["string", "null"] } as const
+const nullableNumber = { type: ["number", "null"] } as const
+
+const statusInputSchema = {
+  type: "object",
+  properties: {},
+  additionalProperties: false,
+} as const
+
+const statusOrderSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    goal: { type: "string" },
+    stage: {
+      type: "string",
+      enum: ["queued", "running", "returned", "verifying", "failed", "needs-input"],
+    },
+    agent: { type: "string" },
+    childSessionID: nullableString,
+    model: nullableString,
+    tokens: nullableNumber,
+    need: {
+      type: ["string", "null"],
+      enum: ["input", "decision", "review", "agent", "info", "failure", null],
+    },
+    verification: {
+      type: ["string", "null"],
+      enum: ["recorded", "pending", null],
+    },
+  },
+  required: [
+    "id",
+    "goal",
+    "stage",
+    "agent",
+    "childSessionID",
+    "model",
+    "tokens",
+    "need",
+    "verification",
+  ],
+  additionalProperties: false,
+} as const
+
+const statusDecisionSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    source: { type: "string", enum: ["ledger", "report"] },
+    orderID: nullableString,
+    question: { type: "string" },
+    options: { type: "array", items: { type: "string" } },
+    recommendation: nullableString,
+  },
+  required: ["id", "source", "orderID", "question", "options", "recommendation"],
+  additionalProperties: false,
+} as const
+
+const statusRunSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    active: { type: "boolean" },
+    updatedAt: { type: "number" },
+    needsYou: { type: "number" },
+    ordersNeedingYou: { type: "number" },
+    standaloneDecisions: { type: "number" },
+    awaitingVerification: { type: "number" },
+    recordedVerifications: { type: "number" },
+    ordersTotal: { type: "number" },
+    ordersShown: { type: "number" },
+    ordersTruncated: { type: "boolean" },
+    openDecisions: { type: "array", items: statusDecisionSchema },
+    decisionsTotal: { type: "number" },
+    decisionsTruncated: { type: "boolean" },
+    orders: { type: "array", items: statusOrderSchema },
+  },
+  required: [
+    "id",
+    "active",
+    "updatedAt",
+    "needsYou",
+    "ordersNeedingYou",
+    "standaloneDecisions",
+    "awaitingVerification",
+    "recordedVerifications",
+    "ordersTotal",
+    "ordersShown",
+    "ordersTruncated",
+    "openDecisions",
+    "decisionsTotal",
+    "decisionsTruncated",
+    "orders",
+  ],
+  additionalProperties: false,
+} as const
+
+const statusOutputSchema = {
+  type: "object",
+  properties: {
+    rootSessionID: { type: "string" },
+    runs: { type: "array", items: statusRunSchema },
+    summary: {
+      type: "object",
+      properties: {
+        runsShown: { type: "number" },
+        runsIndexed: { type: "number" },
+        runsTruncated: { type: "boolean" },
+        ordersShown: { type: "number" },
+        ordersTotal: { type: "number" },
+        ordersTruncated: { type: "boolean" },
+        running: { type: "number" },
+        queued: { type: "number" },
+        needsYou: { type: "number" },
+        ordersNeedingYou: { type: "number" },
+        standaloneDecisions: { type: "number" },
+        awaitingVerification: { type: "number" },
+        recordedVerifications: { type: "number" },
+        openDecisions: { type: "number" },
+        decisionsTruncated: { type: "boolean" },
+        failed: { type: "number" },
+        unreadableRuns: { type: "number" },
+        textTruncated: { type: "boolean" },
+        partial: { type: "boolean" },
+        tokens: {
+          type: "object",
+          properties: {
+            known: { type: "number" },
+            unknown: { type: "number" },
+            total: { type: "number" },
+          },
+          required: ["known", "unknown", "total"],
+          additionalProperties: false,
+        },
+      },
+      required: [
+        "runsShown",
+        "runsIndexed",
+        "runsTruncated",
+        "ordersShown",
+        "ordersTotal",
+        "ordersTruncated",
+        "running",
+        "queued",
+        "needsYou",
+        "ordersNeedingYou",
+        "standaloneDecisions",
+        "awaitingVerification",
+        "recordedVerifications",
+        "openDecisions",
+        "decisionsTruncated",
+        "failed",
+        "unreadableRuns",
+        "textTruncated",
+        "partial",
+        "tokens",
+      ],
+      additionalProperties: false,
+    },
+    bounds: {
+      type: "object",
+      properties: {
+        maxRuns: { type: "number" },
+        maxOrdersPerRun: { type: "number" },
+        maxOpenDecisionsPerRun: { type: "number" },
+        maxGoalChars: { type: "number" },
+        maxQuestionChars: { type: "number" },
+        maxOptionChars: { type: "number" },
+        maxModelChars: { type: "number" },
+      },
+      required: [
+        "maxRuns",
+        "maxOrdersPerRun",
+        "maxOpenDecisionsPerRun",
+        "maxGoalChars",
+        "maxQuestionChars",
+        "maxOptionChars",
+        "maxModelChars",
+      ],
+      additionalProperties: false,
+    },
+  },
+  required: ["rootSessionID", "runs", "summary", "bounds"],
+  additionalProperties: false,
+} as const
+
+/**
+ * Register the single read-only Code Mode tool. Namespace `orca` + name
+ * `status` produces the effective registry id `orca_status`, discovered in Code
+ * Mode as `tools.orca.status`.
+ */
+export async function registerStatus(
+  ctx: OrcaContext,
+  store: StatusLedgerStore,
+  registrations: OrcaRegistration[] = [],
+): Promise<void> {
+  const registration = await ctx.tool.transform((editor) => {
+    editor.namespace({
+      name: STATUS_TOOL_NAMESPACE,
+      description: "Orca run status: existing runs, attention, child usage",
+    })
+    editor.add({
+      name: STATUS_TOOL_NAME,
+      description: STATUS_DESCRIPTION,
+      input: statusInputSchema as any,
+      output: statusOutputSchema as any,
+      options: {
+        namespace: STATUS_TOOL_NAMESPACE,
+        codemode: true,
+      },
+      execute: async (raw, context) => {
+        validateStatusInput(raw)
+        if (String(context.agent) !== "orca") {
+          throw new Error("orca_status is only available to the Orca agent.")
+        }
+
+        // The root is never supplied by the caller. A child session is rejected
+        // before any ledger read so status cannot become a cross-run probe.
+        const session = await ctx.session.get({ sessionID: context.sessionID })
+        if (session?.parentID) {
+          throw new Error("orca_status is only available to the Orca agent.")
+        }
+
+        const snapshot = await store.listForStatus(context.sessionID, STATUS_RUN_LIMIT)
+        return { output: buildStatusOutput(context.sessionID, snapshot) }
+      },
+    })
+  })
+  registrations.push(registration)
+}

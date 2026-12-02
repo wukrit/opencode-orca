@@ -151,6 +151,36 @@ export interface PanelLedgerStore extends LedgerStore {
   listForPanel(rootSessionID: string): Promise<Run[]>
 }
 
+/** Most run bodies one `orca_status` read may open. */
+export const STATUS_RUN_LIMIT = 20
+
+/**
+ * The bounded, read-only snapshot `orca_status` renders.
+ *
+ * `runs` contains at most the limit; `indexedRuns` is the exact root-index
+ * length, so a caller can say "showing N of M" without reading the omitted
+ * bodies. `truncated` is true when the candidate set (active, open metadata,
+ * indexed runs) was larger than that slice. `unreadable` counts candidates that
+ * were selected but were missing, malformed, or owned by another root; those
+ * are never returned as this root's work.
+ */
+export interface StatusLedgerSnapshot {
+  runs: Run[]
+  indexedRuns: number
+  truncated: boolean
+  unreadable: number
+  activeID?: string
+}
+
+/**
+ * Read-only status access. Kept separate from `LedgerStore` so write-only
+ * callers and tests do not have to implement a panel/status read they never
+ * use. Implementations must not rebuild or write derived indexes.
+ */
+export interface StatusLedgerStore extends LedgerStore {
+  listForStatus(rootSessionID: string, limit?: number): Promise<StatusLedgerSnapshot>
+}
+
 export class StorageLedger implements PanelLedgerStore {
   private readonly storage: StorageLike
   private readonly onChange?: (run: Run) => void
@@ -325,6 +355,70 @@ export class StorageLedger implements PanelLedgerStore {
     }
 
     return selectPanelRuns(runs, snapshot.activeID)
+  }
+
+  /**
+   * A strictly read-only, bounded snapshot for `orca_status`.
+   *
+   * The read never rebuilds the panel index and never writes any key. It reads
+   * the root index and active pointer, then uses existing panel metadata (when
+   * present and valid) only to prefer open runs inside the indexed set. That
+   * keeps legacy roots working: without metadata, the newest indexed runs plus
+   * the active run are the bounded fallback. At most `limit` run bodies are
+   * opened, and every body is checked against the requested root before it can
+   * enter the result, so a corrupt index or active pointer cannot expose
+   * another session's run.
+   */
+  async listForStatus(rootSessionID: string, limit = STATUS_RUN_LIMIT): Promise<StatusLedgerSnapshot> {
+    const bounded = Math.max(
+      1,
+      Math.min(STATUS_RUN_LIMIT, Number.isFinite(limit) ? Math.floor(limit) : STATUS_RUN_LIMIT),
+    )
+    const ids = await this.readIndex(rootSessionID)
+    const activeID = await this.readActiveID(rootSessionID)
+    // Read-only: an invalid or legacy value is simply ignored, never rebuilt.
+    const panel = await this.readPanelIndex(rootSessionID)
+
+    const candidates: string[] = []
+    const seen = new Set<string>()
+    const add = (id: string | undefined): void => {
+      if (id === undefined || id.length === 0 || seen.has(id)) return
+      seen.add(id)
+      candidates.push(id)
+    }
+
+    // The active run is the current panel selection and stays visible even when
+    // it is older than the bounded newest slice.
+    add(activeID)
+    if (panel) {
+      const indexed = new Set(ids)
+      for (const entry of panel.entries) {
+        // A stale metadata id that is no longer indexed must not be opened.
+        if (entry.open && indexed.has(entry.id)) add(entry.id)
+      }
+    }
+    for (const id of ids) add(id)
+
+    const truncated = candidates.length > bounded
+    const runs: Run[] = []
+    let unreadable = 0
+    for (const id of candidates.slice(0, bounded)) {
+      const run = await this.get(id)
+      if (!run || run.rootSessionID !== rootSessionID) {
+        // Missing, malformed, or foreign: count it, never return it.
+        unreadable += 1
+        continue
+      }
+      runs.push(run)
+    }
+
+    return {
+      runs,
+      indexedRuns: ids.length,
+      truncated,
+      unreadable,
+      ...(activeID !== undefined ? { activeID } : {}),
+    }
   }
 
   /** Read the derived panel metadata; an invalid or legacy value is ignored. */

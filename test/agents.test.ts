@@ -595,6 +595,25 @@ describe("parallel dispatch doctrine", () => {
     })
   }
 
+  test("routes batched reads through Code Mode and keeps spawning workers direct", async () => {
+    const { selected, skill } = await loadDoctrine()
+    for (const text of [selected, skill]) {
+      expect(text).toContain("existing conversation evidence")
+      expect(text).toContain("orca_status")
+      expect(text).toContain("search(")
+      expect(text).toContain("exact")
+      expect(text).toContain("invent a")
+      expect(text).toContain("namespace, syntax, or filter")
+      expect(text).toContain("even a read-only order")
+      expect(text).toContain("orca_dispatch")
+      expect(text).toContain("orca_verify")
+    }
+    // The skill names the native resume path and the unchanged read-only roster.
+    expect(skill).toContain("subagent({ sessionID })")
+    expect(skill).toContain("remain read-only")
+    expect(skill).toContain("arbitrary scripts")
+  })
+
   test("retires the old substantial-only default everywhere it was stated", async () => {
     const { selected, skill } = await loadDoctrine()
     expect(selected).not.toContain("parallelize only independent substantial pieces")

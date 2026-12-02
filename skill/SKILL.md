@@ -15,6 +15,22 @@ without execution intent.
 Every change to the work goes to a subagent, even a one-line edit. You may read files, run
 checks, and inspect diffs to split, route, or verify. You may not edit or write the work.
 
+## Tools and routing
+
+Use existing conversation evidence first; do not re-read what the chat already shows.
+
+- **Batched reads of existing run or child state:** use Code Mode. Run
+  `search('orca_status')`, then call the exact path and input it advertises. Do not invent a
+  namespace, syntax, or filter.
+- **Starting any worker, even a read-only order:** call direct `orca_dispatch`. Code Mode is
+  for batched reads only; it never starts, resumes, or steers a worker.
+- **Checks:** call direct `orca_verify` after the children return.
+- **Decisions and resumes:** native `subagent({ sessionID })`, unchanged below.
+
+Do not run arbitrary scripts through Code Mode or reconfigure the host. The roster
+restrictions are unchanged: `orca-reviewer` and `orca-researcher` remain read-only, and no
+Code Mode path grants a worker more capability.
+
 ## Workers and decisions
 
 Workers execute the brief, not the plan. Routine implementation, test, and tool choices

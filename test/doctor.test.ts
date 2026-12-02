@@ -26,11 +26,11 @@ function makeHarness(options: HarnessOptions = {}) {
   const agentEntries = options.agents ?? ROSTER.map((id) => ({ id, name: id }))
   const toolEntries =
     options.tools ??
-    ["orca_dispatch", "orca_verify"].map((name) => ({
-      id: name,
-      name,
-      options: { codemode: false },
-    }))
+    [
+      { name: "orca_dispatch", options: { codemode: false } },
+      { name: "orca_verify", options: { codemode: false } },
+      { name: "orca_status", options: { codemode: true } },
+    ].map((entry) => ({ id: entry.name, ...entry }))
   const skillEntries =
     options.skills ?? [{ id: "orca", name: "Orca", content: "# Orca\n\nUse Orca.\n" }]
 
@@ -201,6 +201,88 @@ describe("doctor", () => {
     expect(report.ok).toBe(true)
     expect(harness.registrations).toEqual(["agent", "tool", "skill"])
     expect(harness.disposals).toEqual(["agent", "tool", "skill"])
+  })
+})
+
+describe("doctor tool Code Mode contract", () => {
+  const tool = (name: string, codemode: unknown) => ({
+    id: name,
+    name,
+    options: { codemode },
+  })
+
+  test("accepts exactly status in Code Mode and dispatch and verify direct", async () => {
+    const harness = makeHarness({
+      tools: [
+        tool("orca_dispatch", false),
+        tool("orca_verify", false),
+        tool("orca_status", true),
+      ],
+    })
+    const report = await runDoctor(harness.ctx)
+
+    expect(report.ok).toBe(true)
+    expect(check(report, "tools")).toEqual({ name: "tools", ok: true })
+  })
+
+  test("accepts a status Code Mode object, which the host treats as enabled", async () => {
+    const harness = makeHarness({
+      tools: [
+        tool("orca_dispatch", false),
+        tool("orca_verify", false),
+        tool("orca_status", { pinned: true }),
+      ],
+    })
+    const report = await runDoctor(harness.ctx)
+
+    expect(check(report, "tools")).toEqual({ name: "tools", ok: true })
+  })
+
+  test("reports tool_missing when the status read tool is absent", async () => {
+    const harness = makeHarness({
+      tools: [tool("orca_dispatch", false), tool("orca_verify", false)],
+    })
+    const report = await runDoctor(harness.ctx)
+
+    expect(report.ok).toBe(false)
+    expect(check(report, "tools")).toEqual({ name: "tools", ok: false, code: "tool_missing" })
+  })
+
+  test("reports tool_codemode_disabled when status is not enabled in Code Mode", async () => {
+    const harness = makeHarness({
+      tools: [
+        tool("orca_dispatch", false),
+        tool("orca_verify", false),
+        tool("orca_status", false),
+      ],
+    })
+    const report = await runDoctor(harness.ctx)
+
+    expect(report.ok).toBe(false)
+    expect(check(report, "tools")).toEqual({
+      name: "tools",
+      ok: false,
+      code: "tool_codemode_disabled",
+    })
+  })
+
+  test("reports tool_codemode_enabled when dispatch or verify leaves direct mode", async () => {
+    for (const enabled of ["orca_dispatch", "orca_verify"]) {
+      const harness = makeHarness({
+        tools: [
+          tool("orca_dispatch", enabled === "orca_dispatch"),
+          tool("orca_verify", enabled === "orca_verify"),
+          tool("orca_status", true),
+        ],
+      })
+      const report = await runDoctor(harness.ctx)
+
+      expect(check(report, "tools")).toEqual({
+        name: "tools",
+        ok: false,
+        code: "tool_codemode_enabled",
+      })
+    }
   })
 })
 

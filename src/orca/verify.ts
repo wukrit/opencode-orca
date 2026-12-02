@@ -876,8 +876,9 @@ async function persistVerdicts(
  * Register the `orca_verify` tool as direct-only (`codemode: false`). Verification reads
  * and writes durable evidence, so it must never run as an inline Code Mode side effect.
  *
- * Code Mode boundary: future read-only fan-out must be separate tools that reuse this
- * verify model; enabling Code Mode here would let a single script bypass run-scoped proof.
+ * Code Mode boundary: batched reads of existing run and child state belong to the separate
+ * `orca_status` tool; enabling Code Mode here would let a single script bypass run-scoped
+ * proof or steer a worker.
  */
 export async function registerVerify(
   ctx: OrcaContext,

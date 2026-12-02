@@ -104,7 +104,7 @@ describe("host smoke pure helpers", () => {
   test("accepts the closed diagnostics allowlist and setup events", () => {
     const exported = diagnostics([
       event({ event: "setup.start" }),
-      event({ event: "setup.ok", data: { agents: 5, skills: 1, tools: 2 } }),
+      event({ event: "setup.ok", data: { agents: 5, skills: 1, tools: 3 } }),
     ])
     const checked = assertDiagnosticsEnvelope(exported, ["/tmp/opencode/scratch"])
     expect(checked.enabled).toBe(true)
