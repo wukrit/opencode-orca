@@ -76,6 +76,33 @@ describe("toView verification staleness", () => {
   })
 })
 
+describe("toView model and usage", () => {
+  test("uses the child's actual model, never the requested model as a substitute", () => {
+    const run = verifiedRun("old")
+    run.orders[0]!.model = "requested/model#high"
+
+    const requestedOnly = toView(run, "old")
+    expect("model" in requestedOnly.orders[0]!).toBe(false)
+
+    run.orders[0]!.sessionModel = "actual/model#low"
+    const actual = toView(run, "old")
+    expect(actual.orders[0]!.model).toBe("actual/model#low")
+  })
+
+  test("keeps a real zero total and omits unavailable or invalid usage", () => {
+    const run = verifiedRun("old")
+    run.orders[0]!.tokens = 0
+
+    expect(toView(run, "old").orders[0]!.tokens).toBe(0)
+
+    run.orders[0]!.tokens = Number.NaN
+    expect("tokens" in toView(run, "old").orders[0]!).toBe(false)
+
+    delete run.orders[0]!.tokens
+    expect("tokens" in toView(run, "old").orders[0]!).toBe(false)
+  })
+})
+
 describe("toView optional fields", () => {
   test("omits every absent optional order and decision field", () => {
     const run: Run = {

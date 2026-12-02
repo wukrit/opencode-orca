@@ -754,6 +754,23 @@ function sameOrderContent(left: unknown, right: unknown): boolean {
   )
 }
 
+/**
+ * Fields that only describe display metadata, not the work a verdict was
+ * computed from. A live usage/model refresh may land between the verification
+ * snapshot and its guarded write; that must not discard a real proof.
+ */
+function verdictSnapshot(order: Order): Record<string, unknown> {
+  const copy = { ...(order as unknown as Record<string, unknown>) }
+  delete copy.tokens
+  delete copy.sessionModel
+  return copy
+}
+
+/** Compare everything that defines the work, ignoring display-only metrics. */
+function sameOrderForVerdict(left: Order, right: Order): boolean {
+  return sameOrderContent(verdictSnapshot(left), verdictSnapshot(right))
+}
+
 const CHANGED_DURING_VERIFICATION = "order changed during verification"
 const RUN_GONE_DURING_VERIFICATION = "run is no longer available"
 
@@ -825,7 +842,7 @@ async function persistVerdicts(
       // The guard is inside the serialized write. A report, resume or
       // rebinding that landed after the snapshot was taken must not be
       // overwritten by a verdict computed from older state.
-      if (!order || !before || !sameOrderContent(order, before)) {
+      if (!order || !before || !sameOrderForVerdict(order, before)) {
         skipped.add(orderID)
         continue
       }

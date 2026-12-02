@@ -159,7 +159,12 @@ describe("registerAgents", () => {
       expect(instructions.selected).toContain("You are the Orca agent.")
       expect(instructions.selected).toContain("orca_dispatch")
       expect(instructions.selected).toContain("orca_verify")
-      expect(instructions.selected).toContain("one worker for coupled or small work")
+      expect(instructions.selected).toContain("own planning and routing by deliverable")
+      expect(instructions.selected).toContain("the same parallel wave, even if small")
+      expect(instructions.selected).toContain("real data dependency or overlapping write scopes")
+      expect(instructions.selected).toContain("configured maxOrders")
+      expect(instructions.selected).toContain("plan-only request")
+      expect(instructions.selected).toContain("without execution intent")
       expect(instructions.selected).toContain("plain chat")
       expect(instructions.selected).toContain(
         "Load the `orca` skill with the skill tool when you need the full doctrine.",
@@ -459,11 +464,105 @@ describe("registerSkill", () => {
     expect(skill.description).toBe("Orchestrator mode: plan, delegate, verify, and report")
     expect(skill.autoinvoke).toBe(false)
     expect(skill.content).toContain("Orca")
-    expect(skill.content).toContain("parallel only independent")
+    expect(skill.content).toContain("independently actionable")
+    expect(skill.content).toContain("same parallel wave")
+    expect(skill.content).toContain("configured `maxOrders`")
+    expect(skill.content).toContain("plan-only request")
     expect(skill.content).toContain("Do not repeat it in their briefs")
     expect(skill.content).toContain(
       "status: done | blocked | needs-agent | needs-decision | needs-info | needs-review",
     )
     expect(skill.path.startsWith("/")).toBe(true)
+  })
+})
+
+/**
+ * Pins the paired guidance the parent and skill both read. These are policy
+ * assertions, not a simulation of model behavior: dispatch validation, the
+ * maxOrders limit, and verification stay deterministic in their own suites.
+ */
+describe("parallel dispatch doctrine", () => {
+  const scenarios = [
+    {
+      name: "dispatches every ready independent piece in the same wave, even when small",
+      parent: [
+        "independently actionable piece in the same parallel wave",
+        "even if small",
+        "spawn cost is not a reason to serialize",
+      ],
+      skill: [
+        "independently actionable its own order in the same parallel wave",
+        "even if small",
+        "spawn cost is not a reason to serialize",
+      ],
+    },
+    {
+      name: "serializes only a real dependency or overlapping write scopes",
+      parent: ["real data dependency or overlapping write scopes"],
+      skill: ["real data dependency or overlapping", "write scopes", "a later wave"],
+    },
+    {
+      name: "batches a ready set over maxOrders instead of raising the limit",
+      parent: ["configured maxOrders", "more than one batch"],
+      skill: ["configured `maxOrders`", "further batches", "never raise or bypass"],
+    },
+    {
+      name: "keeps plan-only work to synthesis and research, never writer orders",
+      parent: ["plan-only request", "independent research in parallel", "no writer orders without execution intent"],
+      skill: ["plan-only request", "independent research in parallel", "never writer orders", "execution intent"],
+    },
+    {
+      name: "starts explicit execution without a second approval",
+      parent: ["explicitly asked for execution", "without another approval"],
+      skill: ["explicitly asked for execution", "without another approval"],
+    },
+    {
+      name: "gives workers shared context plus lane detail, not a transcript",
+      parent: [
+        "shared objective, constraints, decisions, interfaces, and facts",
+        "deliverable, sources, and acceptance",
+        "not a transcript",
+      ],
+      skill: [
+        "shared objective, constraints, decisions, interfaces",
+        "deliverable, sources, and acceptance",
+        "another child's transcript",
+      ],
+    },
+    {
+      name: "does not invent, duplicate, or hold back an independent lane",
+      parent: ["invent, duplicate, or hold back a lane"],
+      skill: ["invent, duplicate, or hold back a lane"],
+    },
+  ] as const
+
+  async function loadDoctrine(): Promise<{ selected: string; skill: string }> {
+    const env = makeContext()
+    await registerAgents(env.ctx, {})
+    await registerSkill(env.ctx, {})
+    env.apply()
+
+    const instructions = env.agents.get("orca")?.instructions
+    const registered = env.skills.find((entry) => entry.id === "orca")
+    if (typeof instructions !== "object" || !registered) {
+      throw new Error("orca instructions and skill were not registered")
+    }
+    return { selected: instructions.selected, skill: registered.content }
+  }
+
+  for (const scenario of scenarios) {
+    test(scenario.name, async () => {
+      const { selected, skill } = await loadDoctrine()
+      for (const phrase of scenario.parent) expect(selected).toContain(phrase)
+      for (const phrase of scenario.skill) expect(skill).toContain(phrase)
+    })
+  }
+
+  test("retires the old substantial-only default everywhere it was stated", async () => {
+    const { selected, skill } = await loadDoctrine()
+    expect(selected).not.toContain("parallelize only independent substantial pieces")
+    expect(selected).not.toContain("one worker for coupled or small work")
+    expect(skill).not.toContain("parallel only independent")
+    expect(skill).not.toContain("Keep coupled or small changes in one order")
   })
 })

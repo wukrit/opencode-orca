@@ -92,6 +92,7 @@ export interface Order {
   /** Commands that prove the order. Empty means no proof was declared. */
   acceptance: string[]
   agent: string
+  /** Model requested for the child, in `provider/model#variant` form. Not proof of the model used. */
   model?: string
   prompt: string
 
@@ -102,7 +103,18 @@ export interface Order {
   note?: string
 
   cost?: number
+  /**
+   * Total tokens the bound child session used: input + output + reasoning +
+   * cache read + cache write. Absent means the host has not reported usage;
+   * it is never a fabricated zero.
+   */
   tokens?: number
+  /**
+   * The model the child session actually resolved, in `provider/model#variant`
+   * form. Kept apart from the requested `model` so a missing session never
+   * presents the request as fact.
+   */
+  sessionModel?: string
   createdAt: number
   startedAt?: number
   returnedAt?: number
@@ -137,6 +149,16 @@ export interface OrderView {
   stage: Stage
   agent: string
   files: string[]
+  /**
+   * Actual model of the bound child session, `provider/model#variant`. Absent
+   * when the host cannot report it; the requested model is never substituted.
+   */
+  model?: string
+  /**
+   * Total tokens the bound child session used: input + output + reasoning +
+   * cache read + cache write. Absent when unavailable, never zero-filled.
+   */
+  tokens?: number
   childSessionID?: string
   verdict?: Verdict
   note?: string
@@ -317,6 +339,16 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
         currentFingerprint === undefined
           ? "current tree state unavailable"
           : "tree changed since verification"
+      const actualModel =
+        typeof order.sessionModel === "string" && order.sessionModel.trim() !== ""
+          ? order.sessionModel
+          : undefined
+      const tokens =
+        typeof order.tokens === "number" &&
+        Number.isFinite(order.tokens) &&
+        order.tokens >= 0
+          ? order.tokens
+          : undefined
       return {
         id: order.id,
         goal: order.goal,
@@ -326,6 +358,8 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
         // Optional view fields are omitted, never present as `undefined`. The
         // host decodes RPC output with an Effect schema where an optional key
         // must be absent; a present `undefined` fails as `rpc.invalid_output`.
+        ...(actualModel !== undefined ? { model: actualModel } : {}),
+        ...(tokens !== undefined ? { tokens } : {}),
         ...(order.childSessionID !== undefined
           ? { childSessionID: order.childSessionID }
           : {}),

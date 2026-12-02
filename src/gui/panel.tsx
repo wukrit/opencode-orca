@@ -1,8 +1,7 @@
-import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
-import { Changes } from "@opencode/plugin/gui/review"
 import { createRunController, createDiagnosticActions, type RunClient } from "./controller.ts"
-import type { CheckResult, DecisionView, OrderView, RunView } from "../orca/types.ts"
+import type { OrderView, RunView } from "../orca/types.ts"
 
 /** Human labels for the ledger's stages; the panel never shows an internal stage name. */
 const stageLabels: Record<string, string> = {
@@ -22,158 +21,161 @@ export function stageLabel(stage: string): string {
 
 export type StatusTone = "attention" | "warning" | "progress" | "success" | "muted"
 
-/** One short, readable state for a run or an order. The label is never color-only. */
+/** One short, readable state for a subagent. The label is never color-only. */
 export interface StatusView {
   label: string
   tone: StatusTone
 }
 
-/** One line for a run: its size, what needs the user, and the outcomes that matter. */
-export function runSummary(run: RunView): string {
-  const orders = run.orders.length
-  const needsInput =
-    run.orders.filter((order) => order.stage === "needs-input").length +
-    run.decisions.filter((decision) => decision.status === "open").length
-  const verified = run.orders.filter((order) => order.stage === "verified" && !order.stale).length
-  const stale = run.orders.filter((order) => order.stale).length
-  const failed = run.orders.filter((order) => order.stage === "failed").length
-
-  const parts = [`${orders} ${orders === 1 ? "order" : "orders"}`]
-  if (needsInput > 0) parts.push(`${needsInput} needs input`)
-  if (verified > 0) parts.push(`${verified} verified`)
-  if (stale > 0) parts.push(`${stale} stale`)
-  if (failed > 0) parts.push(`${failed} failed`)
-
-  return parts.join(" · ")
-}
-
-/**
- * The run's overall state, attention first: an open decision or a needs-input order outranks
- * everything; failed work outranks a stale verification; incomplete checks are not failures;
- * a returned worker is still unverified.
- */
-export function runStatus(run: RunView): StatusView {
-  const hasOpenDecision = run.decisions.some((decision) => decision.status === "open")
-  if (hasOpenDecision || run.orders.some((order) => order.stage === "needs-input")) {
-    return { label: "Needs input", tone: "warning" }
-  }
-  if (run.orders.some((order) => order.stage === "failed" || failedChecks(order).length > 0)) {
-    return { label: "Failed", tone: "attention" }
-  }
-  if (run.orders.some((order) => order.stale)) return { label: "Stale", tone: "attention" }
-  if (run.orders.some((order) => incompleteChecks(order).length > 0)) {
-    return { label: "Incomplete", tone: "warning" }
-  }
-  if (run.orders.some((order) => order.stage === "returned")) {
-    return { label: "Unverified", tone: "warning" }
-  }
-  if (run.orders.some((order) => order.stage === "running" || order.stage === "verifying" || order.stage === "queued")) {
-    return { label: "In progress", tone: "progress" }
-  }
-  if (run.orders.length === 0) return { label: "No orders", tone: "muted" }
-  if (run.orders.every((order) => order.stage === "verified")) {
-    return { label: "Verified", tone: "success" }
-  }
-  return { label: "In progress", tone: "progress" }
-}
-
-/** The distinct state of one order, keeping stale, incomplete and returned visible at a glance. */
-export function orderStatus(order: OrderView): StatusView {
+/** The stage of one subagent, with stale work called out before its old stage. */
+export function subagentStatus(order: OrderView): StatusView {
   if (order.stale) return { label: "Stale", tone: "attention" }
-  if (order.stage === "failed" || failedChecks(order).length > 0) {
-    return { label: "Failed", tone: "attention" }
+  switch (order.stage) {
+    case "failed":
+      return { label: "Failed", tone: "attention" }
+    case "needs-input":
+      return { label: "Needs input", tone: "warning" }
+    case "returned":
+      return { label: "Unverified", tone: "warning" }
+    case "verified":
+      return { label: "Verified", tone: "success" }
+    case "running":
+    case "verifying":
+      return { label: stageLabel(order.stage), tone: "progress" }
+    case "queued":
+      return { label: "Queued", tone: "muted" }
+    default:
+      return { label: stageLabel(order.stage), tone: "muted" }
   }
-  if (incompleteChecks(order).length > 0) return { label: "Incomplete", tone: "warning" }
-  if (order.stage === "returned") return { label: "Unverified", tone: "warning" }
-  if (order.stage === "needs-input") return { label: "Needs input", tone: "warning" }
-  if (order.stage === "verified") return { label: "Verified", tone: "success" }
-  if (order.stage === "running" || order.stage === "verifying") {
-    return { label: stageLabel(order.stage), tone: "progress" }
-  }
-  return { label: stageLabel(order.stage), tone: "muted" }
 }
 
-/** The failed checks on an order. Incomplete checks are counted separately. */
-export function failedChecks(order: OrderView): CheckResult[] {
-  return (order.checks ?? []).filter((check) => check.incomplete !== true && !check.passed)
+/** One subagent row, carrying enough run context to open the right native child session. */
+export interface SubagentRow {
+  key: string
+  runID: string
+  runUpdatedAt: number
+  order: OrderView
 }
 
-/** Checks that never reached a verdict: a timeout, a background shell, or a missing permission. */
-export function incompleteChecks(order: OrderView): CheckResult[] {
-  return (order.checks ?? []).filter((check) => check.incomplete === true)
+export interface PanelRows {
+  /** Subagents whose stage is actually `running`; nothing parent-side or waiting. */
+  running: SubagentRow[]
+  /** Everything not running and not queued, each with its own honest stage. */
+  recent: SubagentRow[]
+  /** Queued work is surfaced as a compact pending count, not as running. */
+  queued: SubagentRow[]
+  total: number
 }
 
-/** Every check that needs a look, in display order. */
-export function problemChecks(order: OrderView): CheckResult[] {
-  return (order.checks ?? []).filter((check) => check.incomplete === true || !check.passed)
+function returnedAt(row: SubagentRow): number | undefined {
+  const at = row.order.returnedAt
+  return typeof at === "number" && Number.isFinite(at) ? at : undefined
 }
 
 /**
- * The run's headline task, read from its own orders. The order that currently needs the most
- * attention names the run; otherwise the first order does. An empty run has no headline.
+ * Recent history is ordered by the child's actual return time when it has one, newest first.
+ * Rows without a return time fall back to their run's update time, then stable ids.
  */
-export function runHeadline(run: RunView): string {
-  const attention = run.orders.find((order) => order.stage === "needs-input")
-  const failed = run.orders.find((order) => order.stage === "failed")
-  const stale = run.orders.find((order) => order.stale)
-  const running = run.orders.find((order) => order.stage === "running")
-  const verifying = run.orders.find((order) => order.stage === "verifying")
-  const returned = run.orders.find((order) => order.stage === "returned")
-  const queued = run.orders.find((order) => order.stage === "queued")
-  return (attention ?? failed ?? stale ?? running ?? verifying ?? returned ?? queued ?? run.orders[0])?.goal ?? ""
-}
+function compareRecent(left: SubagentRow, right: SubagentRow): number {
+  const leftReturned = returnedAt(left)
+  const rightReturned = returnedAt(right)
+  if (leftReturned !== undefined && rightReturned !== undefined && leftReturned !== rightReturned) {
+    return rightReturned - leftReturned
+  }
+  if (leftReturned !== undefined && rightReturned === undefined) return -1
+  if (leftReturned === undefined && rightReturned !== undefined) return 1
 
-/** Orders with something to look at: failures, incomplete checks, or a stale verification. */
-export function attentionOrders(run: RunView): OrderView[] {
-  return run.orders.filter(
-    (order) => order.stale === true || order.stage === "failed" || problemChecks(order).length > 0,
-  )
-}
+  const leftAt = Number.isFinite(left.runUpdatedAt) ? left.runUpdatedAt : 0
+  const rightAt = Number.isFinite(right.runUpdatedAt) ? right.runUpdatedAt : 0
+  if (leftAt !== rightAt) return rightAt - leftAt
 
-/** A decision as it reads in chat: numbered options, then the recommendation. */
-export function decisionLines(decision: DecisionView): string[] {
-  const lines = decision.options.map((option, index) => `${index + 1}. ${option}`)
-  if (decision.recommendation) lines.push(`Recommendation: ${decision.recommendation}`)
-  return lines
+  const byRun = left.runID.localeCompare(right.runID)
+  if (byRun !== 0) return byRun
+  return left.order.id.localeCompare(right.order.id)
 }
-
-/** Only decisions still waiting on the user; answered ones stay in the run history. */
-export function openDecisions(run: RunView): DecisionView[] {
-  return run.decisions.filter((decision) => decision.status === "open")
-}
-
-export type EvidenceRow =
-  | { kind: "check"; tone: "pass" | "fail" | "incomplete"; name: string; output?: string }
-  | { kind: "reason"; text: string }
 
 /**
- * The order's evidence as structured rows: one per acceptance check, then the reviewer's reasons.
- * A check's tail is kept only when it did not pass, so a passing command never fills the panel.
+ * Flatten every run into subagent rows. Runs are newest first, then each run's orders keep their
+ * ledger order. Running is only `stage === "running"`; queued is counted separately; every other
+ * stage stays in Recent with its honest status.
  */
-export function evidenceRows(order: OrderView): EvidenceRow[] {
-  const rows: EvidenceRow[] = []
-  for (const check of order.checks ?? []) {
-    const tone = check.incomplete ? "incomplete" : check.passed ? "pass" : "fail"
-    const output = !check.passed && check.outputTail ? check.outputTail.slice(0, 240) : undefined
-    rows.push({ kind: "check", tone, name: check.name, ...(output ? { output } : {}) })
-  }
-  for (const reason of order.reasons ?? []) rows.push({ kind: "reason", text: reason })
-  return rows
-}
+export function panelRows(runs: readonly RunView[]): PanelRows {
+  const running: SubagentRow[] = []
+  const recent: SubagentRow[] = []
+  const queued: SubagentRow[] = []
+  const sorted = [...runs].sort((left, right) => {
+    const leftAt = Number.isFinite(left.updatedAt) ? left.updatedAt : 0
+    const rightAt = Number.isFinite(right.updatedAt) ? right.updatedAt : 0
+    return rightAt - leftAt || left.id.localeCompare(right.id)
+  })
 
-/** The same evidence as short text lines, kept for callers that render plain text. */
-export function evidenceLines(order: OrderView): string[] {
-  const lines: string[] = []
-  for (const row of evidenceRows(order)) {
-    if (row.kind === "reason") {
-      lines.push(row.text)
-      continue
+  for (const run of sorted) {
+    for (const order of run.orders) {
+      const row: SubagentRow = {
+        key: `${run.id}:${order.id}`,
+        runID: run.id,
+        runUpdatedAt: run.updatedAt,
+        order,
+      }
+      if (order.stage === "running") running.push(row)
+      else if (order.stage === "queued") queued.push(row)
+      else recent.push(row)
     }
-    const label = row.tone === "incomplete" ? "Incomplete" : row.tone === "pass" ? "Pass" : "Fail"
-    lines.push(`${label} · ${row.name}`)
-    if (row.output) lines.push(`  ${row.output}`)
   }
-  return lines
+
+  recent.sort(compareRecent)
+  return { running, recent, queued, total: running.length + recent.length + queued.length }
+}
+
+/** High-level needs-input count: stages waiting on the user plus open decisions. */
+export function needsInputCount(runs: readonly RunView[]): number {
+  let count = 0
+  for (const run of runs) {
+    count += run.orders.filter((order) => order.stage === "needs-input").length
+    count += run.decisions.filter((decision) => decision.status === "open").length
+  }
+  return count
+}
+
+/** Optional per-subagent metadata the backend view may carry; absent values stay absent. */
+export interface SubagentMeta {
+  model?: string
+  tokens?: number
+}
+
+export function subagentMeta(order: OrderView): SubagentMeta {
+  const model = typeof order.model === "string" && order.model.trim() !== "" ? order.model : undefined
+  const tokens =
+    typeof order.tokens === "number" && Number.isFinite(order.tokens) && order.tokens >= 0
+      ? order.tokens
+      : undefined
+  return {
+    ...(model !== undefined ? { model } : {}),
+    ...(tokens !== undefined ? { tokens } : {}),
+  }
+}
+
+/** A compact model name; the provider prefix is kept only in the row's tooltip. */
+export function shortModel(model?: string): string | undefined {
+  const value = model?.trim()
+  if (!value) return undefined
+  return value.split("/").filter(Boolean).at(-1) ?? value
+}
+
+function trimFraction(value: string): string {
+  return value.replace(/\.0$/, "")
+}
+
+/** A compact token count. Undefined is not zero and never renders as one. */
+export function formatTokens(tokens?: number): string | undefined {
+  if (tokens === undefined || !Number.isFinite(tokens) || tokens < 0) return undefined
+  const value = Math.round(tokens)
+  let count: string
+  if (value >= 999_500) count = `${trimFraction((value / 1_000_000).toFixed(1))}M`
+  else if (value >= 9_950) count = `${Math.round(value / 1_000)}k`
+  else if (value >= 1_000) count = `${trimFraction((value / 1_000).toFixed(1))}k`
+  else count = String(value)
+  return `${count} ${value === 1 ? "token" : "tokens"}`
 }
 
 function formatTime(at: number): string {
@@ -184,33 +186,224 @@ interface Pluralizer {
   plural(key: string, count: number): string
 }
 
-function formatFiles(plugin: Pluralizer, count: number): string {
-  return plugin.plural("files", count)
+function subagentSummary(plugin: Pluralizer, count: number): string {
+  return plugin.plural("subagents", count)
 }
 
-function formatChecks(plugin: Pluralizer, count: number): string {
-  return plugin.plural("checks", count)
-}
-
-/** A DOM id for the detail region of one order. */
-function detailID(runID: string, orderID: string): string {
-  return `orca-${runID.replace(/[^a-zA-Z0-9_-]/g, "")}-${orderID.replace(/[^a-zA-Z0-9_-]/g, "")}-detail`
+export interface RunPanelContentProps {
+  runs: readonly RunView[]
+  loading: boolean
+  error: string
+  doctorBusy: boolean
+  copyBusy: boolean
+  onRetry(): void
+  onDoctor(): void
+  onCopyDiagnostics(): void
+  onOpenChild(order: OrderView): void
 }
 
 /**
- * The desktop Run panel: the session's runs, their orders by stage, open decisions, and changes
- * outside every order's declared files. The chat report stays the source of truth on mobile.
+ * The Orca Run panel: one flat list of subagents across the session's runs. Active work and recent
+ * history are separate; each row opens its native child session. Presentational, so a fixture can
+ * render it with fixed data.
+ */
+export function RunPanelContent(props: RunPanelContentProps) {
+  const plugin = usePlugin()
+  const rows = createMemo(() => panelRows(props.runs))
+  const needsInput = createMemo(() => needsInputCount(props.runs))
+
+  const renderRow = (row: SubagentRow) => {
+    const status = subagentStatus(row.order)
+    const meta = subagentMeta(row.order)
+    const model = shortModel(meta.model)
+    const tokens = formatTokens(meta.tokens)
+    const openable = row.order.childSessionID !== undefined
+    const runLine = Number.isFinite(row.runUpdatedAt)
+      ? `${row.runID} · ${formatTime(row.runUpdatedAt)}`
+      : row.runID
+    const title = [
+      row.order.goal,
+      runLine,
+      openable ? plugin.t("openChild") : plugin.t("childUnavailable"),
+    ].join("\n")
+
+    return (
+      <li class="orca-item">
+        <button
+          type="button"
+          class="orca-row"
+          disabled={!openable}
+          title={title}
+          onClick={() => {
+            if (openable) props.onOpenChild(row.order)
+          }}
+        >
+          <span class="orca-row-main">
+            <span class="orca-row-head">
+              <span class="orca-row-goal">{row.order.goal}</span>
+              <span class="orca-row-status" data-tone={status.tone}>
+                {status.label}
+              </span>
+            </span>
+            <span class="orca-row-meta">
+              <span class="orca-meta-item">{row.order.agent}</span>
+              <span class="orca-meta-item" title={meta.model ?? plugin.t("modelUnknown")}>
+                {model ?? plugin.t("modelUnknown")}
+              </span>
+              <span class="orca-meta-item" title={plugin.t("tokensDefinition")}>
+                {tokens ?? plugin.t("tokensUnknown")}
+              </span>
+            </span>
+          </span>
+          <span class="orca-row-open" aria-hidden="true">
+            <Show when={openable} fallback={<plugin.ui.Icon name="circle-ban-sign" size="small" />}>
+              <plugin.ui.Icon name="arrow-up-right" size="small" />
+            </Show>
+          </span>
+        </button>
+      </li>
+    )
+  }
+
+  return (
+    <div class="orca-run" role="region" aria-label={plugin.t("panel.title")} aria-busy={props.loading}>
+      <header class="orca-header">
+        <h1 class="orca-title">{plugin.t("panel.title")}</h1>
+        <Show when={rows().total > 0}>
+          <span class="orca-count">{subagentSummary(plugin, rows().total)}</span>
+        </Show>
+        <span class="orca-header-spacer" />
+        <Show when={props.loading && props.runs.length > 0}>
+          <plugin.ui.Loader size="small" class="orca-refreshing" />
+        </Show>
+      </header>
+
+      <Show when={props.error}>
+        <div class="orca-error" role="alert">
+          <plugin.ui.Icon name="circle-exclamation" size="small" />
+          <span class="orca-error-text">{props.error}</span>
+          <plugin.ui.Button variant="neutral" size="small" busy={props.loading} onClick={props.onRetry}>
+            {plugin.t("retry")}
+          </plugin.ui.Button>
+        </div>
+      </Show>
+
+      <Show when={props.loading && props.runs.length === 0 && !props.error}>
+        <div class="orca-loading" role="status">
+          <plugin.ui.Loader size="small" />
+          <span>{plugin.t("status.loading")}</span>
+        </div>
+      </Show>
+
+      <Show when={!props.loading && !props.error && rows().total === 0}>
+        <div class="orca-empty">
+          <plugin.ui.Icon name="sessions-stack" size="large" />
+          <p class="orca-empty-title">{plugin.t("empty.title")}</p>
+          <p class="orca-empty-body">{plugin.t("empty.body")}</p>
+        </div>
+      </Show>
+
+      <Show when={needsInput() > 0}>
+        <p class="orca-needs" role="status">
+          <plugin.ui.Icon name="circle-exclamation" size="small" />
+          <span>{plugin.t("needsInput")}</span>
+          <span class="orca-needs-count">{needsInput()}</span>
+        </p>
+      </Show>
+
+      <Show when={rows().queued.length > 0}>
+        <p class="orca-pending" role="status" title={rows().queued.map((row) => row.order.goal).join("\n")}>
+          <plugin.ui.Icon name="clock" size="small" />
+          <span>{plugin.plural("queued", rows().queued.length)}</span>
+        </p>
+      </Show>
+
+      <Show when={rows().total > 0}>
+        <section class="orca-section" aria-labelledby="orca-running">
+          <div class="orca-section-head">
+            <h2 class="orca-section-title" id="orca-running">
+              {plugin.t("running")}
+            </h2>
+            <span class="orca-section-count">{rows().running.length}</span>
+            <span class="orca-section-rule" />
+          </div>
+          <Show
+            when={rows().running.length > 0}
+            fallback={<p class="orca-section-empty">{plugin.t("running.empty")}</p>}
+          >
+            <ul class="orca-list">
+              <For each={rows().running}>{(row) => renderRow(row)}</For>
+            </ul>
+          </Show>
+        </section>
+
+        <section class="orca-section" aria-labelledby="orca-recent">
+          <div class="orca-section-head">
+            <h2 class="orca-section-title" id="orca-recent">
+              {plugin.t("recent")}
+            </h2>
+            <span class="orca-section-count">{rows().recent.length}</span>
+            <span class="orca-section-rule" />
+          </div>
+          <Show
+            when={rows().recent.length > 0}
+            fallback={<p class="orca-section-empty">{plugin.t("recent.empty")}</p>}
+          >
+            <ul class="orca-list">
+              <For each={rows().recent}>{(row) => renderRow(row)}</For>
+            </ul>
+          </Show>
+        </section>
+      </Show>
+
+      <footer class="orca-footer">
+        <details class="orca-diagnostics">
+          <summary>
+            <plugin.ui.Icon name="terminal" size="small" />
+            <span>{plugin.t("details")}</span>
+            <plugin.ui.Icon name="chevron-down" size="small" class="orca-summary-chevron" />
+          </summary>
+          <div class="orca-diagnostics-body">
+            <p class="orca-hint">{plugin.t("diagnostics.hint")}</p>
+            <div class="orca-actions">
+              <plugin.ui.Button
+                variant="neutral"
+                size="small"
+                icon="shield"
+                busy={props.doctorBusy}
+                onClick={props.onDoctor}
+              >
+                {plugin.t("doctor")}
+              </plugin.ui.Button>
+              <plugin.ui.Button
+                variant="ghost"
+                size="small"
+                icon="copy"
+                busy={props.copyBusy}
+                onClick={props.onCopyDiagnostics}
+              >
+                {plugin.t("copyDiagnostics")}
+              </plugin.ui.Button>
+            </div>
+          </div>
+        </details>
+      </footer>
+    </div>
+  )
+}
+
+/**
+ * The desktop Orca Run panel's data wiring: the session's runs, one flat subagent list, native
+ * child-session navigation, and secondary diagnostics. The chat report stays the source of truth
+ * on mobile.
  */
 export function RunPanel(props: { session: MountedSession }) {
   const plugin = usePlugin()
-  const changes = plugin.use(Changes)
   const [runs, setRuns] = createSignal<RunView[]>([])
   const [error, setError] = createSignal("")
   const [loading, setLoading] = createSignal(true)
   const [doctorBusy, setDoctorBusy] = createSignal(false)
   const [copyBusy, setCopyBusy] = createSignal(false)
-  const [selectedRunID, setSelectedRunID] = createSignal("")
-  const [expanded, setExpanded] = createSignal<Record<string, boolean>>({})
 
   // Read the session's daemon each time: the desktop can be talking to a remote server.
   const currentSession = () => {
@@ -270,459 +463,36 @@ export function RunPanel(props: { session: MountedSession }) {
   // Follow the mounted session's own server. Reading props.session and its client here keeps the
   // effect reactive, so a restarted or re-authenticated daemon re-subscribes and refetches.
   createEffect(() => controller.sync())
-  // A run that leaves the panel's window falls back to the newest run still listed.
-  createEffect(() => {
-    const all = runs()
-    const id = selectedRunID()
-    if (id !== "" && !all.some((run) => run.id === id)) setSelectedRunID(all[0]?.id ?? "")
-  })
   onCleanup(() => {
     actions.dispose()
     controller.dispose()
   })
 
-  const activeRun = (): RunView | undefined => {
-    const all = runs()
-    return all.find((run) => run.id === selectedRunID()) ?? all[0]
-  }
-  const runHeadlineText = (run: RunView): string => runHeadline(run) || plugin.t("noOrders")
-  const toggleOrder = (key: string) => {
-    setExpanded((current) => ({ ...current, [key]: current[key] !== true }))
-  }
   const openChild = (order: OrderView) => {
     const child = order.childSessionID
     if (!child) return
     plugin.tabs.open({ server: props.session.server.id, id: child }, { focus: true })
   }
-  const openDiff = (path: string) => {
-    const live = changes()
-    if (live.status === "active") live.value.focus(props.session, path)
-    else plugin.toast.show({ title: plugin.t("reviewUnavailable") })
-  }
 
   return (
-    <div class="orca-run" role="region" aria-label={plugin.t("panel.title")} aria-busy={loading()}>
-      <div class="orca-topline">
-        <span>{plugin.t("panel.title")}</span>
-        <Show when={activeRun()}>
-          {(run) => (
-            <span class="orca-run-id" title={run().id}>
-              {run().id}
-            </span>
-          )}
-        </Show>
-        <span class="orca-topline-spacer" />
-        <Show when={loading() && runs().length > 0}>
-          <span class="orca-refreshing" role="status">
-            <plugin.ui.Loader size="small" />
-            {plugin.t("status.refreshing")}
-          </span>
-        </Show>
-      </div>
-
-      <Show when={runs().length > 1}>
-        <nav class="orca-runs" aria-label={plugin.t("runs")}>
-          <For each={runs()}>
-            {(candidate) => {
-              const status = runStatus(candidate)
-              return (
-                <button
-                  type="button"
-                  class="orca-run-chip"
-                  aria-pressed={activeRun()?.id === candidate.id}
-                  aria-label={`${runHeadlineText(candidate)} · ${status.label}`}
-                  title={runHeadlineText(candidate)}
-                  onClick={() => setSelectedRunID(candidate.id)}
-                >
-                  <span class="orca-dot" data-tone={status.tone} aria-hidden="true" />
-                  <span class="orca-run-chip-label">{runHeadlineText(candidate)}</span>
-                </button>
-              )
-            }}
-          </For>
-        </nav>
-      </Show>
-
-      <Show when={error()}>
-        <div class="orca-error" role="alert">
-          <plugin.ui.Icon name="circle-exclamation" size="small" />
-          <div class="orca-error-body">
-            <p>{error()}</p>
-            <plugin.ui.Button variant="neutral" size="small" busy={loading()} onClick={() => void controller.refresh()}>
-              {plugin.t("retry")}
-            </plugin.ui.Button>
-          </div>
-        </div>
-      </Show>
-
-      <Show when={loading() && runs().length === 0 && !error()}>
-        <span class="orca-sr-only" role="status">
-          {plugin.t("status.loading")}
-        </span>
-        <div class="orca-skeleton" aria-hidden="true">
-          <div class="orca-skeleton-header">
-            <div class="orca-sk-line" data-size="title" />
-            <div class="orca-sk-line" data-size="title-short" />
-            <div class="orca-sk-line" data-size="badge" />
-          </div>
-          <For each={[0, 1, 2, 3, 4]}>
-            {() => (
-              <div class="orca-skeleton-row">
-                <div class="orca-sk-line" data-size="medium" />
-                <div class="orca-sk-line" data-size="short" />
-              </div>
-            )}
-          </For>
-        </div>
-      </Show>
-
-      <Show when={!loading() && runs().length === 0 && !error()}>
-        <div class="orca-empty">
-          <div class="orca-empty-icon">
-            <plugin.ui.Icon name="sessions-stack" size="large" />
-          </div>
-          <p class="orca-empty-title">{plugin.t("empty.title")}</p>
-          <p class="orca-empty-body">{plugin.t("empty.body")}</p>
-        </div>
-      </Show>
-
-      <Show when={activeRun()}>
-        {(run) => (
-          <>
-            <header class="orca-header">
-              <h1 class="orca-title" title={runHeadline(run())}>
-                {runHeadlineText(run())}
-              </h1>
-              <Show when={run().orders.length > 0 || openDecisions(run()).length > 0}>
-                <div class="orca-status-row" aria-live="polite">
-                  <span class="orca-badge" data-tone={runStatus(run()).tone}>
-                    <span class="orca-dot" data-tone={runStatus(run()).tone} aria-hidden="true" />
-                    {runStatus(run()).label}
-                  </span>
-                  <span class="orca-summary">{runSummary(run())}</span>
-                </div>
-              </Show>
-            </header>
-
-            <Show when={openDecisions(run()).length > 0 || attentionOrders(run()).length > 0}>
-              <section class="orca-section orca-attention" aria-labelledby="orca-attention-title">
-                <div class="orca-section-head">
-                  <h2 class="orca-section-title" id="orca-attention-title">
-                    {plugin.t("attention")}
-                  </h2>
-                  <span class="orca-section-count">
-                    {openDecisions(run()).length + attentionOrders(run()).length}
-                  </span>
-                  <span class="orca-section-rule" />
-                </div>
-                <div class="orca-attention-list">
-                  <For each={openDecisions(run())}>
-                    {(decision) => (
-                      <article class="orca-card" data-tone="warning">
-                        <div class="orca-card-kind">
-                          <span class="orca-dot" data-tone="warning" aria-hidden="true" />
-                          {plugin.t("decision")}
-                        </div>
-                        <p class="orca-card-title">{decision.question}</p>
-                        <ol class="orca-options">
-                          <For each={decision.options}>
-                            {(option, index) => (
-                              <li class="orca-option">
-                                <span class="orca-option-index" aria-hidden="true">
-                                  {index() + 1}.
-                                </span>
-                                <span class="orca-option-text">{option}</span>
-                              </li>
-                            )}
-                          </For>
-                        </ol>
-                        <Show when={decision.recommendation}>
-                          <p class="orca-recommendation">
-                            <b>{plugin.t("recommendation")}</b>
-                            <span>{decision.recommendation}</span>
-                          </p>
-                        </Show>
-                      </article>
-                    )}
-                  </For>
-
-                  <For each={attentionOrders(run())}>
-                    {(order) => {
-                      const status = orderStatus(order)
-                      const problems = problemChecks(order)
-                      const tone = status.tone === "attention" ? "attention" : "warning"
-                      return (
-                        <article class="orca-card" data-tone={tone}>
-                          <div class="orca-card-kind">
-                            <span class="orca-dot" data-tone={status.tone} aria-hidden="true" />
-                            {status.label}
-                            <span class="orca-order-id">{order.id}</span>
-                          </div>
-                          <p class="orca-card-title">{order.goal}</p>
-                          <Show when={problems.length > 0}>
-                            <ul class="orca-problems">
-                              <For each={problems.slice(0, 3)}>
-                                {(check) => (
-                                  <li class="orca-problem">
-                                    <span
-                                      class="orca-check-mark"
-                                      data-tone={check.incomplete ? "warning" : "attention"}
-                                    >
-                                      {check.incomplete ? plugin.t("incomplete") : plugin.t("fail")}
-                                    </span>
-                                    <span class="orca-check-name">{check.name}</span>
-                                    <Show when={check.outputTail}>
-                                      <pre class="orca-output">{check.outputTail.slice(0, 240)}</pre>
-                                    </Show>
-                                  </li>
-                                )}
-                              </For>
-                            </ul>
-                            <Show when={problems.length > 3}>
-                              <p class="orca-more">{plugin.plural("moreChecks", problems.length - 3)}</p>
-                            </Show>
-                          </Show>
-                          <Show when={order.stale}>
-                            <p class="orca-card-note">{plugin.t("staleDetail")}</p>
-                          </Show>
-                          <Show when={problems.length === 0 && !order.stale && order.reasons?.[0]}>
-                            {(reason) => <p class="orca-card-note">{reason()}</p>}
-                          </Show>
-                        </article>
-                      )
-                    }}
-                  </For>
-                </div>
-              </section>
-            </Show>
-
-            <section class="orca-section" aria-labelledby="orca-orders-title">
-              <div class="orca-section-head">
-                <h2 class="orca-section-title" id="orca-orders-title">
-                  {plugin.t("orders")}
-                </h2>
-                <span class="orca-section-count">{run().orders.length}</span>
-                <span class="orca-section-rule" />
-              </div>
-              <Show
-                when={run().orders.length > 0}
-                fallback={<p class="orca-note">{plugin.t("orders.empty")}</p>}
-              >
-                <ul class="orca-orders">
-                  <For each={run().orders}>
-                    {(order) => {
-                      const key = `${run().id}:${order.id}`
-                      const status = orderStatus(order)
-                      const isExpanded = () => expanded()[key] === true
-                      const detail = detailID(run().id, order.id)
-                      return (
-                        <li class="orca-order">
-                          <button
-                            type="button"
-                            class="orca-order-toggle"
-                            aria-expanded={isExpanded()}
-                            aria-controls={isExpanded() ? detail : undefined}
-                            onClick={() => toggleOrder(key)}
-                          >
-                            <span class="orca-dot" data-tone={status.tone} aria-hidden="true" />
-                            <span class="orca-order-main">
-                              <span class="orca-order-goal">{order.goal}</span>
-                              <span class="orca-order-meta">
-                                <span class="orca-order-id">{order.id}</span>
-                                <span>{order.agent}</span>
-                                <Show when={order.files.length > 0}>
-                                  <span>{formatFiles(plugin, order.files.length)}</span>
-                                </Show>
-                                <Show when={(order.checks ?? []).length > 0}>
-                                  <span>{formatChecks(plugin, (order.checks ?? []).length)}</span>
-                                </Show>
-                              </span>
-                            </span>
-                            <span class="orca-order-status" data-tone={status.tone}>
-                              {status.label}
-                            </span>
-                            <plugin.ui.Icon name="chevron-down" size="small" class="orca-chevron" />
-                          </button>
-
-                          <Show when={isExpanded()}>
-                            <div class="orca-order-body" id={detail}>
-                              <Show when={order.note}>
-                                <p class="orca-card-note">{order.note}</p>
-                              </Show>
-                              <Show when={order.verdict}>
-                                <p class="orca-note">
-                                  {plugin.t("verdict")} · {order.verdict}
-                                </p>
-                              </Show>
-                              <Show when={evidenceRows(order).length > 0}>
-                                <div class="orca-block">
-                                  <h3 class="orca-block-title">{plugin.t("evidence")}</h3>
-                                  <ul class="orca-evidence">
-                                    <For each={evidenceRows(order)}>
-                                      {(row) =>
-                                        row.kind === "reason" ? (
-                                          <li class="orca-reason">{row.text}</li>
-                                        ) : (
-                                          <li class="orca-evidence-row">
-                                            <span
-                                              class="orca-check-mark"
-                                              data-tone={
-                                                row.tone === "pass"
-                                                  ? "success"
-                                                  : row.tone === "fail"
-                                                    ? "attention"
-                                                    : "warning"
-                                              }
-                                            >
-                                              {row.tone === "pass"
-                                                ? plugin.t("pass")
-                                                : row.tone === "fail"
-                                                  ? plugin.t("fail")
-                                                  : plugin.t("incomplete")}
-                                            </span>
-                                            <span class="orca-check-name">{row.name}</span>
-                                            <Show when={row.output}>
-                                              <pre class="orca-output">{row.output}</pre>
-                                            </Show>
-                                          </li>
-                                        )
-                                      }
-                                    </For>
-                                  </ul>
-                                </div>
-                              </Show>
-                              <Show when={(order.changedFiles ?? []).length > 0}>
-                                <div class="orca-block">
-                                  <h3 class="orca-block-title">{plugin.t("changedFiles")}</h3>
-                                  <ul class="orca-files">
-                                    <For each={order.changedFiles ?? []}>
-                                      {(path) => (
-                                        <li>
-                                          <button
-                                            type="button"
-                                            class="orca-file"
-                                            title={`${path} · ${plugin.t("diff")}`}
-                                            aria-label={`${path} · ${plugin.t("diff")}`}
-                                            onClick={() => openDiff(path)}
-                                          >
-                                            <plugin.ui.Icon name="file-document" size="small" />
-                                            <span class="orca-file-path">{path}</span>
-                                            <span class="orca-file-action">{plugin.t("diff")}</span>
-                                          </button>
-                                        </li>
-                                      )}
-                                    </For>
-                                  </ul>
-                                </div>
-                              </Show>
-                              <Show
-                                when={
-                                  order.childSessionID !== undefined ||
-                                  (order.returnedAt !== undefined && Number.isFinite(order.returnedAt))
-                                }
-                              >
-                                <div class="orca-actions">
-                                  <Show when={order.childSessionID}>
-                                    <plugin.ui.Button
-                                      variant="ghost"
-                                      size="small"
-                                      icon="arrow-up-right"
-                                      onClick={() => openChild(order)}
-                                    >
-                                      {plugin.t("openChild")}
-                                    </plugin.ui.Button>
-                                  </Show>
-                                  <Show
-                                    when={order.returnedAt !== undefined && Number.isFinite(order.returnedAt)}
-                                  >
-                                    <span class="orca-action-meta">
-                                      {plugin.t("returnedAt")} · {formatTime(order.returnedAt as number)}
-                                    </span>
-                                  </Show>
-                                </div>
-                              </Show>
-                            </div>
-                          </Show>
-                        </li>
-                      )
-                    }}
-                  </For>
-                </ul>
-              </Show>
-            </section>
-
-            <Show when={run().unattributed.length > 0}>
-              <section class="orca-section" aria-labelledby="orca-unattributed-title">
-                <div class="orca-section-head">
-                  <h2 class="orca-section-title" id="orca-unattributed-title">
-                    {plugin.t("unattributed")}
-                  </h2>
-                  <span class="orca-section-count">{run().unattributed.length}</span>
-                  <span class="orca-section-rule" />
-                </div>
-                <ul class="orca-other-list">
-                  <For each={run().unattributed}>{(path) => <li class="orca-other-path">{path}</li>}</For>
-                </ul>
-              </section>
-            </Show>
-          </>
-        )}
-      </Show>
-
-      <footer class="orca-footer">
-        <Show when={activeRun()}>
-          {(run) => (
-            <div class="orca-meta-line">
-              <Show when={run().baselineAt !== undefined && Number.isFinite(run().baselineAt)}>
-                <span>
-                  {plugin.t("baseline")} · {formatTime(run().baselineAt as number)}
-                </span>
-              </Show>
-              <span>
-                {plugin.t("updated")} · {formatTime(run().updatedAt)}
-              </span>
-            </div>
-          )}
-        </Show>
-        <details class="orca-diagnostics">
-          <summary>
-            <plugin.ui.Icon name="terminal" size="small" />
-            <span>{plugin.t("details")}</span>
-            <plugin.ui.Icon name="chevron-down" size="small" class="orca-summary-chevron" />
-          </summary>
-          <div class="orca-diagnostics-body">
-            <p class="orca-hint">{plugin.t("diagnostics.hint")}</p>
-            <div class="orca-actions">
-              <plugin.ui.Button
-                variant="neutral"
-                size="small"
-                icon="shield"
-                busy={doctorBusy()}
-                onClick={() => {
-                  if (doctorBusy()) return
-                  setDoctorBusy(true)
-                  void actions.runDoctor()
-                }}
-              >
-                {plugin.t("doctor")}
-              </plugin.ui.Button>
-              <plugin.ui.Button
-                variant="ghost"
-                size="small"
-                icon="copy"
-                busy={copyBusy()}
-                onClick={() => {
-                  if (copyBusy()) return
-                  setCopyBusy(true)
-                  void actions.copyDiagnostics()
-                }}
-              >
-                {plugin.t("copyDiagnostics")}
-              </plugin.ui.Button>
-            </div>
-          </div>
-        </details>
-      </footer>
-    </div>
+    <RunPanelContent
+      runs={runs()}
+      loading={loading()}
+      error={error()}
+      doctorBusy={doctorBusy()}
+      copyBusy={copyBusy()}
+      onRetry={() => void controller.refresh()}
+      onDoctor={() => {
+        if (doctorBusy()) return
+        setDoctorBusy(true)
+        void actions.runDoctor()
+      }}
+      onCopyDiagnostics={() => {
+        if (copyBusy()) return
+        setCopyBusy(true)
+        void actions.copyDiagnostics()
+      }}
+      onOpenChild={openChild}
+    />
   )
 }

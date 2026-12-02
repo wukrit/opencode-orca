@@ -287,6 +287,23 @@ function inboxSynthetic(childID: string, text: string, state = "completed"): any
   }
 }
 
+function usageEvent(
+  childID: string,
+  tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } },
+): any {
+  return {
+    type: "session.usage.updated",
+    data: { sessionID: childID, cost: 0, tokens },
+  }
+}
+
+function modelEvent(childID: string, model: unknown): any {
+  return {
+    type: "session.model.selected",
+    data: { sessionID: childID, model },
+  }
+}
+
 describe("applySubagentReport", () => {
   test("selects returned, needs-input, and failed", () => {
     const target = run([order("W1", "ses_child_1"), order("W2", "ses_child_2"), order("W3", "ses_child_3")])
@@ -1132,6 +1149,147 @@ describe("trackSessions reports", () => {
   })
 })
 
+describe("trackSessions usage", () => {
+  test("stores the host's absolute token total and is idempotent on a duplicate event", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      const first = usageEvent("ses_child_1", {
+        input: 10,
+        output: 20,
+        reasoning: 30,
+        cache: { read: 40, write: 50 },
+      })
+      feed.push(first)
+      await waitFor(() => targetOrder.tokens === 150, "initial usage")
+      const updates = store.updateCalls
+
+      feed.push(first)
+      await sleep(5)
+
+      // Absolute totals replace; a replayed event must not add 150 again.
+      expect(targetOrder.tokens).toBe(150)
+      expect(store.updateCalls).toBe(updates)
+
+      feed.push(usageEvent("ses_child_1", {
+        input: 100,
+        output: 100,
+        reasoning: 100,
+        cache: { read: 100, write: 100 },
+      }))
+      await waitFor(() => targetOrder.tokens === 500, "updated usage")
+      expect(targetOrder.tokens).toBe(500)
+
+      // An older event that arrives late must not rewind a cumulative total.
+      feed.push(usageEvent("ses_child_1", {
+        input: 1,
+        output: 2,
+        reasoning: 3,
+        cache: { read: 4, write: 5 },
+      }))
+      await sleep(5)
+      expect(targetOrder.tokens).toBe(500)
+    } finally {
+      stop()
+    }
+  })
+
+  test("keeps a real zero and ignores an unavailable payload instead of zero-filling", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push({
+        type: "session.usage.updated",
+        data: { sessionID: "ses_child_1", cost: 0, tokens: {} },
+      })
+      await sleep(5)
+      expect(targetOrder.tokens).toBeUndefined()
+
+      feed.push(usageEvent("ses_child_1", {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      }))
+      await waitFor(() => targetOrder.tokens === 0, "real zero usage")
+    } finally {
+      stop()
+    }
+  })
+
+  test("records the selected actual model without changing the requested model", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    targetOrder.model = "requested/model"
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(
+        modelEvent("ses_child_1", {
+          providerID: "opencode-go",
+          id: "deepseek-v4.1-flash",
+          variant: "low",
+        }),
+      )
+      await waitFor(
+        () => targetOrder.sessionModel === "opencode-go/deepseek-v4.1-flash#low",
+        "selected model",
+      )
+
+      expect(targetOrder.model).toBe("requested/model")
+      expect(targetOrder.sessionModel).toBe("opencode-go/deepseek-v4.1-flash#low")
+    } finally {
+      stop()
+    }
+  })
+
+  test("ignores usage for an unrelated session and for a child after a rebind", async () => {
+    const targetOrder = order("W1", "ses_new")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(usageEvent("ses_root", {
+        input: 1,
+        output: 2,
+        reasoning: 3,
+        cache: { read: 4, write: 5 },
+      }))
+      feed.push(usageEvent("ses_old", {
+        input: 10,
+        output: 20,
+        reasoning: 30,
+        cache: { read: 40, write: 50 },
+      }))
+      await sleep(5)
+
+      expect(targetOrder.tokens).toBeUndefined()
+
+      feed.push(usageEvent("ses_new", {
+        input: 1,
+        output: 1,
+        reasoning: 1,
+        cache: { read: 1, write: 1 },
+      }))
+      await waitFor(() => targetOrder.tokens === 5, "new child usage")
+    } finally {
+      stop()
+    }
+  })
+})
+
 describe("pending reports", () => {
   test("drops a buffered report when a newer report landed before binding", async () => {
     const targetOrder = order("W1")
@@ -1400,6 +1558,27 @@ describe("reconcileRuns", () => {
 
     expect(busy.stage).toBe("running")
     expect(busy.note).toBeUndefined()
+  })
+
+  test("recovers usage and the actual model missed while the plugin was stopped", async () => {
+    const child = order("W1", "ses_usage")
+    const target = run([child])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+
+    const ctx = reconcileContext({
+      ses_usage: {
+        outcome: "succeeded",
+        model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+        tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 4, write: 5 } },
+        time: { busy: 5, idle: 10 },
+      },
+    })
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    expect(child.tokens).toBe(15)
+    expect(child.sessionModel).toBe("opencode-go/deepseek-v4.1-flash")
   })
 
   test("records completion times for reconcile-driven failures", async () => {

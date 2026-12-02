@@ -12,6 +12,7 @@ import { registerVerify } from "./orca/verify.ts"
 import { displayTreeFingerprint, needsCurrentFingerprint } from "./orca/verify.ts"
 import { syncRunSummary, warmRunContext } from "./orca/summary.ts"
 import { trackSessions } from "./orca/track.ts"
+import { hydrateMissingUsage } from "./orca/usage.ts"
 import type { OrcaOptions, Run, StorageLike } from "./orca/types.ts"
 import { toView } from "./orca/types.ts"
 
@@ -57,6 +58,15 @@ export default Plugin.define({
           const { rootSessionID } = input as { rootSessionID: string }
           try {
             const runs = await store.listForPanel(rootSessionID)
+            // Fill model/usage for an older run or a missed usage event. This is
+            // bounded to the panel's child bindings, deadline-bound and
+            // negatively cached, so a refresh cannot turn into a history scan,
+            // a polling loop, or a hung state response.
+            try {
+              await hydrateMissingUsage(orca, store, rootSessionID, runs)
+            } catch (error) {
+              console.warn("[orca] failed to hydrate child session usage", error)
+            }
             // Ordinary state access is also the natural point to migrate a
             // restarted root's old per-run instructions. This is cached per
             // root: the first call may scan once, later calls return with no

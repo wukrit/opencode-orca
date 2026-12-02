@@ -16,8 +16,8 @@ release-readiness work in this checkout is not yet committed; see
 - `orca` primary agent with native `instructions.selected/unselected` mode text
 - Four hidden roster subagents: `orca-builder`, `orca-general`, `orca-reviewer`,
   `orca-researcher`
-- `orca_dispatch` — validates orders, captures a baseline, spawns native `subagent`
-  children in parallel, and persists a run ledger
+- `orca_dispatch` — validates orders, captures a baseline, spawns ready independent orders
+  in parallel waves (batched at `maxOrders`), and persists a run ledger
 - `orca_verify` — run-scoped verification: requires VCS and baseline evidence, subtracts
   the baseline, attributes paths, runs acceptance checks, re-reads the tree after checks,
   fingerprints the verdict, and fails closed on incomplete evidence
@@ -29,9 +29,10 @@ release-readiness work in this checkout is not yet committed; see
   and pre-bind report buffering
 - `orca.state` RPC plus `changed` events; verified verdicts are marked stale when the
   tree fingerprint no longer matches
-- Desktop Run panel with evidence, incomplete-check warnings, open-child, native Review diff,
-  and Unverified labels; its controller follows the session's current server, coalesces
-  change-event bursts, and drops stale responses
+- Desktop **Orca Run** panel: a flat list of subagents across the session's runs, with
+  active work and recent history kept apart, one-line goals, agent/model/token metadata,
+  accurate stages, and native child-session navigation; its controller follows the
+  session's current server, coalesces change-event bursts, and drops stale responses
 - Opt-in diagnostics with bounded in-memory retention, a closed event/data allowlist,
   hashed session IDs, and a filtered `diagnosticsExport` RPC; off unless
   `diagnostics.enabled` is exactly `true`
@@ -39,7 +40,7 @@ release-readiness work in this checkout is not yet committed; see
   and linked worktrees
 - Bounded per-root run context in `instructions.entry`: one entry per root, capped at 8
   runs and 1800 characters, actionable runs first, with an honest overflow pointer to the
-  Run panel. Old `orca.run.*` entries are migrated on the first change or state access and
+  Orca Run panel. Old `orca.run.*` entries are migrated on the first change or state access and
   removed in full, so runs survive compaction without unbounded growth
 - Single `bun run check` gate covering typecheck, all tests, and the GUI bundle build
 
@@ -51,11 +52,11 @@ Known limitations:
 - Ignored-file mutations are outside VCS fingerprint coverage.
 - The `prune`/update race is dormant because `prune` has no production caller; fix it
   before enabling prune.
-- The model-visible run context is a bounded digest, not the full ledger: settled runs
+- A run's model-visible context is a bounded digest, not the full ledger: settled runs
   beyond the run/character cap are omitted from `instructions.entry` and remain available
-  through the Run panel and `orca.state`. The digest says more runs exist rather than
+  through the Orca Run panel and `orca.state`. The digest says more runs exist rather than
   printing a unique total it cannot know without unbounded id tracking.
-- The Run tab title is static and the panel needs final visual polish.
+- The Orca Run tab title is static.
 - Diagnostics are intentionally in-memory only per plugin context; export before a server
   restart if you need to keep the events.
 - Final chat reports are point-in-time snapshots; the RPC and panel show when a verdict
@@ -116,7 +117,9 @@ as one `[orca-diag]` JSON line:
 
 `maxEvents` defaults to 1000 and clamps to the hard cap of 5000. The other implemented
 options are `maxOrders` (default 8), `defaultChecks`, `defaultAgent` (default
-`orca-general`), and `reviewerAgent` (default `orca-reviewer`).
+`orca-general`), and `reviewerAgent` (default `orca-reviewer`). A dispatch with more orders
+than `maxOrders` is rejected, so a larger ready set is sent in further batches at that
+limit; Orca never raises or bypasses the option itself.
 
 Orca registers a custom `defaultAgent`/`reviewerAgent` alias only when that id does not
 already exist. A custom `reviewerAgent` counts as read-only only when Orca created the
@@ -125,18 +128,34 @@ orders fail closed unless the agent is a registered read-only one.
 
 ## Use
 
-Ask for a multi-part change. Orca splits it into orders and calls `orca_dispatch`.
+Ask Orca for an answer, a plan, or a multi-part change. Orca routes by deliverable: an answer
+or plan stays in chat (a plan may use genuinely needed independent research), and an
+explicit request to execute is dispatched without a second approval. Every ready piece that
+is independently actionable goes out in the same parallel wave, even if small; spawn cost
+is not a reason to serialize. A real data dependency or overlapping write scopes wait for
+the next wave. A ready set larger than `maxOrders` is sent in further batches at that
+limit. Orca gives each worker the shared objective, constraints, decisions, interfaces, and
+facts plus that lane's deliverable, sources, and acceptance, never a transcript.
 Children run in the background; reports arrive as native `<background-result>` messages.
-The Run panel shows the ledger for the current session.
+The Orca Run panel lists the session's subagents.
 
 Run ids look like `run_94b9c47da398`.
 
-## Run panel
+## Orca Run panel
 
-The desktop panel shows the session's runs, orders grouped by stage, acceptance and
-reviewer evidence (including incomplete checks), open decisions, changed files with the
-native diff, an open-child action, and unattributed changes. It labels a returned child
-`Unverified` and marks a verified order stale when the tree changes. The controller reads
+The desktop panel is one flat host-style list across the session's runs. **Running** counts
+only subagents whose stage is actually `running`; queued work appears on its own compact
+pending line. **Recent** holds returned/unverified, needs-input, parent-side verifying and
+settled subagents with their honest statuses, ordered by the child's actual return time when
+known, then by run update time with stable ids as the tie break. Each row shows the goal on
+one line, then the agent, model and token usage, with the accurate stage at the end. A row
+opens that subagent's native child session when one exists; a row without a child session is
+visibly disabled. Missing model or token metadata reads as unknown, never as zero. A token
+count is the child session's full total (input + output + reasoning + cache read + cache
+write), matching the host's own accounting.
+
+A compact needs-input line appears above the list when an order or decision waits on you.
+Run doctor and diagnostics stay under the collapsed **Details** footer. The controller reads
 the session's current server on each fetch, re-subscribes after a daemon restart or
 re-authentication, coalesces change-event bursts into one refresh, and drops a response a
 newer request overtook. The chat report remains the source of truth on mobile.
@@ -278,7 +297,7 @@ been re-smoked there because the sign-off brief prohibited provider calls.
 
 ### Verified on this checkout
 
-- [x] `bun run check` passes: typecheck, the full suite (431 tests), the GUI bundle build,
+- [x] `bun run check` passes: typecheck, the full suite (470 tests), the GUI bundle build,
       and the `dist/gui-experimental.cjs` existence check.
 - [x] Deterministic lifecycle, restart reconciliation, plugin setup, RPC, GUI controller,
       and view tests pass.
@@ -320,8 +339,8 @@ short note for each step as pass evidence; "the tests pass" is not evidence here
 
 **Desktop controls**
 
-1. Open a session with Orca selected, start a run with one writable order, and open the Run
-   panel.
+1. Open a session with Orca selected, start a run with one writable order, and open the
+   Orca Run panel.
 2. Press **Run doctor**. While it runs the button is disabled and `aria-busy="true"`; when it
    settles a success toast appears, or an error toast naming only the check and code.
 3. With diagnostics disabled, press **Copy diagnostics** and confirm the "Diagnostics are
@@ -329,27 +348,25 @@ short note for each step as pass evidence; "the tests pass" is not evidence here
    clipboard JSON with no prompts, paths, commands, or raw session IDs.
 4. Press **Copy diagnostics** twice quickly while it is busy: the second click is ignored and
    only one toast appears.
-5. Click **Open child** on a returned order: the child session opens in a focused tab.
-6. Click a changed file's **Open diff**: native Review focuses that path. With Review
-   inactive, the "Review is not available for this session." toast appears instead.
+5. Click the row for a subagent with a child session: the child session opens in a focused
+   tab. A row without a child session is disabled.
+6. Confirm Running counts only running subagents, queued appears on its own compact line,
+   Recent is ordered by child return time when available, and each row names its agent,
+   model and tokens.
 7. Switch or reconnect the session's server and confirm the panel follows the new server,
    refetches once, and shows no stale rows or duplicate toasts.
 
-Pass evidence: screenshots or notes for steps 2–7, including the toast text and the child tab
-or focused diff path.
+Pass evidence: screenshots or notes for steps 2–7, including the toast text and the child tab.
 
 **Stale verdict hiding**
 
 1. Dispatch and verify a run with at least one changed file.
-2. Confirm the order shows **Verified** and its verdict, and the run summary counts it as
-   verified.
+2. Confirm the order shows **Verified** in Recent.
 3. Edit one changed file outside Orca so the tree fingerprint changes.
-4. Let the panel refresh or reopen it. The order must show **Verified · tree changed**, the
-   verdict must be absent, and the summary must count it as **stale**, not verified.
-5. Restore the file, verify again, and confirm the verdict returns.
+4. Let the panel refresh or reopen it. The order must show **Stale**, not Verified.
+5. Restore the file, verify again, and confirm **Verified** returns.
 
-Pass evidence: before/after screenshots showing the verdict present, then hidden, with
-"tree changed" and the stale count.
+Pass evidence: before/after screenshots showing Verified, then Stale.
 
 ### Deferred: manual mobile sign-off (human phone check; no automated smoke)
 
@@ -362,7 +379,7 @@ not the mobile app. Do not mark this passed from a desktop test.
    evidence, and the last 500 characters still carry the bottom line.
 3. Answer a plain-chat decision from the phone and confirm the run resumes.
 4. After a compaction or a session reopen, ask the root for status and confirm the bounded
-   `orca.context` instruction entry is enough to recover the runs without the Run panel or
+   `orca.context` instruction entry is enough to recover the runs without the Orca Run panel or
    child browsing.
 5. Confirm entering or leaving Orca on mobile does not double dispatch or change the model.
 
@@ -383,7 +400,7 @@ status reply, plus one note on the phone model and app version.
 ```
 src/index.ts             server plugin: registration, RPC, tracking
 src/rpc.ts               orca.state / diagnosticsExport / doctor + changed event schemas
-src/gui.tsx              desktop GUI entry: Run panel + menu item
+src/gui.tsx              desktop GUI entry: Orca Run panel + menu item
 src/gui/controller.ts    run data controller: fetch, follow, coalesce, stale-drop
 src/gui/panel.tsx        ledger rendering and pure view helpers
 src/orca/types.ts        shared contracts and plugin options

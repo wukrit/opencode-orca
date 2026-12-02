@@ -11,6 +11,7 @@ import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
 import { flushPendingReports } from "./track.ts"
 import { orderId } from "./types.ts"
+import { seedSessionUsage, USAGE_DISPATCH_TIMEOUT_MS } from "./usage.ts"
 import type {
   Baseline,
   BaselineEntry,
@@ -634,12 +635,25 @@ export async function registerDispatch(
                 data: { stage: "running" },
               })
               // A fast child can report before the ledger binds the id; replay any
-              // report that arrived while the order had no child.
+              // report that arrived while the order had no child. Replay comes
+              // first so optional metadata can never delay a real report.
               try {
                 await flushPendingReports(childSessionID, store)
               } catch (error) {
                 console.warn("[orca] failed to flush pending reports", error)
               }
+              // Seed the actual model and totals once binding lands. This is
+              // what catches the implicit default model and any usage event
+              // that raced the bind. It is deadline-bound and cancelled on
+              // timeout, so a hung metadata read cannot hold the dispatch open.
+              await seedSessionUsage(
+                ctx,
+                store,
+                run.id,
+                order.id,
+                childSessionID,
+                USAGE_DISPATCH_TIMEOUT_MS,
+              )
             } catch (error) {
               emitDiagnostic(ctx, {
                 event: "order.stage",

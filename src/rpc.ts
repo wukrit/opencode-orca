@@ -27,6 +27,16 @@ export const orderViewSchema = {
     },
     agent: { type: "string" },
     files: { type: "array", items: { type: "string" } },
+    model: {
+      type: "string",
+      description:
+        "Actual model of the bound child session (`provider/model#variant`). Omitted when unavailable; the requested model is never substituted.",
+    },
+    tokens: {
+      type: "number",
+      description:
+        "Total tokens used by the bound child session: input + output + reasoning + cache read + cache write. Omitted when unavailable, never zero-filled.",
+    },
     childSessionID: { type: "string" },
     verdict: { type: "string", enum: ["verified", "unverified", "failed"] },
     note: { type: "string" },

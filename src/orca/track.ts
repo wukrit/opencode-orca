@@ -12,6 +12,7 @@ import type { OrcaContext } from "./context.ts"
 import type { Order, ReportStatus, Run, Stage } from "./types.ts"
 import type { LedgerStore } from "./types.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
+import { formatModelRef, persistSessionUsage, tokenTotal } from "./usage.ts"
 
 const MAX_NOTE = 500
 const MAX_PENDING_REPORTS = 100
@@ -907,6 +908,18 @@ async function reconcileOnce(
           continue
         }
 
+        // Recover usage missed while the plugin was stopped. The write is a no-op
+        // when the stored totals already match, so reconciliation stays quiet.
+        await persistSessionUsage(
+          store,
+          run.id,
+          order.id,
+          childSessionID,
+          session,
+          signal,
+        )
+        if (signal.aborted) break outer
+
         // `outcome` describes the last completed execution; a recovered execution can be
         // busy while the stored outcome is still "interrupted". Busy wins.
         if (isBusy(session)) {
@@ -1088,6 +1101,8 @@ export const TRACKED_EVENT_TYPES = [
   "session.execution.started",
   "session.execution.failed",
   "session.execution.interrupted",
+  "session.usage.updated",
+  "session.model.selected",
   "session.idle",
 ] as const
 
@@ -1150,6 +1165,56 @@ export async function trackSessions(
         reportGenerations,
         liveDeliveries,
       )
+      return
+    }
+
+    if (type === "session.usage.updated") {
+      const childSessionID = data?.sessionID as string | undefined
+      if (!childSessionID) return
+      // The host reports an absolute per-session total, so a duplicate event is
+      // idempotent and must replace a stored value rather than add to it.
+      const tokens = tokenTotal(data?.tokens)
+      if (tokens === undefined) return
+
+      const found = await store.findByChild(childSessionID)
+      if (
+        !found ||
+        (found.order.tokens !== undefined && found.order.tokens >= tokens)
+      ) {
+        return
+      }
+
+      await store.update(found.run.id, (run) => {
+        const order = run.orders.find(
+          (candidate) =>
+            candidate.id === found.order.id &&
+            candidate.childSessionID === childSessionID,
+        )
+        if (!order) return
+        if (order.tokens !== undefined && order.tokens >= tokens) return
+        order.tokens = tokens
+      })
+      return
+    }
+
+    if (type === "session.model.selected") {
+      const childSessionID = data?.sessionID as string | undefined
+      if (!childSessionID) return
+      const model = formatModelRef(data?.model)
+      if (model === undefined) return
+
+      const found = await store.findByChild(childSessionID)
+      if (!found || found.order.sessionModel === model) return
+
+      await store.update(found.run.id, (run) => {
+        const order = run.orders.find(
+          (candidate) =>
+            candidate.id === found.order.id &&
+            candidate.childSessionID === childSessionID,
+        )
+        if (!order) return
+        order.sessionModel = model
+      })
       return
     }
 

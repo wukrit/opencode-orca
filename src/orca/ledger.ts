@@ -615,6 +615,13 @@ export class StorageLedger implements PanelLedgerStore {
 
       Object.assign(order, patch)
 
+      // Usage belongs to one child session. A different child is a different
+      // run of work, so old totals and an old resolved model must not follow it.
+      if (childChanged) {
+        if (!Object.hasOwn(patch, "tokens")) order.tokens = undefined
+        if (!Object.hasOwn(patch, "sessionModel")) order.sessionModel = undefined
+      }
+
       if (
         order.verify !== undefined &&
         !Object.hasOwn(patch, "verify") &&
@@ -635,8 +642,21 @@ export class StorageLedger implements PanelLedgerStore {
       const order = run.orders.find((candidate) => candidate.id === orderID)
       if (!order) return
 
+      const childChanged =
+        patch !== undefined &&
+        Object.hasOwn(patch, "childSessionID") &&
+        patch.childSessionID !== order.childSessionID
       if (patch) Object.assign(order, patch)
       order.stage = stage
+
+      // A rebind starts a different child session; its usage has not been read
+      // yet and the previous child's totals must not be attributed to it.
+      if (childChanged) {
+        if (!patch || !Object.hasOwn(patch, "tokens")) order.tokens = undefined
+        if (!patch || !Object.hasOwn(patch, "sessionModel")) {
+          order.sessionModel = undefined
+        }
+      }
 
       // Verification is only valid for the tree and report it was computed
       // from. Any later stage (resume, new report, failure) invalidates it.
@@ -941,6 +961,18 @@ function normalizeRun(run: Run): Run {
   for (const order of run.orders) {
     if (!Array.isArray(order.files)) order.files = []
     if (!Array.isArray(order.acceptance)) order.acceptance = []
+    // Malformed persisted usage is unavailable, not a made-up value. Clearing
+    // it also lets the state read hydrate it from the child session again.
+    if (
+      typeof order.tokens !== "number" ||
+      !Number.isFinite(order.tokens) ||
+      order.tokens < 0
+    ) {
+      delete order.tokens
+    }
+    if (typeof order.sessionModel !== "string" || order.sessionModel.trim() === "") {
+      delete order.sessionModel
+    }
   }
   return run
 }

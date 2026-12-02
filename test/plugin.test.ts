@@ -1001,6 +1001,189 @@ describe("orca.state RPC", () => {
   })
 })
 
+describe("orca.state usage hydration", () => {
+  const tokenUsage = {
+    input: 10,
+    output: 20,
+    reasoning: 30,
+    cache: { read: 40, write: 50 },
+  }
+
+  test("fills a historical order from its child session, keeping the requested model separate", async () => {
+    const harness = createHarness()
+    const run = makeRun({ id: "run_usage_history", stage: "returned" })
+    const order = run.orders[0]!
+    order.childSessionID = "ses_child_usage"
+    order.model = "requested/model#high"
+    registerRun(harness, run)
+    harness.ctx.session.list = async (input: any) => {
+      expect(input.parentID).toBe("ses_root")
+      return {
+        data: [
+          {
+            id: "ses_child_usage",
+            model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+            tokens: tokenUsage,
+          },
+        ],
+        cursor: {},
+      }
+    }
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const handlers = harness.rpcRegistrations[0]!.handlers
+      const output = await handlers.state({ rootSessionID: "ses_root" }, {} as any)
+      const view = output.runs[0]
+      assertSchema(runViewSchema, view)
+      expect(view.orders[0]).toMatchObject({
+        model: "opencode-go/deepseek-v4.1-flash",
+        tokens: 150,
+      })
+
+      const stored = harness.values.get(`orca/run/${run.id}`) as Run
+      expect(stored.orders[0]!.model).toBe("requested/model#high")
+      expect(stored.orders[0]!.sessionModel).toBe("opencode-go/deepseek-v4.1-flash")
+      expect(stored.orders[0]!.tokens).toBe(150)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("leaves unavailable history absent and caches the miss instead of polling", async () => {
+    const harness = createHarness()
+    const run = makeRun({ id: "run_usage_missing", stage: "returned" })
+    run.orders[0]!.childSessionID = "ses_child_deleted"
+    run.orders[0]!.model = "requested/model"
+    registerRun(harness, run)
+    let listCalls = 0
+    harness.ctx.session.list = async () => {
+      listCalls += 1
+      return { data: [], cursor: {} }
+    }
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const handlers = harness.rpcRegistrations[0]!.handlers
+      const first = await handlers.state({ rootSessionID: "ses_root" }, {} as any)
+      assertSchema(runViewSchema, first.runs[0])
+      expect("model" in first.runs[0].orders[0]).toBe(false)
+      expect("tokens" in first.runs[0].orders[0]).toBe(false)
+
+      const second = await handlers.state({ rootSessionID: "ses_root" }, {} as any)
+      expect("tokens" in second.runs[0].orders[0]).toBe(false)
+      // The negative cache keeps a refresh from re-reading a missing child.
+      expect(listCalls).toBe(1)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("a hung hydration read cannot hold the state response open", async () => {
+    const harness = createHarness()
+    const run = makeRun({ id: "run_usage_hung", stage: "verified" })
+    run.orders[0]!.childSessionID = "ses_child_hung"
+    registerRun(harness, run)
+    harness.ctx.session.list = () => new Promise(() => {})
+    harness.ctx.session.get = () => new Promise(() => {})
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const handlers = harness.rpcRegistrations[0]!.handlers
+      const started = Date.now()
+      const output = await handlers.state({ rootSessionID: "ses_root" }, {} as any)
+      expect(Date.now() - started).toBeLessThan(3_000)
+      assertSchema(runViewSchema, output.runs[0])
+      expect("tokens" in output.runs[0].orders[0]).toBe(false)
+      expect("model" in output.runs[0].orders[0]).toBe(false)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("falls back to a direct child read when the host has no session list", async () => {
+    const harness = createHarness()
+    const run = makeRun({ id: "run_usage_direct", stage: "verified" })
+    run.orders[0]!.childSessionID = "ses_child_direct"
+    registerRun(harness, run)
+    harness.ctx.session.get = async ({ sessionID }: { sessionID: string }) => ({
+      id: sessionID,
+      model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+      tokens: tokenUsage,
+    })
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const handlers = harness.rpcRegistrations[0]!.handlers
+      const output = await handlers.state({ rootSessionID: "ses_root" }, {} as any)
+      assertSchema(runViewSchema, output.runs[0])
+      expect(output.runs[0].orders[0]).toMatchObject({
+        model: "opencode-go/deepseek-v4.1-flash",
+        tokens: 150,
+      })
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("keeps a real zero total instead of treating it as unavailable", async () => {
+    const harness = createHarness()
+    const run = makeRun({ id: "run_usage_zero", stage: "returned" })
+    run.orders[0]!.childSessionID = "ses_child_zero"
+    registerRun(harness, run)
+    harness.ctx.session.list = async () => ({
+      data: [
+        {
+          id: "ses_child_zero",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+      ],
+      cursor: {},
+    })
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const handlers = harness.rpcRegistrations[0]!.handlers
+      const output = await handlers.state({ rootSessionID: "ses_root" }, {} as any)
+      assertSchema(runViewSchema, output.runs[0])
+      expect(output.runs[0].orders[0].tokens).toBe(0)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("clears old usage when an order is rebound to another child", async () => {
+    const harness = createHarness()
+    const run = makeRun({ id: "run_usage_rebind", stage: "running" })
+    run.orders[0]!.childSessionID = "ses_old_child"
+    run.orders[0]!.sessionModel = "opencode-go/old-model"
+    run.orders[0]!.tokens = 99
+    registerRun(harness, run)
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      // Bind a new child through the same `setStage` contract the dispatcher uses.
+      const { StorageLedger } = await import("../src/orca/ledger.ts")
+      const ledger = new StorageLedger(harness.ctx.storage)
+      await ledger.setStage(run.id, "W1", "running", { childSessionID: "ses_new_child" })
+
+      const stored = harness.values.get(`orca/run/${run.id}`) as Run
+      expect(stored.orders[0]!.childSessionID).toBe("ses_new_child")
+      expect(stored.orders[0]!.tokens).toBeUndefined()
+      expect(stored.orders[0]!.sessionModel).toBeUndefined()
+    } finally {
+      await cleanup()
+    }
+  })
+})
+
 describe("changed event", () => {
   test("a real dispatch emits changed events with the documented payload", async () => {
     const harness = createHarness()
@@ -1025,6 +1208,25 @@ describe("changed event", () => {
         expect(typeof item.payload.revision).toBe("number")
       }
       expect(harness.summaryWrites.length).toBeGreaterThan(0)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("a hung optional metadata read cannot hold a dispatch open", async () => {
+    const harness = createHarness()
+    harness.setTree(async () => [], async () => [])
+    harness.ctx.session.get = ({ sessionID }: { sessionID: string }) =>
+      sessionID === "ses_root" ? Promise.resolve({ id: sessionID }) : new Promise(() => {})
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const started = Date.now()
+      const result = await dispatch(harness)
+
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(result.output.orders[0].stage).toBe("running")
     } finally {
       await cleanup()
     }
