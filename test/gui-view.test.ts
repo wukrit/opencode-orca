@@ -10,9 +10,21 @@ mock.module("solid-js/jsx-dev-runtime", () => ({
   Fragment: Symbol("fragment"),
 }))
 
-const { decisionLines, evidenceLines, openDecisions, runSummary, stageLabel } = await import(
-  "../src/gui/panel.tsx"
-)
+const {
+  attentionOrders,
+  decisionLines,
+  evidenceLines,
+  evidenceRows,
+  failedChecks,
+  incompleteChecks,
+  openDecisions,
+  orderStatus,
+  problemChecks,
+  runHeadline,
+  runStatus,
+  runSummary,
+  stageLabel,
+} = await import("../src/gui/panel.tsx")
 
 describe("stageLabel", () => {
   test("maps every stage to its user-facing label", () => {
@@ -168,5 +180,220 @@ describe("evidenceLines", () => {
   test("is empty when the view has no evidence", () => {
     expect(evidenceLines(order("1", "running"))).toEqual([])
     expect(evidenceLines({ ...order("1", "running"), checks: [], reasons: [] })).toEqual([])
+  })
+})
+
+describe("evidenceRows", () => {
+  test("keeps check structure while omitting output from passing checks", () => {
+    const rows = evidenceRows({
+      ...order("1", "failed"),
+      checks: [
+        { name: "bun test", passed: true, outputTail: "all good" },
+        { name: "bun run typecheck", passed: false, outputTail: "TS2345" },
+        { name: "bun run smoke", passed: false, outputTail: "still running", incomplete: true },
+      ],
+      reasons: ["acceptance check failed"],
+    })
+    expect(rows).toEqual([
+      { kind: "check", tone: "pass", name: "bun test" },
+      { kind: "check", tone: "fail", name: "bun run typecheck", output: "TS2345" },
+      { kind: "check", tone: "incomplete", name: "bun run smoke", output: "still running" },
+      { kind: "reason", text: "acceptance check failed" },
+    ])
+  })
+
+  test("bounds a noisy output tail", () => {
+    const rows = evidenceRows({
+      ...order("1", "failed"),
+      checks: [{ name: "bun test", passed: false, outputTail: "x".repeat(400) }],
+    })
+    expect(rows[0]).toMatchObject({ kind: "check", tone: "fail" })
+    expect(rows[0]?.kind === "check" ? rows[0].output?.length : undefined).toBe(240)
+  })
+})
+
+describe("check helpers", () => {
+  const mixed: OrderView = {
+    ...order("1", "failed"),
+    checks: [
+      { name: "passed", passed: true, outputTail: "ok" },
+      { name: "failed", passed: false, outputTail: "bad" },
+      { name: "incomplete", passed: false, outputTail: "timeout", incomplete: true },
+    ],
+  }
+
+  test("separates real failures from checks that never finished", () => {
+    expect(failedChecks(mixed).map((check) => check.name)).toEqual(["failed"])
+    expect(incompleteChecks(mixed).map((check) => check.name)).toEqual(["incomplete"])
+  })
+
+  test("problemChecks lists failures then incomplete checks in order", () => {
+    expect(problemChecks(mixed).map((check) => check.name)).toEqual(["failed", "incomplete"])
+    expect(problemChecks(order("1", "verified"))).toEqual([])
+  })
+})
+
+describe("runStatus", () => {
+  test("an open decision outranks failed work and keeps the run readable", () => {
+    const attention = run([{ ...order("1", "failed") }], [decision("d1", "open")])
+    expect(runStatus(attention)).toEqual({ label: "Needs input", tone: "warning" })
+  })
+
+  test("a failed check fails the run even while its order is still running", () => {
+    const failed = {
+      ...order("1", "running"),
+      checks: [{ name: "bun test", passed: false, outputTail: "1 failing" }],
+    }
+    expect(runStatus(run([failed]))).toEqual({ label: "Failed", tone: "attention" })
+  })
+
+  test("an incomplete check is not a failure", () => {
+    const incomplete = {
+      ...order("1", "running"),
+      checks: [{ name: "bun test", passed: false, outputTail: "timeout", incomplete: true }],
+    }
+    expect(runStatus(run([incomplete]))).toEqual({ label: "Incomplete", tone: "warning" })
+  })
+
+  test("a stale verification is not verified and asks for a recheck", () => {
+    const stale = { ...order("1", "verified"), stale: true }
+    expect(runStatus(run([stale]))).toEqual({ label: "Stale", tone: "attention" })
+  })
+
+  test("a returned worker stays unverified", () => {
+    expect(runStatus(run([order("1", "returned")]))).toEqual({ label: "Unverified", tone: "warning" })
+  })
+
+  test("active work reads as in progress", () => {
+    expect(runStatus(run([order("1", "running")]))).toEqual({ label: "In progress", tone: "progress" })
+    expect(runStatus(run([order("1", "verified"), order("2", "queued")]))).toEqual({
+      label: "In progress",
+      tone: "progress",
+    })
+  })
+
+  test("all verified work reads as verified", () => {
+    expect(runStatus(run([order("1", "verified"), order("2", "verified")]))).toEqual({
+      label: "Verified",
+      tone: "success",
+    })
+  })
+
+  test("an empty run and an empty run with a decision read differently", () => {
+    expect(runStatus(run([]))).toEqual({ label: "No orders", tone: "muted" })
+    expect(runStatus(run([], [decision("d1", "open")]))).toEqual({ label: "Needs input", tone: "warning" })
+  })
+})
+
+describe("orderStatus", () => {
+  test("keeps stale, failed, incomplete and returned distinct", () => {
+    expect(orderStatus({ ...order("1", "verified"), stale: true })).toEqual({
+      label: "Stale",
+      tone: "attention",
+    })
+    expect(orderStatus({ ...order("1", "running"), checks: [{ name: "test", passed: false, outputTail: "" }] })).toEqual({
+      label: "Failed",
+      tone: "attention",
+    })
+    expect(
+      orderStatus({
+        ...order("1", "returned"),
+        checks: [{ name: "test", passed: false, outputTail: "", incomplete: true }],
+      }),
+    ).toEqual({ label: "Incomplete", tone: "warning" })
+    expect(orderStatus(order("1", "returned"))).toEqual({ label: "Unverified", tone: "warning" })
+    expect(orderStatus(order("1", "verified"))).toEqual({ label: "Verified", tone: "success" })
+    expect(orderStatus(order("1", "needs-input"))).toEqual({ label: "Needs input", tone: "warning" })
+  })
+})
+
+describe("runHeadline", () => {
+  test("an empty run has no headline", () => {
+    expect(runHeadline(run([]))).toBe("")
+  })
+
+  test("the order that needs attention names the run", () => {
+    expect(runHeadline(run([order("1", "verified"), order("2", "failed"), order("3", "needs-input")]))).toBe(
+      "goal 3",
+    )
+    expect(runHeadline(run([order("1", "verified"), order("2", "failed")]))).toBe("goal 2")
+  })
+
+  test("stale and active work outrank settled work", () => {
+    expect(runHeadline(run([order("1", "verified"), { ...order("2", "verified"), stale: true }]))).toBe("goal 2")
+    expect(runHeadline(run([order("1", "verified"), order("2", "running")]))).toBe("goal 2")
+  })
+
+  test("settled runs keep their first order as the heading", () => {
+    expect(runHeadline(run([order("1", "verified"), order("2", "verified")]))).toBe("goal 1")
+  })
+})
+
+describe("attentionOrders", () => {
+  test("collects failures, incomplete checks and stale verifications once", () => {
+    const failed = {
+      ...order("1", "failed"),
+      stale: true,
+      checks: [
+        { name: "test", passed: false, outputTail: "bad" },
+        { name: "lint", passed: false, outputTail: "timeout", incomplete: true },
+      ],
+    }
+    const incomplete = {
+      ...order("2", "returned"),
+      checks: [{ name: "smoke", passed: false, outputTail: "timeout", incomplete: true }],
+    }
+    const stale = { ...order("3", "verified"), stale: true }
+    const items = attentionOrders(run([failed, order("4", "running"), incomplete, stale, order("5", "verified")]))
+    expect(items.map((item) => item.id)).toEqual(["1", "2", "3"])
+  })
+
+  test("a clean run needs no attention section", () => {
+    expect(attentionOrders(run([order("1", "running"), order("2", "verified")]))).toEqual([])
+  })
+})
+
+describe("integrated run states", () => {
+  test("an empty run reads as an empty, non-alarming state", () => {
+    const fixture = run([])
+    expect(runHeadline(fixture)).toBe("")
+    expect(runStatus(fixture)).toEqual({ label: "No orders", tone: "muted" })
+    expect(attentionOrders(fixture)).toEqual([])
+  })
+
+  test("an active run names the running order and keeps settled work quiet", () => {
+    const fixture = run([
+      {
+        ...order("1", "verified"),
+        checks: [{ name: "bun test", passed: true, outputTail: "ok" }],
+        changedFiles: ["src/gui/panel.tsx"],
+      },
+      {
+        ...order("2", "running"),
+        checks: [{ name: "bun run typecheck", passed: true, outputTail: "ok" }],
+      },
+      order("3", "queued"),
+    ])
+    expect(runHeadline(fixture)).toBe("goal 2")
+    expect(runStatus(fixture)).toEqual({ label: "In progress", tone: "progress" })
+    expect(attentionOrders(fixture)).toEqual([])
+  })
+
+  test("an attention run surfaces the decision, failed check, stale result and incomplete check", () => {
+    const failed = {
+      ...order("1", "failed"),
+      checks: [{ name: "bun test", passed: false, outputTail: "1 failing" }],
+    }
+    const stale = { ...order("2", "verified"), stale: true, reasons: ["tree changed since verification"] }
+    const returned = {
+      ...order("3", "returned"),
+      checks: [{ name: "smoke", passed: false, outputTail: "timeout", incomplete: true }],
+    }
+    const fixture = run([failed, stale, returned, order("4", "verified")], [decision("d1", "open")])
+
+    expect(runHeadline(fixture)).toBe("goal 1")
+    expect(runStatus(fixture)).toEqual({ label: "Needs input", tone: "warning" })
+    expect(attentionOrders(fixture).map((item) => item.id)).toEqual(["1", "2", "3"])
+    expect(runSummary(fixture)).toBe("4 orders · 1 needs input · 1 verified · 1 stale · 1 failed")
   })
 })
