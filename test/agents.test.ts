@@ -165,6 +165,12 @@ describe("registerAgents", () => {
       expect(instructions.selected).toContain("configured maxOrders")
       expect(instructions.selected).toContain("plan-only request")
       expect(instructions.selected).toContain("without execution intent")
+      expect(instructions.selected).toContain("needs-decision")
+      expect(instructions.selected).toContain("resume that same child")
+      expect(instructions.selected).toContain("do not re-plan it or spawn a duplicate")
+      expect(instructions.selected).toContain(
+        "only for a preference, scope or priority tradeoff, credential, budget, or authorization",
+      )
       expect(instructions.selected).toContain("plain chat")
       expect(instructions.selected).toContain(
         "Load the `orca` skill with the skill tool when you need the full doctrine.",
@@ -197,6 +203,14 @@ describe("registerAgents", () => {
       expect(typeof agent.instructions).toBe("string")
       if (typeof agent.instructions === "string") {
         expect(agent.instructions).toContain("You are a Orca worker.")
+        expect(agent.instructions).toContain("Execute the brief as written")
+        expect(agent.instructions).toContain("run the acceptance checks the brief gives you")
+        expect(agent.instructions).toContain("material decision or ambiguity")
+        expect(agent.instructions).toContain("never ask the user")
+        expect(agent.instructions).toContain("resumed with the answer")
+        expect(agent.instructions).toContain(
+          "without restarting or duplicating it",
+        )
         expect(agent.instructions).toContain(
           "status: done|blocked|needs-agent|needs-decision|needs-info|needs-review",
         )
@@ -468,6 +482,11 @@ describe("registerSkill", () => {
     expect(skill.content).toContain("same parallel wave")
     expect(skill.content).toContain("configured `maxOrders`")
     expect(skill.content).toContain("plan-only request")
+    expect(skill.content).toContain("Workers execute the brief")
+    expect(skill.content).toContain("material decision or ambiguity")
+    expect(skill.content).toContain("Resume the same child")
+    expect(skill.content).toContain("needs-decision")
+    expect(skill.content).toContain("Ask the user only for a preference")
     expect(skill.content).toContain("Do not repeat it in their briefs")
     expect(skill.content).toContain(
       "status: done | blocked | needs-agent | needs-decision | needs-info | needs-review",
@@ -533,6 +552,24 @@ describe("parallel dispatch doctrine", () => {
       name: "does not invent, duplicate, or hold back an independent lane",
       parent: ["invent, duplicate, or hold back a lane"],
       skill: ["invent, duplicate, or hold back a lane"],
+    },
+    {
+      name: "decides in-scope worker questions and resumes the same child",
+      parent: ["needs-decision", "resume that same child", "do not re-plan it or spawn a duplicate"],
+      skill: [
+        "Workers execute the brief",
+        "Resume the same child",
+        "create a new order, re-plan the lane, or spawn a duplicate child",
+      ],
+    },
+    {
+      name: "asks the user only for preferences, tradeoffs, or authorization",
+      parent: [
+        "only for a preference, scope or priority tradeoff, credential, budget, or authorization",
+      ],
+      skill: [
+        "Ask the user only for a preference, a scope or priority tradeoff, credentials, budget, or",
+      ],
     },
   ] as const
 

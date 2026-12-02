@@ -141,6 +141,37 @@ The Orca Run panel lists the session's subagents.
 
 Run ids look like `run_94b9c47da398`.
 
+## Decisions and worker models
+
+Workers execute the brief. Routine implementation, test, and tool choices are theirs; they
+do not ask for permission or re-plan. A worker stops only for a material decision or
+ambiguity that would change scope, acceptance, user-visible behavior, data, or needs
+authority it does not have, and returns `status: needs-decision` with the question, options,
+and a recommendation. Orca decides in-scope questions and resumes the same child with the
+answer through OpenCode's native subagent session, so no duplicate child is spawned. Orca
+asks you only for a preference, a scope or priority tradeoff, credentials, budget, or
+authorization.
+
+To run the roster cheaper or at a lower-reasoning variant, set the model on the worker
+agents only:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    // Only the workers you want cheap. The parent and other agents keep their own model.
+    "orca-builder": { "model": "provider/model#low" },
+    "orca-general": { "model": "provider/model#low" }
+  }
+}
+```
+
+Replace `provider/model` with a model you already use and `low` with a variant that model
+actually advertises; if it has no such variant, omit the suffix. Do not set the top-level
+`model`, a provider default, or the Orca parent's model, and do not hardcode a model in Orca
+options or per-order `model` fields unless the user asked for it. A worker without this
+override inherits the session model.
+
 ## Orca Run panel
 
 The desktop panel is one flat host-style list across the session's runs. **Running** counts

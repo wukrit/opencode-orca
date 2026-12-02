@@ -43,6 +43,14 @@ const NEEDS_INPUT_STATUSES: ReadonlySet<string> = new Set([
  */
 const STATUS_LINE = /^[-\s>*_`#]*status\s*:\s*([a-z-]+)\b/gim
 
+/**
+ * The worker footer lists every status separated by pipes. A low-reasoning child
+ * can echo that menu after its real block; the first token must not become the
+ * verdict. Only a pipe followed by another known status is a menu, so a normal
+ * `status: done | note` still counts.
+ */
+const STATUS_MENU_SUFFIX = /^[ \t]*\|[ \t]*([a-z-]+)\b/i
+
 /** Status tokens the doctrine defines; anything else is not a verdict. */
 const REPORT_STATUSES: ReadonlySet<string> = new Set([
   "done",
@@ -144,7 +152,11 @@ function finalStatus(text: string): string | undefined {
   STATUS_LINE.lastIndex = 0
   for (let match = STATUS_LINE.exec(text); match !== null; match = STATUS_LINE.exec(text)) {
     const token = (match[1] ?? "").toLowerCase()
-    if (REPORT_STATUSES.has(token)) status = token
+    if (!REPORT_STATUSES.has(token)) continue
+    const suffix = STATUS_MENU_SUFFIX.exec(text.slice(match.index + match[0].length))
+    const following = (suffix?.[1] ?? "").toLowerCase()
+    if (following !== "" && REPORT_STATUSES.has(following)) continue
+    status = token
   }
   return status
 }

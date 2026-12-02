@@ -451,6 +451,25 @@ describe("subagent reports", () => {
     expect(patch.note).toBe("status: needs-decision\nPick one")
   })
 
+  test("keeps a needs-decision question and recommendation actionable", () => {
+    const text = [
+      "summary: parser behavior needs a choice",
+      "files: src/orca/track.ts (modified)",
+      "checks: bun test — passed",
+      "followups: none",
+      "status: needs-decision",
+      "decision: Keep the current parser? | extend it | replace it | extend it, smallest diff",
+    ].join("\n")
+
+    const patch = subagentReportPatch(text)
+
+    expect(patch.stage).toBe("needs-input")
+    expect(patch.note).toContain("needs-decision")
+    expect(patch.note).toContain("Keep the current parser?")
+    expect(patch.note).toContain("extend it, smallest diff")
+    expect(typeof patch.returnedAt).toBe("number")
+  })
+
   test("the final status block wins over an earlier quoted one", () => {
     // A child may quote the verdict it was replying to before its own block.
     const addressed = [
@@ -470,6 +489,22 @@ describe("subagent reports", () => {
       "summary: found a regression",
     ].join("\n")
     expect(subagentReportPatch(stillOpen).stage).toBe("needs-input")
+  })
+
+  test("does not read the footer status menu as a verdict", () => {
+    const text = [
+      "status: needs-decision",
+      "summary: which parser?",
+      "decision: Extend or replace? | extend | replace | extend",
+      "",
+      "status: done|blocked|needs-agent|needs-decision|needs-info|needs-review",
+      "summary: files: checks: followups: decision:",
+    ].join("\n")
+
+    const patch = subagentReportPatch(text)
+
+    expect(patch.stage).toBe("needs-input")
+    expect(patch.note).toContain("needs-decision")
   })
 })
 
@@ -599,6 +634,45 @@ describe("trackSessions reports", () => {
       expect(needsInput.returnedAt).toBeUndefined()
       expect(returned.note).toBe("resumed")
       expect(returned.returnedAt).toBeUndefined()
+    } finally {
+      stop()
+    }
+  })
+
+  test("a needs-decision return resumes the same child with the answer", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    targetOrder.stage = "verified"
+    targetOrder.verify = verifiedResult()
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(
+        synthetic(
+          "ses_child_1",
+          [
+            "summary: parser behavior needs a choice",
+            "status: needs-decision",
+            "decision: Keep the current parser? | extend it | replace it | extend it",
+          ].join("\n"),
+        ),
+      )
+      await waitFor(() => targetOrder.stage === "needs-input", "decision report")
+
+      expect(targetOrder.note).toContain("Keep the current parser?")
+      expect(typeof targetOrder.returnedAt).toBe("number")
+      expect(targetOrder.verify).toBeUndefined()
+      expect(target.orders).toHaveLength(1)
+
+      feed.push({ type: "session.execution.started", data: { sessionID: "ses_child_1" } })
+      await waitFor(() => targetOrder.stage === "running", "resumed same child")
+
+      expect(targetOrder.childSessionID).toBe("ses_child_1")
+      expect(targetOrder.note).toBe("resumed")
+      expect(targetOrder.returnedAt).toBeUndefined()
+      expect(target.orders).toHaveLength(1)
     } finally {
       stop()
     }
