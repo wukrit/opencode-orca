@@ -2,16 +2,19 @@
 
 Orchestrator mode for OpenCode: the main session plans, delegates, and verifies.
 
-Orca is a **primary agent** beside Build and Plan. When selected, it cannot edit files or
-write them directly; every change goes to a child session through `orca_dispatch`, and
-the run is tracked in a durable ledger.
+Orca is a **primary agent** beside Build and Plan. When selected, it cannot use the
+edit/write tools; it can read, search, run shell checks, and open child sessions. Every
+change to the work goes to a child session through `orca_dispatch`, and the run is tracked
+in a durable ledger.
 
 ## Status
 
-Phase 1 and Phase 2 are complete. `v0.1.0` shipped after the Kimi K3.1 Pro gate at
-`c56759d`, and `v0.2.0` renamed the plugin to Orca. The diagnostics, doctor, and
-release-readiness work in this checkout is not yet committed; see
-[Release readiness](#release-readiness) for exactly what has and has not been run.
+Phase 1 and Phase 2 are complete. The local `v0.1.0` tag marks the Foreman release after
+the Kimi K3.1 Pro gate at `1c9ee8d`, and the local `v0.2.0` tag marks the Foreman→Orca
+rename. Neither tag is on `origin` (it currently has no tags), and `package.json` is still
+`0.1.0` for the current release candidate. The diagnostics, doctor, and release-readiness
+work is committed on `master`; see [Release readiness](#release-readiness) for exactly what
+has and has not been run.
 
 - `orca` primary agent with native `instructions.selected/unselected` mode text
 - Four hidden roster subagents: `orca-builder`, `orca-general`, `orca-reviewer`,
@@ -23,8 +26,9 @@ release-readiness work in this checkout is not yet committed; see
   fingerprints the verdict, and fails closed on incomplete evidence
 - Durable ledger (`ctx.storage`) with stages, child index, root-scoped queues, and startup
   reconciliation; a new report or resume clears old verdicts
-- Ledger-level decisions and notification dedupe are implemented and tested, but no
-  production path writes them yet, so they do not change user-facing behavior
+- Ledger-level decision records and notification dedupe are implemented and tested, but no
+  production path writes them yet: a worker's `needs-decision` report becomes a
+  `needs-input` order, while the structured ledger decision stays empty
 - Session tracker for `session.inbox.enqueued` subagent reports, execution resume/failure,
   and pre-bind report buffering
 - `orca.state` RPC plus `changed` events; verified verdicts are marked stale when the
@@ -65,14 +69,20 @@ Known limitations:
   on desktop/TUI, then steer, answer, and approve from the phone. There is no automated
   phone or mobile-app smoke; the mobile checklist item is a human phone check.
 
-## Install (local)
+## Install from a checkout
+
+Orca is installed from a local checkout rather than a registry version. Clone the
+repository (or use an existing clone), then install dependencies and build the GUI bundle
+in that checkout:
 
 ```bash
+git clone https://github.com/wukrit/opencode-orca.git
+cd opencode-orca
 bun install
 bun run build:gui
 ```
 
-Add the plugin to `opencode.json`:
+Add the plugin to `opencode.json` using that checkout's absolute path:
 
 ```jsonc
 {
@@ -126,6 +136,34 @@ already exist. A custom `reviewerAgent` counts as read-only only when Orca creat
 alias; a canonical or pre-existing agent named there keeps its own contract, so empty-file
 orders fail closed unless the agent is a registered read-only one.
 
+### Update or install on another computer
+
+The `package` value is a filesystem path, not a git ref or version pin, so each computer
+needs its own checkout at the path you name. To update an existing checkout:
+
+```bash
+git -C /absolute/path/to/opencode-orca pull --ff-only
+(cd /absolute/path/to/opencode-orca && bun install && bun run build:gui)
+```
+
+A clone made before the 2026-12-02 one-time history rewrite shares no history with the
+current `master`, so `pull --ff-only` fails there. In that clone, fetch and move `master` to
+the rewritten head instead; this discards local commits on `master`, so check `git status`
+first:
+
+```bash
+git -C /absolute/path/to/opencode-orca fetch origin
+git -C /absolute/path/to/opencode-orca reset --hard origin/master
+```
+
+Then continue with the pull commands above. A fresh clone needs none of this.
+
+Then restart the OpenCode server or desktop that loaded the plugin. To hold a fixed
+revision instead of following the checkout, clone a second copy, check out the commit or
+tag you want there, and point `package` at that clone; updating means changing that path or
+checking out a newer revision and reloading. Do not point `package` at a git URL or a
+version number.
+
 ## Use
 
 Ask Orca for an answer, a plan, or a multi-part change. Orca routes by deliverable: an answer
@@ -166,11 +204,15 @@ agents only:
 }
 ```
 
-Replace `provider/model` with a model you already use and `low` with a variant that model
-actually advertises; if it has no such variant, omit the suffix. Do not set the top-level
-`model`, a provider default, or the Orca parent's model, and do not hardcode a model in Orca
-options or per-order `model` fields unless the user asked for it. A worker without this
-override inherits the session model.
+`#low` is only an example: use a variant the model actually advertises. If the model has no
+variant, omit the suffix; do not append `#low` blindly. Do not set the top-level `model`, a
+provider default, or the Orca parent's model, and do not hardcode a model in Orca options or
+per-order `model` fields unless the user asked for it. A worker without this override
+inherits the session model.
+
+A child that returns `needs-decision` is tracked as a `needs-input` order, not as a
+structured ledger decision. The panel shows the compact needs-input line; opening that row
+shows the child's question and options in its native session.
 
 ## Orca Run panel
 
@@ -178,9 +220,9 @@ The desktop panel is one flat host-style list across the session's runs. **Runni
 only subagents whose stage is actually `running`; queued work appears on its own compact
 pending line. **Recent** holds returned/unverified, needs-input, parent-side verifying and
 settled subagents with their honest statuses, ordered by the child's actual return time when
-known, then by run update time with stable ids as the tie break. Each row shows the goal on
-one line, then the agent, model and token usage, with the accurate stage at the end. A row
-opens that subagent's native child session when one exists; a row without a child session is
+known, then by run update time with stable ids as the tie break. Each row shows the goal and
+its accurate stage on the first line, then the agent, model and token usage. A row opens
+that subagent's native child session when one exists; a row without a child session is
 visibly disabled. Missing model or token metadata reads as unknown, never as zero. A token
 count is the child session's full total (input + output + reasoning + cache read + cache
 write), matching the host's own accounting.
@@ -191,7 +233,7 @@ the session's current server on each fetch, re-subscribes after a daemon restart
 re-authentication, coalesces change-event bursts into one refresh, and drops a response a
 newer request overtook. The chat report remains the source of truth on mobile.
 
-Two actions sit beside the ledger. **Run doctor** calls the bounded no-model `doctor` RPC
+Two actions sit under **Details**. **Run doctor** calls the bounded no-model `doctor` RPC
 and reports only overall health, or the failed check names and codes; it never shows host
 or path detail. **Copy diagnostics** asks `diagnosticsExport` for the oldest 200 events and
 copies them as JSON; the RPC itself accepts a limit up to 1000, but the panel copy is
@@ -328,7 +370,7 @@ been re-smoked there because the sign-off brief prohibited provider calls.
 
 ### Verified on this checkout
 
-- [x] `bun run check` passes: typecheck, the full suite (470 tests), the GUI bundle build,
+- [x] `bun run check` passes: typecheck, the full suite (475 tests), the GUI bundle build,
       and the `dist/gui-experimental.cjs` existence check.
 - [x] Deterministic lifecycle, restart reconciliation, plugin setup, RPC, GUI controller,
       and view tests pass.

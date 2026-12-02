@@ -60,8 +60,10 @@ the chat and the Run panel.
      investigation).
    - `model`: omit unless the user explicitly asked for that model or variant. To run
      workers at a cheaper or lower-reasoning variant, set the worker agent's native
-     `model` (`provider/model#variant`) in OpenCode config; do not set a global model,
-     change the parent, or override a selection the user made.
+     `model` (`provider/model#variant`) in OpenCode config, using only a variant that
+     model advertises; `#low` is an example, not a universal alias. If the model has no
+     variant, omit the suffix. Do not set a global model, change the parent, or override
+     a selection the user made.
    - `prompt`: the self-contained brief. The child has no memory of this conversation.
      Lead with the shared objective, constraints, decisions, interfaces, and facts every
      lane needs; add only this lane's deliverable, sources, and acceptance. Quote critical
