@@ -488,7 +488,3 @@ src/orca/summary.ts      bounded per-root instructions.entry context
 skill/SKILL.md           the doctrine
 scripts/host-smoke.ts    real-host doctor/canonical/worktree smoke harness
 ```
-
-## Acknowledgments
-
-The orchestration doctrine is inspired by [Foreman for Claude Code](https://github.com/ilkemerol/foreman) (MIT).
