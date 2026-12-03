@@ -288,6 +288,19 @@ function clip(value: unknown, max: number, flags: TextFlags): string {
   return `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`
 }
 
+/**
+ * Clip a path or branch without rewriting it: consecutive spaces and tabs are
+ * part of the value. A newline or NUL cannot be a path, so the whole worktree
+ * projection is dropped rather than showing a mangled one.
+ */
+function clipPath(value: unknown, max: number, flags: TextFlags): string | undefined {
+  if (typeof value !== "string") return undefined
+  if (value.includes("\n") || value.includes("\r") || value.includes("\0")) return undefined
+  if (value.length <= max) return value
+  flags.truncated = true
+  return `${value.slice(0, Math.max(0, max - 1))}…`
+}
+
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined
 }
@@ -492,11 +505,26 @@ function runVerdict(run: Run): VerificationVerdict | undefined {
     .filter((verify): verify is NonNullable<Order["verify"]> => verify !== undefined)
   if (verifies.length === 0) return undefined
   if (verifies.some((verify) => verify.verdict === "failed")) return "failed"
-  const allVerified =
-    verifies.length === run.orders.length &&
-    verifies.every((verify) => verify.verdict === "verified") &&
-    verifies.every((verify) => (verify.unattributed ?? []).length === 0)
-  return allVerified ? "verified" : "unverified"
+  // Mirror verify.ts `combinedVerdict`: a reviewed report-only order complements
+  // verified write proof instead of spoiling the legacy run.
+  const unattributedCount = verifies.reduce(
+    (count, verify) => count + (verify.unattributed ?? []).length,
+    0,
+  )
+  const hasFileScopedVerification = run.orders.some(
+    (order) => order.files.length > 0 && order.verify?.verdict === "verified",
+  )
+  const allOrdersSettled = run.orders.every(
+    (order) =>
+      order.verify?.verdict === "verified" ||
+      (isReportOnlyOrder(order) && order.verify?.verdict === "reviewed"),
+  )
+  const verified =
+    hasFileScopedVerification &&
+    verifies.some((verify) => verify.verdict === "verified") &&
+    allOrdersSettled &&
+    unattributedCount === 0
+  return verified ? "verified" : "unverified"
 }
 
 /** A run made only of reviewed, report-only orders: the shared `reviewed` case. */
@@ -655,12 +683,14 @@ function worktreeView(
   if (mission.isolation !== "worktree") return undefined
   const worktree = mission.worktree
   if (!isValidWorktreeRecord(worktree)) return undefined
-  const branch = clip(worktree.branch, TIMELINE_MAX_WORKTREE_CHARS, flags)
-  const directory = clip(worktree.directory, TIMELINE_MAX_WORKTREE_CHARS, flags)
-  const baseBranch =
-    typeof worktree.baseBranch === "string" && worktree.baseBranch.trim() !== ""
-      ? clip(worktree.baseBranch, TIMELINE_MAX_WORKTREE_CHARS, flags)
-      : undefined
+  const branch = clipPath(worktree.branch, TIMELINE_MAX_WORKTREE_CHARS, flags)
+  const directory = clipPath(worktree.directory, TIMELINE_MAX_WORKTREE_CHARS, flags)
+  if (branch === undefined || directory === undefined) return undefined
+  let baseBranch: string | undefined
+  if (typeof worktree.baseBranch === "string" && worktree.baseBranch.trim() !== "") {
+    baseBranch = clipPath(worktree.baseBranch, TIMELINE_MAX_WORKTREE_CHARS, flags)
+    if (baseBranch === undefined) return undefined
+  }
   return {
     branch,
     directory,
@@ -970,6 +1000,44 @@ export async function readMissionsTimeline(
       continue
     }
 
+    // Core evidence first: the optional reads below may only spend whatever
+    // remains of the shared budget.
+    let runs: Run[] = []
+    let runsTruncated = false
+    if (budget <= 0) {
+      runsTruncated = true
+      partial = true
+    } else {
+      const slotsLeft = Math.max(1, Math.min(candidates.length, TIMELINE_MISSION_LIMIT) - collected.length)
+      const take = Math.min(budget, Math.max(1, Math.floor(budget / slotsLeft)))
+      const snapshot = await withinDeadline(
+        deps.ledger.listForStatus(mission.coordinatorSessionID, take),
+        remaining(),
+      )
+      if (snapshot === undefined) {
+        // The read did not finish before the deadline: report what is known
+        // (the mission itself) and flag the timeline honestly.
+        runsTruncated = true
+        partial = true
+      } else {
+        // Defence in depth: only runs rooted at this mission's coordinator may
+        // enter its timeline, even if a faulty ledger returns a foreign one.
+        const owned = snapshot.runs.filter(
+          (entry) => entry.rootSessionID === mission.coordinatorSessionID,
+        )
+        if (owned.length !== snapshot.runs.length) {
+          runsTruncated = true
+          partial = true
+        }
+        runs = owned
+        budget -= Math.min(take, snapshot.runs.length + snapshot.unreadable)
+        if (snapshot.truncated || snapshot.unreadable > 0) {
+          runsTruncated = true
+          partial = true
+        }
+      }
+    }
+
     let worktreeState:
       | { commitsAhead?: number; uncommitted?: boolean | number }
       | undefined
@@ -1001,33 +1069,6 @@ export async function readMissionsTimeline(
         const flags: TextFlags = { truncated: false }
         coordinatorModel = modelValue(read, flags)
         if (flags.truncated) partial = true
-      }
-    }
-
-    let runs: Run[] = []
-    let runsTruncated = false
-    if (budget <= 0) {
-      runsTruncated = true
-      partial = true
-    } else {
-      const slotsLeft = Math.max(1, Math.min(candidates.length, TIMELINE_MISSION_LIMIT) - collected.length)
-      const take = Math.min(budget, Math.max(1, Math.floor(budget / slotsLeft)))
-      const snapshot = await withinDeadline(
-        deps.ledger.listForStatus(mission.coordinatorSessionID, take),
-        remaining(),
-      )
-      if (snapshot === undefined) {
-        // The read did not finish before the deadline: report what is known
-        // (the mission itself) and flag the timeline honestly.
-        runsTruncated = true
-        partial = true
-      } else {
-        runs = snapshot.runs
-        budget -= Math.min(take, runs.length + snapshot.unreadable)
-        if (snapshot.truncated || snapshot.unreadable > 0) {
-          runsTruncated = true
-          partial = true
-        }
       }
     }
 

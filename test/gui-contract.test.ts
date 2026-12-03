@@ -113,6 +113,12 @@ type _OrderCostBasis = Assert<
     EnumValues<OrderSchema["properties"]["costBasis"]>
   >
 >
+type _ReportOnlyLiteral = Assert<
+  Equal<NonNullable<TimelineOrder["reportOnly"]>, EnumValues<OrderSchema["properties"]["reportOnly"]>>
+>
+type _FanoutLiteral = Assert<
+  Equal<NonNullable<TimelineRun["fanout"]>, EnumValues<RunSchema["properties"]["fanout"]>>
+>
 type _CoordinatorCostSource = Assert<
   Equal<
     NonNullable<TimelineCoordinator["costSource"]>,
@@ -150,6 +156,12 @@ describe("GUI mission contract", () => {
       "runID",
       "revision",
     ])
+  })
+
+  test("literal-only flags publish their one allowed value", () => {
+    const runs = missionsOutputSchema.properties.missions.items.properties.runs.items
+    expect(runs.properties.orders.items.properties.reportOnly.enum).toEqual([true])
+    expect(runs.properties.fanout.enum).toEqual([true])
   })
 
   test("the missions input only names the main session", () => {

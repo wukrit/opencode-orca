@@ -581,12 +581,16 @@ export type WorkerOutcome =
 
 /**
  * A reviewed report is its own outcome, never unverified proof. A report-only
- * order that has returned but is not reviewed reads as a report awaiting review.
+ * order that has returned but is not reviewed reads as a report awaiting
+ * review, but only when no stored verdict contradicts it: a malformed report
+ * recorded as `unverified` must still read as the existing Unverified outcome.
  */
 export function workerOutcome(
   bar: Pick<TimelineWorkerBar, "stale" | "status" | "verdict" | "reportOnly">,
 ): WorkerOutcome {
   if (bar.stale) return "stale"
+  if (bar.verdict === "unverified") return "returned"
+  if (bar.verdict === "failed") return "failed"
   if (bar.verdict === "reviewed") return "reviewed"
   if (bar.reportOnly && bar.status === "returned") return "report"
   return bar.status

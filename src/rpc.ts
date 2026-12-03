@@ -297,6 +297,7 @@ export const timelineOrderSchema = {
     verdict: { type: "string", enum: ["verified", "unverified", "failed", "reviewed"] },
     reportOnly: {
       type: "boolean",
+      enum: [true],
       description:
         "The order declared no files, so its report was reviewed rather than proven.",
     },
@@ -319,6 +320,7 @@ export const timelineRunSchema = {
     verdict: { type: "string", enum: ["verified", "unverified", "failed", "reviewed"] },
     fanout: {
       type: "boolean",
+      enum: [true],
       description:
         "A read-only orca_fanout run: it carries no proof verdict.",
     },

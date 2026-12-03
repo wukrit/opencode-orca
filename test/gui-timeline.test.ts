@@ -655,6 +655,12 @@ describe("reviewed and fan-out runs", () => {
               startedAt: 2_000,
               returnedAt: 5_000,
             }),
+            order("malformed", "returned", {
+              reportOnly: true,
+              verdict: "unverified",
+              startedAt: 2_000,
+              returnedAt: 5_000,
+            }),
             order("returned", "returned", { startedAt: 2_000, returnedAt: 5_000 }),
             order("verified", "verified", {
               startedAt: 2_000,
@@ -669,6 +675,9 @@ describe("reviewed and fan-out runs", () => {
     const byID = new Map(timeline.bars.map((bar) => [bar.orderID, bar]))
     expect(workerOutcome(byID.get("reviewed")!)).toBe("reviewed")
     expect(workerOutcome(byID.get("awaiting")!)).toBe("report")
+    // A malformed report recorded as unverified is not awaiting review.
+    expect(workerOutcome(byID.get("malformed")!)).toBe("returned")
+    expect(byID.get("malformed")!.verdict).toBe("unverified")
     expect(workerOutcome(byID.get("returned")!)).toBe("returned")
     expect(workerOutcome(byID.get("verified")!)).toBe("verified")
     expect(byID.get("reviewed")!.verdict).toBe("reviewed")

@@ -224,6 +224,28 @@ describe("missions timeline ownership", () => {
     expect(output.missions[0]!.runs.map((entry) => entry.id)).toEqual(["run_mission"])
   })
 
+  test("a faulty ledger run rooted elsewhere is rejected and flagged", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const ledger = {
+      async listForStatus(): Promise<StatusLedgerSnapshot> {
+        return {
+          runs: [
+            run({ id: "run_owned", rootSessionID: "ses_coord" }),
+            run({ id: "run_foreign", rootSessionID: "ses_other" }),
+          ],
+          indexedRuns: 2,
+          truncated: false,
+          unreadable: 0,
+        }
+      },
+    }
+    const output = await readMissionsTimeline({ missions: store, ledger }, "ses_main")
+    expect(output.missions[0]!.runs.map((entry) => entry.id)).toEqual(["run_owned"])
+    expect(output.missions[0]!.runsTruncated).toBe(true)
+    expect(output.partial).toBe(true)
+  })
+
   test("a mission record whose ownership changed is skipped", async () => {
     const store = new FakeMissionStore()
     store.add(missionRecord())
@@ -1056,6 +1078,35 @@ describe("missions timeline verdicts and fan-out", () => {
     }
   })
 
+  test("a mixed legacy run of verified writes and a reviewed report derives verified", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({
+              id: "W1",
+              files: ["src/a.ts"],
+              stage: "verified",
+              verify: {
+                verdict: "verified",
+                reasons: [],
+                checks: [],
+                attributed: ["src/a.ts"],
+                unattributed: [],
+                at: 3,
+              },
+            }),
+            reviewedOrder("R1"),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.runs[0]!.verdict).toBe("verified")
+  })
+
   test("a fan-out run is flagged and never presents a proof verdict", () => {
     const timeline = buildMissionTimeline({
       mission: missionRecord(),
@@ -1153,6 +1204,30 @@ describe("missions timeline isolation", () => {
     expect("worktree" in legacy).toBe(false)
   })
 
+  test("worktree paths keep whitespace and a newline drops the projection", () => {
+    const spaced = buildMissionTimeline({
+      mission: missionRecord({
+        isolation: "worktree",
+        worktree: { ...validWorktree(), directory: "/tmp/a  b\tc" },
+      }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(spaced.worktree?.directory).toBe("/tmp/a  b\tc")
+
+    const newline = buildMissionTimeline({
+      mission: missionRecord({
+        isolation: "worktree",
+        worktree: { ...validWorktree(), directory: "/tmp/a\nb" },
+      }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(newline.worktree).toBeUndefined()
+  })
+
   test("an injected async reader adds bounded state only for live worktree missions", async () => {
     const store = new FakeMissionStore()
     store.add(
@@ -1191,6 +1266,30 @@ describe("missions timeline isolation", () => {
     const final = output.missions.find((entry) => entry.id === "mis_final")!
     expect("commitsAhead" in final.worktree!).toBe(false)
     expect("uncommitted" in final.worktree!).toBe(false)
+  })
+
+  test("a hung optional reader cannot prevent later missions' runs being read", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_first", coordinatorSessionID: "ses_first" }))
+    store.add(missionRecord({ id: "mis_second", coordinatorSessionID: "ses_second", updatedAt: 100 }))
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: { listForStatus: async (rootSessionID: string) => ({
+          runs: [run({ id: `run_${rootSessionID}`, rootSessionID })],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        }) },
+        // Both optional reads hang; the core run reads must already be done.
+        readModel: () => new Promise(() => {}),
+        deadlineMs: 400,
+      },
+      "ses_main",
+    )
+    expect(
+      output.missions.flatMap((entry) => entry.runs.map((entryRun) => entryRun.id)).sort(),
+    ).toEqual(["run_ses_first", "run_ses_second"])
   })
 
   test("a hung worktree reader cannot hold the missions read past its cap", async () => {

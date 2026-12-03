@@ -10,7 +10,8 @@
  */
 
 import { execFile, execFileSync } from "node:child_process"
-import { realpathSync, statSync } from "node:fs"
+import { realpathSync } from "node:fs"
+import { stat } from "node:fs/promises"
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 
@@ -567,11 +568,6 @@ export async function readWorktreeStateAsync(
   const budget = Number.isFinite(deps.timeoutMs) ? Math.max(0, deps.timeoutMs) : 0
   if (budget <= 0) return undefined
   if (deps.signal?.aborted === true) return undefined
-  try {
-    if (!statSync(worktree.directory).isDirectory()) return undefined
-  } catch {
-    return undefined
-  }
 
   const run = deps.run ?? defaultAsyncGitRunner
   const deadlineAt = Date.now() + budget
@@ -609,6 +605,14 @@ async function readAsyncState(
   deadlineAt: number,
   signal: AbortSignal,
 ): Promise<WorktreeState | undefined> {
+  // The directory check is async too, so the whole read stays non-blocking and
+  // inside the raced deadline.
+  try {
+    if (!(await stat(worktree.directory)).isDirectory()) return undefined
+  } catch {
+    return undefined
+  }
+
   const read = async (args: readonly string[]): Promise<string | undefined> => {
     const timeoutMs = deadlineAt - Date.now()
     if (timeoutMs <= 0 || signal.aborted) return undefined

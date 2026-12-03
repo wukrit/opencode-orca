@@ -526,8 +526,10 @@ carry lane text and a `wakes main session` cue for a decision, a stalled or fail
 or the final report; only those events cross from the coordinator to the main rail. Waits on
 the coordinator rail read `waiting` or `waiting on workers` with their duration.
 
-Reviewed runs and report-only orders show a `Reviewed` state distinct from Verified and
-Unverified, and fan-out runs are labelled as read-only fan-out. A worktree mission's line
+Reviewed runs and a reviewed report-only order show a `Reviewed` state distinct from
+Verified and Unverified; a returned report not yet reviewed shows `Report`, and one whose
+review was recorded as unverified shows `Unverified`. Fan-out runs are labelled as
+read-only fan-out. A worktree mission's line
 shows its branch and a truncated worktree path, with the full path in the tooltip. While the
 mission has not finished, that line also shows commits ahead of the base and an
 uncommitted-work marker when a quick bounded git read succeeds; when it does not, both are

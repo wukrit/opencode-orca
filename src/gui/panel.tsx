@@ -551,6 +551,7 @@ export function MissionPanelView(props: MissionPanelContentProps) {
 
               <Show when={worktree()}>
                 <p class="orca-worktree" title={worktreeText()} aria-label={worktreeText()}>
+                  <span class="orca-sr-only">{worktreeText()}</span>
                   <span class="orca-worktree-branch" aria-hidden="true">
                     {worktree()!.branch}
                   </span>
