@@ -60,7 +60,6 @@ export const MAX_TRACKED_CONTEXT_RUNS = 64
 
 /** Most roots whose derived state is kept in memory. */
 const MAX_RETAINED_CONTEXTS = 64
-
 /** One line's budget inside the digest. */
 const MAX_CONTEXT_LINE_CHARS = 180
 
@@ -76,6 +75,19 @@ const ORCA_SUMMARY = /^(?:Orca|Foreman) run\s+\S+\s*:/i
 const CONTEXT_STATE_PREFIX = "orca/context/"
 const CONTEXT_STATE_VERSION = 2
 const LEGACY_CONTEXT_STATE_VERSION = 1
+
+/**
+ * Run context is injected only into mission coordinator sessions. Legacy runs
+ * may still be rooted at the human's main session; those roots must not leak
+ * worker-run summaries into the human chat.
+ */
+export interface RunContextOptions {
+  /** Cheap synchronous ownership check supplied by the mission store. */
+  isCoordinatorRoot?: (rootSessionID: string) => boolean
+}
+
+/** Roots already scrubbed this process; the legacy cleanup is once per root. */
+const scrubbedNonCoordinatorRoots = new Set<string>()
 
 /** Stage order and the human label used in the summary. */
 const STAGE_LABELS: ReadonlyArray<[Stage, string]> = [
@@ -312,6 +324,7 @@ export function resetSummaryRetention(): void {
   pendingWrites.clear()
   queues.clear()
   contexts.clear()
+  scrubbedNonCoordinatorRoots.clear()
 }
 
 /** Remember a revision as most recently used. Trimming happens after it is pinned. */
@@ -430,6 +443,52 @@ function ownsLegacyEntry(key: string, value: unknown): boolean {
   const runID = key.slice(LEGACY_CONTEXT_PREFIX.length)
   if (CANONICAL_RUN_ID.test(runID)) return true
   return typeof value === "string" && ORCA_SUMMARY.test(value.trim())
+}
+
+/** True only for the root digest this module writes (`orca.context`). */
+function ownsContextEntry(value: unknown): boolean {
+  if (typeof value !== "string") return false
+  const text = value.trim()
+  return text.startsWith("Orca run context:") || text === TAIL
+}
+
+/**
+ * A root that is not a mission coordinator gets no run context at all. Remove
+ * the digest and every legacy per-run entry once per root per process, using
+ * the same ownership checks as the normal migration so user instructions that
+ * merely sit under a reserved prefix are preserved.
+ */
+async function scrubNonCoordinatorRoot(
+  ctx: OrcaContext,
+  rootSessionID: string,
+): Promise<void> {
+  if (scrubbedNonCoordinatorRoots.has(rootSessionID)) return
+  scrubbedNonCoordinatorRoots.add(rootSessionID)
+
+  const entry = ctx.session?.instructions?.entry
+  const list = entry?.list
+  const remove = entry?.remove
+  if (typeof list !== "function" || typeof remove !== "function") return
+
+  let entries: readonly { key: string; value: unknown }[] | undefined
+  try {
+    entries = await list({ sessionID: rootSessionID })
+  } catch {
+    return
+  }
+  for (const item of entries ?? []) {
+    if (!item || typeof item.key !== "string") continue
+    const owned =
+      item.key === CONTEXT_ENTRY_KEY
+        ? ownsContextEntry(item.value)
+        : ownsLegacyEntry(item.key, item.value)
+    if (!owned) continue
+    try {
+      await remove({ sessionID: rootSessionID, key: item.key })
+    } catch {
+      // Best effort: the next process retries the scrub.
+    }
+  }
 }
 
 /** Merge run ids and facts from an already-written digest, for a state reload. */
@@ -840,7 +899,18 @@ async function enqueueRootWrite(
   }
 }
 
-export async function syncRunSummary(ctx: OrcaContext, run: Run): Promise<void> {
+export async function syncRunSummary(
+  ctx: OrcaContext,
+  run: Run,
+  options: RunContextOptions = {},
+): Promise<void> {
+  if (
+    options.isCoordinatorRoot !== undefined &&
+    !options.isCoordinatorRoot(run.rootSessionID)
+  ) {
+    await scrubNonCoordinatorRoot(ctx, run.rootSessionID)
+    return
+  }
   const seen = latestRevision.get(run.id)
   if (seen !== undefined && run.revision < seen) return
 
@@ -878,7 +948,15 @@ export async function syncRunSummary(ctx: OrcaContext, run: Run): Promise<void> 
 export async function warmRunContext(
   ctx: OrcaContext,
   rootSessionID: string,
+  options: RunContextOptions = {},
 ): Promise<void> {
+  if (
+    options.isCoordinatorRoot !== undefined &&
+    !options.isCoordinatorRoot(rootSessionID)
+  ) {
+    await scrubNonCoordinatorRoot(ctx, rootSessionID)
+    return
+  }
   const context = contextFor(rootSessionID)
   // Ordinary state access can happen on every panel refresh. Join an in-flight
   // warm, or return once this root has finished loading, without another

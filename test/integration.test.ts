@@ -11,6 +11,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
+import type { MissionLookup } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import { registerDispatch } from "../src/orca/dispatch.ts"
 import { StorageLedger } from "../src/orca/ledger.ts"
@@ -28,6 +29,19 @@ import type {
   Stage,
   StorageLike,
 } from "../src/orca/types.ts"
+
+/** Dispatch and verify are coordinator-only; this fake binds every session. */
+const LIVE_MISSIONS: MissionLookup = {
+  findByCoordinator: async (sessionID: string) => ({
+    id: "mission_test",
+    mainSessionID: "ses_main",
+    coordinatorSessionID: sessionID,
+    state: "running",
+    goal: "integration mission",
+    updatedAt: 0,
+  }),
+  listByMain: async () => [],
+}
 
 // ---------------------------------------------------------------------------
 // Storage
@@ -234,7 +248,7 @@ class FakeHost {
   /** The per-call context OpenCode hands to a tool's execute. */
   execution(): any {
     return {
-      agent: "orca",
+      agent: "orca-coordinator",
       sessionID: this.rootSessionID,
       tool: {
         call: (name: string, input: any) =>
@@ -260,8 +274,8 @@ class FakeHost {
 
 async function register(host: FakeHost, store: LedgerStore, options: OrcaOptions = {}) {
   const ctx = host.ctx()
-  await registerDispatch(ctx, store, options)
-  await registerVerify(ctx, store, options)
+  await registerDispatch(ctx, store, options, [], LIVE_MISSIONS)
+  await registerVerify(ctx, store, options, [], LIVE_MISSIONS)
   const dispatch = host.tools.get("orca_dispatch")
   const verify = host.tools.get("orca_verify")
   if (!dispatch || !verify) throw new Error("orca tools were not registered")
@@ -277,7 +291,7 @@ interface Started {
   ledger: StorageLedger
   runID: string
   verify: any
-  output: { runID: string; orders: { id: string; stage: Stage; childSessionID?: string }[] }
+  output: { runID: string; orders: { id: string; agent: string; stage: Stage; childSessionID?: string }[] }
 }
 
 async function startRun(
@@ -404,7 +418,11 @@ describe("two-order lifecycle", () => {
       ["do api", "ses_api"],
       ["do ui", "ses_ui"],
     ])
-    host.subagent = (input: any) => ({ metadata: { sessionID: children.get(input.prompt) } })
+    host.subagent = (input: any) => ({
+      metadata: {
+        sessionID: children.get(String(input.prompt).split("\n").at(-1) ?? ""),
+      },
+    })
 
     const started = await startRun(host, storage, [
       {
@@ -424,8 +442,8 @@ describe("two-order lifecycle", () => {
     ])
 
     expect(started.output.orders).toEqual([
-      { id: "api", stage: "running", childSessionID: "ses_api" },
-      { id: "ui", stage: "running", childSessionID: "ses_ui" },
+      { id: "api", agent: "orca-general", stage: "running", childSessionID: "ses_api" },
+      { id: "ui", agent: "orca-general", stage: "running", childSessionID: "ses_ui" },
     ])
 
     const selected = (await started.ledger.get(started.runID))!

@@ -267,6 +267,12 @@ export interface OrcaOptions {
   mobilePrefixEntry?: boolean
   /** Enable the optional `/orca` command. */
   command?: boolean
+  /**
+   * Experimental: create the coordinator as a native child of the main session
+   * (`parentID: mainSessionID`) instead of an independent session. Default
+   * false; native children auto-report idles, so this is host-testing only.
+   */
+  coordinatorParent?: boolean
   /** Opt-in, redacted, bounded diagnostics. Disabled by default. */
   diagnostics?: DiagnosticsOptions
 }

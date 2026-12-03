@@ -3,12 +3,14 @@ import { createHash } from "node:crypto"
 import { Effect } from "effect"
 import {
   childSessionIDFrom,
+  composeChildPrompt,
   makeBaseline,
   registerDispatch,
   validateDispatch,
 } from "../src/orca/dispatch.ts"
 import { StorageLedger } from "../src/orca/ledger.ts"
 import { trackSessions } from "../src/orca/track.ts"
+import type { MissionLookup } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import type {
   CreateRunInput,
@@ -19,6 +21,19 @@ import type {
   Run,
   Stage,
 } from "../src/orca/types.ts"
+
+/** Dispatch is coordinator-only; every execution helper binds this live mission. */
+const LIVE_MISSIONS: MissionLookup = {
+  findByCoordinator: async (sessionID: string) => ({
+    id: "mission_test",
+    mainSessionID: "ses_main",
+    coordinatorSessionID: sessionID,
+    state: "running",
+    goal: "test mission",
+    updatedAt: 0,
+  }),
+  listByMain: async () => [],
+}
 
 function diffEntry(file: string, patch = `@@ ${file} @@`) {
   return { file, patch, additions: 1, deletions: 0, status: "modified" }
@@ -591,6 +606,54 @@ describe("childSessionIDFrom", () => {
   })
 })
 
+describe("composeChildPrompt", () => {
+  test("sends goal, files, acceptance and the original prompt for a write order", () => {
+    const order: Order = {
+      id: "W1",
+      goal: "Implement the parser",
+      files: ["src/parser.ts", "test/parser.test.ts"],
+      acceptance: ["bun test parser", "bun run typecheck"],
+      agent: "orca-general",
+      prompt: "Do the work carefully.",
+      stage: "queued",
+      createdAt: 1,
+    }
+
+    expect(composeChildPrompt(order)).toBe(
+      [
+        "Goal: Implement the parser",
+        "Write only these files:",
+        "- src/parser.ts",
+        "- test/parser.test.ts",
+        "Acceptance:",
+        "- bun test parser",
+        "- bun run typecheck",
+        "",
+        "Do the work carefully.",
+      ].join("\n"),
+    )
+  })
+
+  test("marks a read-only order and omits an empty acceptance section", () => {
+    const order: Order = {
+      id: "W2",
+      goal: "Review the change",
+      files: [],
+      acceptance: [],
+      agent: "orca-reviewer",
+      prompt: "Review only.",
+      stage: "queued",
+      createdAt: 1,
+    }
+
+    expect(composeChildPrompt(order)).toBe(
+      ["Goal: Review the change", "Read-only: do not write files.", "", "Review only."].join(
+        "\n",
+      ),
+    )
+  })
+})
+
 describe("registerDispatch guards", () => {
   async function captureTool() {
     let tool: { execute: (input: unknown, context: any) => Promise<unknown> } | undefined
@@ -607,7 +670,7 @@ describe("registerDispatch guards", () => {
       },
     } as unknown as OrcaContext
 
-    await registerDispatch(ctx, {} as LedgerStore, {})
+    await registerDispatch(ctx, {} as LedgerStore, {}, [], LIVE_MISSIONS)
     if (!tool) throw new Error("orca_dispatch was not registered")
     return tool
   }
@@ -623,27 +686,28 @@ describe("registerDispatch guards", () => {
       },
     } as unknown as OrcaContext
 
-    await registerDispatch(ctx, {} as LedgerStore, {})
+    await registerDispatch(ctx, {} as LedgerStore, {}, [], LIVE_MISSIONS)
 
     expect(added.name).toBe("orca_dispatch")
     expect(added.options).toEqual({ codemode: false })
     expect(added.input.required).toEqual(["orders"])
     expect(added.output.required).toEqual(["runID", "orders"])
+    expect(added.output.properties.orders.items.required).toEqual(["id", "agent", "stage"])
   })
 
-  test("refuses to run for any agent other than orca", async () => {
+  test("refuses to run for a roster worker", async () => {
     const tool = await captureTool()
 
     await expect(
       tool.execute({ orders: [{ goal: "g", prompt: "p" }] }, { agent: "orca-general" }),
-    ).rejects.toThrow("orca_dispatch is only available to the Orca agent.")
+    ).rejects.toThrow("orca_dispatch is only available to the Orca coordinator agent")
   })
 
   test("surfaces validation errors as one joined message", async () => {
     const tool = await captureTool()
 
     await expect(
-      tool.execute({ orders: [{ goal: "g", prompt: "  " }] }, { agent: "orca" }),
+      tool.execute({ orders: [{ goal: "g", prompt: "  " }] }, { agent: "orca-coordinator" }),
     ).rejects.toThrow("prompt must be a non-empty string")
   })
 })
@@ -692,20 +756,20 @@ describe("registerDispatch execution", () => {
       vcs: { status: async () => [], diff: async () => [] },
     } as unknown as OrcaContext
 
-    await registerDispatch(ctx, store, {})
+    await registerDispatch(ctx, store, {}, [], LIVE_MISSIONS)
     if (!tool) throw new Error("orca_dispatch was not registered")
 
     const executed = (await tool.execute(
       { orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }] },
       {
-        agent: "orca",
+        agent: "orca-coordinator",
         sessionID: "ses_root",
         tool: { call: () => Effect.succeed(result) },
       },
     )) as any
     const output = (executed?.output ?? executed) as {
       runID: string
-      orders: { id: string; stage: Stage; childSessionID?: string }[]
+      orders: { id: string; agent: string; stage: Stage; childSessionID?: string }[]
     }
     return { output, stages }
   }
@@ -808,6 +872,7 @@ interface HarnessOptions {
   status?: () => Promise<unknown>
   diff?: () => Promise<unknown>
   store?: LedgerStore
+  missions?: MissionLookup
 }
 
 async function makeHarness(options: HarnessOptions) {
@@ -877,7 +942,7 @@ async function makeHarness(options: HarnessOptions) {
     },
   } as unknown as OrcaContext
 
-  await registerDispatch(ctx, store, {})
+  await registerDispatch(ctx, store, {}, [], options.missions ?? LIVE_MISSIONS)
   if (!tool) throw new Error("orca_dispatch was not registered")
 
   const handler =
@@ -887,7 +952,7 @@ async function makeHarness(options: HarnessOptions) {
     const executed = (await tool.execute(
       { orders: options.orders },
       {
-        agent: "orca",
+        agent: "orca-coordinator",
         sessionID: "ses_root",
         tool: {
           call: (_name: string, args: any) => {
@@ -903,7 +968,7 @@ async function makeHarness(options: HarnessOptions) {
     )) as any
     return (executed?.output ?? executed) as {
       runID: string
-      orders: { id: string; stage: Stage; childSessionID?: string }[]
+      orders: { id: string; agent: string; stage: Stage; childSessionID?: string }[]
     }
   }
 
@@ -918,7 +983,7 @@ describe("registerDispatch failure modes", () => {
         { id: "bad", goal: "bad", prompt: "bad", files: ["src/b.ts"] },
       ],
       subagent: (args) => {
-        if (args.prompt === "bad") throw new Error("child exploded")
+        if (args.prompt.endsWith("bad")) throw new Error("child exploded")
         return { metadata: { sessionID: "ses_ok" } }
       },
     })
@@ -927,8 +992,8 @@ describe("registerDispatch failure modes", () => {
 
     expect(harness.spawns).toHaveLength(2)
     expect(output.orders).toEqual([
-      { id: "ok", stage: "running", childSessionID: "ses_ok" },
-      { id: "bad", stage: "failed" },
+      { id: "ok", agent: "orca-general", stage: "running", childSessionID: "ses_ok" },
+      { id: "bad", agent: "orca-general", stage: "failed" },
     ])
     expect(harness.run.orders.find((order) => order.id === "bad")?.note).toContain(
       "child exploded",
@@ -954,7 +1019,9 @@ describe("registerDispatch failure modes", () => {
 
     const output = await harness.execute()
 
-    expect(output.orders).toEqual([{ id: "W1", stage: "failed" }])
+    expect(output.orders).toEqual([
+      { id: "W1", agent: "orca-general", stage: "failed" },
+    ])
     expect(harness.stages).toEqual([
       { orderID: "W1", stage: "failed", patch: { note: "Error: no capacity" } },
     ])
@@ -978,7 +1045,7 @@ describe("registerDispatch failure modes", () => {
         { id: "silent", goal: "silent", prompt: "silent", files: ["src/b.ts"] },
       ],
       subagent: (args) => {
-        if (args.prompt === "note") throw new Error("child exploded")
+        if (args.prompt.endsWith("note")) throw new Error("child exploded")
         return { metadata: {} }
       },
     })
@@ -996,6 +1063,70 @@ describe("registerDispatch failure modes", () => {
     expect(silent?.stage).toBe("failed")
     expect(silent?.note).toBe("subagent returned no session id")
     expect(typeof silent?.returnedAt).toBe("number")
+  })
+
+  test("an accepted dispatch notes mission progress best-effort", async () => {
+    const notes: string[] = []
+    const missions: MissionLookup = {
+      ...LIVE_MISSIONS,
+      noteProgress: async (sessionID) => {
+        notes.push(sessionID)
+      },
+    }
+    const harness = await makeHarness({
+      orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+      missions,
+    })
+
+    await harness.execute()
+
+    expect(notes).toEqual(["ses_root"])
+  })
+
+  test("a failing progress note never fails an accepted dispatch", async () => {
+    const missions: MissionLookup = {
+      ...LIVE_MISSIONS,
+      noteProgress: async () => {
+        throw new Error("mission store down")
+      },
+    }
+    const harness = await makeHarness({
+      orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+      missions,
+    })
+
+    const output = await harness.execute()
+
+    expect(output.runID).toBe("run_test")
+    expect(harness.calls.create).toBe(1)
+  })
+
+  test("a mission finalized during baseline capture creates no run", async () => {
+    let resolves = 0
+    const missions: MissionLookup = {
+      findByCoordinator: async (sessionID) => {
+        resolves += 1
+        return {
+          id: "mission_test",
+          mainSessionID: "ses_main",
+          coordinatorSessionID: sessionID,
+          state: resolves === 1 ? "running" : "done",
+          goal: "test mission",
+          updatedAt: 0,
+        }
+      },
+      listByMain: async () => [],
+    }
+    const harness = await makeHarness({
+      orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
+      missions,
+    })
+
+    await expect(harness.execute()).rejects.toThrow(
+      "the mission bound to this coordinator session is finished",
+    )
+    expect(harness.calls.create).toBe(0)
+    expect(harness.spawns).toEqual([])
   })
 
   test("rejects when baseline capture fails before creating a run", async () => {
@@ -1024,20 +1155,16 @@ describe("registerDispatch failure modes", () => {
     expect(harness.spawns).toHaveLength(0)
   })
 
-  test("rejects a child-session caller before touching the repo or ledger", async () => {
+  test("allows a coordinator session that carries a parentID", async () => {
     const harness = await makeHarness({
       orders: [{ goal: "g", prompt: "p", files: ["src/a.ts"] }],
-      sessionGet: async () => ({ id: "ses_child", parentID: "ses_root" }),
+      sessionGet: async () => ({ id: "ses_child", parentID: "ses_main" }),
     })
 
-    await expect(harness.execute()).rejects.toThrow(
-      "orca_dispatch is only available to the Orca agent.",
-    )
-    expect(harness.calls.session).toBe(1)
-    expect(harness.calls.status).toBe(0)
-    expect(harness.calls.diff).toBe(0)
-    expect(harness.calls.create).toBe(0)
-    expect(harness.spawns).toHaveLength(0)
+    const output = await harness.execute()
+    expect(output.orders[0]).toMatchObject({ stage: "running" })
+    expect(harness.calls.create).toBe(1)
+    expect(harness.spawns).toHaveLength(1)
   })
 
   test("flushes a report buffered before the child was bound", async () => {
@@ -1065,7 +1192,7 @@ describe("registerDispatch failure modes", () => {
       expect(harness.run.orders[0]!.stage).toBe("returned")
       expect(harness.run.orders[0]!.note).toBe("Finished before binding")
       expect(output.orders).toEqual([
-        { id: "W1", stage: "returned", childSessionID: "ses_late" },
+        { id: "W1", agent: "orca-general", stage: "returned", childSessionID: "ses_late" },
       ])
     } finally {
       stop()
@@ -1106,7 +1233,7 @@ describe("registerDispatch baseline validation", () => {
       const output = await harness.execute()
 
       expect(output.orders).toEqual([
-        { id: "W1", stage: "running", childSessionID: "ses_child" },
+        { id: "W1", agent: "orca-general", stage: "running", childSessionID: "ses_child" },
       ])
       expect(harness.calls.create).toBe(1)
       expect(harness.spawns).toHaveLength(1)

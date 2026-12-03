@@ -6,6 +6,7 @@ import {
   registerVerify,
   treeFingerprint,
 } from "../src/orca/verify.ts"
+import type { MissionLookup } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import type {
   Baseline,
@@ -39,6 +40,7 @@ const VERIFY_DESCRIPTION = [
   "Captures the working tree, subtracts the run baseline, attributes changed paths to orders",
   "by their declared files, and runs the acceptance commands. Returns verified, unverified,",
   "or failed with reasons. Never call an order done without this.",
+  "Pass the runID returned by orca_dispatch; omit it only when exactly one run is active.",
 ].join(" ")
 
 function diffEntry(file: string, patch = `@@ ${file} @@`): DiffEntry {
@@ -132,6 +134,8 @@ interface FakeOptions {
     projectDirectory?: string | null
     projectID?: string | null
   }
+  /** Present when the caller's main session is actually a child session. */
+  sessionParentID?: string
 }
 
 function makeContext(options: FakeOptions = {}) {
@@ -192,7 +196,12 @@ function makeContext(options: FakeOptions = {}) {
       },
     },
     session: {
-      get: async () => undefined,
+      get: async ({ sessionID }: { sessionID: string }) => ({
+        id: sessionID,
+        ...(options.sessionParentID !== undefined
+          ? { parentID: options.sessionParentID }
+          : {}),
+      }),
     },
     location: (() => {
       const source = options.location ?? { directory: "/repo", canonical: "/repo" }
@@ -215,13 +224,27 @@ function makeContext(options: FakeOptions = {}) {
   }
 }
 
+/** Verify is coordinator-only; every capture binds this live mission. */
+const LIVE_MISSIONS: MissionLookup = {
+  findByCoordinator: async (sessionID: string) => ({
+    id: "mission_test",
+    mainSessionID: "ses_main",
+    coordinatorSessionID: sessionID,
+    state: "running",
+    goal: "test mission",
+    updatedAt: 0,
+  }),
+  listByMain: async () => [],
+}
+
 async function captureTool(
   store: LedgerStore,
   options: FakeOptions = {},
   orca: OrcaOptions = {},
+  missions: MissionLookup = LIVE_MISSIONS,
 ) {
   const captured = makeContext(options)
-  await registerVerify(captured.context, store, orca)
+  await registerVerify(captured.context, store, orca, [], missions)
   const tool = captured.tools[0]
   if (!tool) throw new Error("orca_verify was not registered")
   return { ...captured, tool }
@@ -278,9 +301,10 @@ async function runVerify(
   captured: Captured,
   input: VerifyInput = {},
   sessionID = "root",
+  agent = "orca-coordinator",
 ): Promise<VerifyOutput> {
   const result = await captured.tool.execute(input, {
-    agent: "orca",
+    agent,
     sessionID,
     tool: { call: captured.toolCall },
   })
@@ -595,6 +619,55 @@ describe("orca_verify evidence", () => {
       "Orca run belongs to another session.",
     )
     expect(harness.calls.update).toEqual([])
+  })
+
+  test("a second live coordinator cannot verify another mission's run by runID", async () => {
+    const run = makeRun([makeOrder("W1")], {
+      id: "run_coord_a",
+      rootSessionID: "ses_coord_a",
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store)
+
+    await expect(
+      runVerify(tool, { runID: "run_coord_a" }, "ses_coord_b"),
+    ).rejects.toThrow("Orca run belongs to another session.")
+    expect(harness.calls.update).toEqual([])
+  })
+
+  test("a mission finalized during the checks gains no verdict", async () => {
+    const run = makeRun([makeOrder("W1")])
+    const harness = makeStore(run)
+    let state = "running"
+    const missions: MissionLookup = {
+      findByCoordinator: async (sessionID: string) => ({
+        id: "mission_test",
+        mainSessionID: "ses_main",
+        coordinatorSessionID: sessionID,
+        state,
+        goal: "test mission",
+        updatedAt: 0,
+      }),
+      listByMain: async () => [],
+    }
+    const tool = await captureTool(
+      harness.store,
+      {
+        shell: () => {
+          state = "done"
+          return shellOk("ok")
+        },
+      },
+      {},
+      missions,
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toContain("mission is no longer active")
+    expect(harness.calls.update).toEqual([])
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
   })
 
   test("reads bare-array VCS output as well as { data } envelopes", async () => {
@@ -1047,13 +1120,13 @@ describe("orca_verify model-facing evidence", () => {
 })
 
 describe("orca_verify guards", () => {
-  test("refuses to run for any agent other than orca", async () => {
+  test("refuses to run for a worker agent", async () => {
     const harness = makeStore(makeRun([makeOrder("W1")]))
     const tool = await captureTool(harness.store)
 
     await expect(
       tool.tool.execute({}, { agent: "orca-general", sessionID: "root" }),
-    ).rejects.toThrow("orca_verify is only available to the Orca agent.")
+    ).rejects.toThrow("orca_verify is only available to the Orca coordinator agent")
     expect(harness.calls.get).toEqual([])
     expect(harness.calls.active).toEqual([])
     expect(harness.calls.setStage).toBe(0)
@@ -1079,6 +1152,157 @@ describe("orca_verify guards", () => {
     )
     expect(harness.calls.get).toEqual(["run_missing"])
     expect(harness.calls.active).toEqual([])
+  })
+
+  test("main verifies its own legacy run by explicit runID", async () => {
+    const run = makeRun([makeOrder("W1")], {
+      id: "run_legacy",
+      rootSessionID: "ses_main",
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+    })
+
+    const output = await runVerify(tool, { runID: "run_legacy" }, "ses_main", "orca")
+
+    expect(output.verdict).toBe("verified")
+    expect(harness.run!.orders[0]!.stage).toBe("verified")
+  })
+
+  test("main verifies the active legacy run when runID is omitted", async () => {
+    const run = makeRun([makeOrder("W1")], {
+      id: "run_legacy_active",
+      rootSessionID: "ses_main",
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+    })
+
+    const output = await runVerify(tool, {}, "ses_main", "orca")
+
+    expect(output.verdict).toBe("verified")
+    expect(harness.calls.active).toEqual(["ses_main"])
+  })
+
+  test("an accepted coordinator verify notes mission progress", async () => {
+    const notes: string[] = []
+    const missions: MissionLookup = {
+      ...LIVE_MISSIONS,
+      noteProgress: async (sessionID) => {
+        notes.push(sessionID)
+      },
+    }
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(
+      harness.store,
+      {
+        status: [statusEntry("src/a.ts")],
+        diff: [diffEntry("src/a.ts")],
+      },
+      {},
+      missions,
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(notes).toEqual(["root"])
+  })
+
+  test("a failing progress note never fails an accepted verify", async () => {
+    const missions: MissionLookup = {
+      ...LIVE_MISSIONS,
+      noteProgress: async () => {
+        throw new Error("mission store down")
+      },
+    }
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(
+      harness.store,
+      {
+        status: [statusEntry("src/a.ts")],
+        diff: [diffEntry("src/a.ts")],
+      },
+      {},
+      missions,
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+  })
+
+  test("main legacy verification does not note coordinator progress", async () => {
+    const notes: string[] = []
+    const missions: MissionLookup = {
+      ...LIVE_MISSIONS,
+      noteProgress: async (sessionID) => {
+        notes.push(sessionID)
+      },
+    }
+    const run = makeRun([makeOrder("W1")], {
+      id: "run_legacy_note",
+      rootSessionID: "ses_main",
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(
+      harness.store,
+      {
+        status: [statusEntry("src/a.ts")],
+        diff: [diffEntry("src/a.ts")],
+      },
+      {},
+      missions,
+    )
+
+    const output = await runVerify(tool, { runID: "run_legacy_note" }, "ses_main", "orca")
+
+    expect(output.verdict).toBe("verified")
+    expect(notes).toEqual([])
+  })
+
+  test("main is rejected for a mission run and another session's run", async () => {
+    for (const rootSessionID of ["ses_coord_a", "ses_other"]) {
+      const run = makeRun([makeOrder("W1")], {
+        id: "run_foreign",
+        rootSessionID,
+      })
+      const harness = makeStore(run)
+      const tool = await captureTool(harness.store)
+
+      await expect(
+        runVerify(tool, { runID: "run_foreign" }, "ses_main", "orca"),
+      ).rejects.toThrow(/use orca_delegate/)
+      expect(harness.calls.update).toEqual([])
+    }
+  })
+
+  test("workers remain rejected", async () => {
+    const harness = makeStore(makeRun([makeOrder("W1")]))
+    const tool = await captureTool(harness.store)
+
+    await expect(runVerify(tool, {}, "root", "orca-general")).rejects.toThrow(
+      "orca_verify is only available to the Orca coordinator agent",
+    )
+    expect(harness.calls.update).toEqual([])
+  })
+
+  test("a main session that is actually a child session is rejected", async () => {
+    const run = makeRun([makeOrder("W1")], {
+      id: "run_child_main",
+      rootSessionID: "ses_child",
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, { sessionParentID: "ses_parent" })
+
+    await expect(runVerify(tool, {}, "ses_child", "orca")).rejects.toThrow(
+      /use orca_delegate/,
+    )
+    expect(harness.calls.update).toEqual([])
   })
 })
 

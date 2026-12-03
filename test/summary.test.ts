@@ -888,3 +888,75 @@ describe("syncRunSummary bounded root context", () => {
     }
   })
 })
+
+describe("run context ownership", () => {
+  beforeEach(() => {
+    resetSummaryRetention()
+  })
+
+  test("writes run context only when the root is a mission coordinator", async () => {
+    const harness = createHarness()
+    const coordinator = makeRun({
+      id: "run_coord",
+      rootSessionID: "ses_coord",
+      orders: [makeOrder("running")],
+    })
+    await syncRunSummary(harness.ctx, coordinator, {
+      isCoordinatorRoot: (root) => root === "ses_coord",
+    })
+    expect(harness.writes).toHaveLength(1)
+    expect(contextText(harness)).toContain("run_coord")
+
+    const main = makeRun({
+      id: "run_main",
+      rootSessionID: "ses_main",
+      orders: [makeOrder("running")],
+    })
+    await syncRunSummary(harness.ctx, main, {
+      isCoordinatorRoot: (root) => root === "ses_coord",
+    })
+    expect(harness.writes).toHaveLength(1)
+    expect(
+      [...harness.entries.values()].some(
+        (value) => typeof value === "string" && value.includes("run_main"),
+      ),
+    ).toBe(false)
+  })
+
+  test("scrubs a legacy main root once and leaves user entries alone", async () => {
+    const legacy = `${LEGACY_CONTEXT_PREFIX}run_old`
+    const entries = new Map<string, unknown>([
+      [CONTEXT_ENTRY_KEY, "Orca run context: showing 1 run.\nRe-read the orca skill after compaction."],
+      [legacy, "Orca run run_old: 1 order (1 running). Re-read the orca skill after compaction."],
+      ["user.notes", "keep this instruction"],
+    ])
+    const harness = createHarness({ entries })
+    const options = { isCoordinatorRoot: () => false }
+
+    await syncRunSummary(
+      harness.ctx,
+      makeRun({ id: "run_old", rootSessionID: "ses_main" }),
+      options,
+    )
+    expect(harness.writes).toHaveLength(0)
+    expect(harness.entries.has(CONTEXT_ENTRY_KEY)).toBe(false)
+    expect(harness.entries.has(legacy)).toBe(false)
+    expect(harness.entries.get("user.notes")).toBe("keep this instruction")
+
+    const removalsAfterFirst = harness.removals.length
+    await syncRunSummary(
+      harness.ctx,
+      makeRun({ id: "run_old", rootSessionID: "ses_main", revision: 2 }),
+      options,
+    )
+    await warmRunContext(harness.ctx, "ses_main", options)
+    expect(harness.removals).toHaveLength(removalsAfterFirst)
+  })
+
+  test("warmRunContext does not write a non-coordinator root", async () => {
+    const harness = createHarness()
+    await warmRunContext(harness.ctx, "ses_main", { isCoordinatorRoot: () => false })
+    expect(harness.writes).toHaveLength(0)
+    expect(harness.entries.size).toBe(0)
+  })
+})

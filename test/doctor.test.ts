@@ -3,7 +3,24 @@ import { DOCTOR_CHECK_NAMES, isWithin, runDoctor } from "../src/orca/doctor.ts"
 
 const CWD = process.cwd()
 
-const ROSTER = ["orca", "orca-builder", "orca-general", "orca-reviewer", "orca-researcher"]
+const ROSTER = [
+  "orca",
+  "orca-coordinator",
+  "orca-builder",
+  "orca-general",
+  "orca-reviewer",
+  "orca-researcher",
+]
+
+const TOOLS = [
+  { name: "orca_dispatch", options: { codemode: false } },
+  { name: "orca_verify", options: { codemode: false } },
+  { name: "orca_delegate", options: { codemode: false } },
+  { name: "orca_escalate", options: { codemode: false } },
+  { name: "orca_answer", options: { codemode: false } },
+  { name: "orca_resume", options: { codemode: false } },
+  { name: "orca_status", options: { codemode: true } },
+]
 
 interface HarnessOptions {
   agents?: Array<Record<string, any>>
@@ -24,13 +41,11 @@ function makeHarness(options: HarnessOptions = {}) {
   const envelope = options.envelope ?? true
 
   const agentEntries = options.agents ?? ROSTER.map((id) => ({ id, name: id }))
-  const toolEntries =
-    options.tools ??
-    [
-      { name: "orca_dispatch", options: { codemode: false } },
-      { name: "orca_verify", options: { codemode: false } },
-      { name: "orca_status", options: { codemode: true } },
-    ].map((entry) => ({ id: entry.name, ...entry }))
+  const chosenTools: Array<Record<string, any>> = options.tools ?? TOOLS
+  const toolEntries: Array<Record<string, any>> = chosenTools.map((entry) => ({
+    id: entry.name,
+    ...entry,
+  }))
   const skillEntries =
     options.skills ?? [{ id: "orca", name: "Orca", content: "# Orca\n\nUse Orca.\n" }]
 
@@ -211,11 +226,15 @@ describe("doctor tool Code Mode contract", () => {
     options: { codemode },
   })
 
-  test("accepts exactly status in Code Mode and dispatch and verify direct", async () => {
+  test("accepts exactly status in Code Mode and the control tools direct", async () => {
     const harness = makeHarness({
       tools: [
         tool("orca_dispatch", false),
         tool("orca_verify", false),
+        tool("orca_delegate", false),
+        tool("orca_escalate", false),
+        tool("orca_answer", false),
+        tool("orca_resume", false),
         tool("orca_status", true),
       ],
     })
@@ -230,6 +249,10 @@ describe("doctor tool Code Mode contract", () => {
       tools: [
         tool("orca_dispatch", false),
         tool("orca_verify", false),
+        tool("orca_delegate", false),
+        tool("orca_escalate", false),
+        tool("orca_answer", false),
+        tool("orca_resume", false),
         tool("orca_status", { pinned: true }),
       ],
     })
@@ -240,7 +263,14 @@ describe("doctor tool Code Mode contract", () => {
 
   test("reports tool_missing when the status read tool is absent", async () => {
     const harness = makeHarness({
-      tools: [tool("orca_dispatch", false), tool("orca_verify", false)],
+      tools: [
+        tool("orca_dispatch", false),
+        tool("orca_verify", false),
+        tool("orca_delegate", false),
+        tool("orca_escalate", false),
+        tool("orca_answer", false),
+        tool("orca_resume", false),
+      ],
     })
     const report = await runDoctor(harness.ctx)
 
@@ -253,6 +283,10 @@ describe("doctor tool Code Mode contract", () => {
       tools: [
         tool("orca_dispatch", false),
         tool("orca_verify", false),
+        tool("orca_delegate", false),
+        tool("orca_escalate", false),
+        tool("orca_answer", false),
+        tool("orca_resume", false),
         tool("orca_status", false),
       ],
     })
@@ -272,6 +306,10 @@ describe("doctor tool Code Mode contract", () => {
         tools: [
           tool("orca_dispatch", enabled === "orca_dispatch"),
           tool("orca_verify", enabled === "orca_verify"),
+          tool("orca_delegate", false),
+          tool("orca_escalate", false),
+          tool("orca_answer", false),
+          tool("orca_resume", false),
           tool("orca_status", true),
         ],
       })

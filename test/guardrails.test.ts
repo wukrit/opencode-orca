@@ -4,12 +4,13 @@
  * These tests register the production agents, skill and tools against a small fake
  * host. They pin three boundaries:
  *
- * 1. `orca_dispatch` and `orca_verify` stay direct-only (`options.codemode === false`),
- *    while the separate read-only `orca_status` is the one tool enabled in Code Mode.
- *    Batched reads of existing run and child state go through status; it never starts
- *    or steers a worker, and dispatch/verify must not be folded into it.
- * 2. Every `execute` guard rejects an agent other than `orca` (and a child session),
- *    before any run is created or modified.
+ * 1. Every control tool stays direct-only (`options.codemode === false`), while the
+ *    separate read-only `orca_status` is the one tool enabled in Code Mode. Batched
+ *    reads of existing run and child state go through status; it never starts or
+ *    steers a worker, and dispatch/verify must not be folded into it.
+ * 2. Dispatch and verify are coordinator-only and require a live mission binding;
+ *    the main `orca` agent is rejected with the `orca_delegate` hint, and roster
+ *    workers are rejected before any run is created or modified.
  * 3. Reviewer and researcher get a deny-all baseline plus only read/search/web
  *    allows, with no write, edit, shell, Code Mode execute or subagent grant.
  *    Builder and general keep their writing/tool capabilities.
@@ -25,10 +26,12 @@ import { describe, expect, test } from "bun:test"
 import { Agent } from "@opencode/plugin"
 import { Effect, Schema } from "effect"
 import { registerAgents, registerSkill } from "../src/orca/agents.ts"
+import type { MissionLookup, MissionRef } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import { configureDiagnostics } from "../src/orca/diagnostics.ts"
 import { registerDispatch } from "../src/orca/dispatch.ts"
 import { StorageLedger } from "../src/orca/ledger.ts"
+import { MissionStore, registerMissions } from "../src/orca/mission.ts"
 import { registerStatus } from "../src/orca/status.ts"
 import { registerVerify } from "../src/orca/verify.ts"
 import type { OrcaOptions, StorageLike } from "../src/orca/types.ts"
@@ -104,12 +107,30 @@ class MemoryStorage implements StorageLike {
   }
 }
 
+/** A read-only mission store fake; the mission lane owns the real one. */
+class MemoryMissions implements MissionLookup {
+  entries: MissionRef[] = []
+  failFind = false
+  failList = false
+
+  async findByCoordinator(sessionID: string): Promise<MissionRef | undefined> {
+    if (this.failFind) throw new Error("mission lookup down")
+    return this.entries.find((mission) => mission.coordinatorSessionID === sessionID)
+  }
+
+  async listByMain(mainSessionID: string): Promise<MissionRef[]> {
+    if (this.failList) throw new Error("mission lookup down")
+    return this.entries.filter((mission) => mission.mainSessionID === mainSessionID)
+  }
+}
+
 interface Harness {
   ctx: OrcaContext
   agents: Map<string, RegisteredAgent>
   tools: Map<string, RegisteredTool>
   skills: RegisteredSkill[]
   storage: MemoryStorage
+  missions: MemoryMissions
   session: { parentID?: string }
 }
 
@@ -123,6 +144,7 @@ function makeHarness(seed: Record<string, Partial<RegisteredAgent>> = {}): Harne
   const tools = new Map<string, RegisteredTool>()
   const skills: RegisteredSkill[] = []
   const storage = new MemoryStorage()
+  const missions = new MemoryMissions()
   const session: { parentID?: string } = {}
 
   // Pre-existing native/custom agents that the plugin must not rewrite.
@@ -223,6 +245,14 @@ function makeHarness(seed: Record<string, Partial<RegisteredAgent>> = {}): Harne
         id: sessionID,
         ...(session.parentID !== undefined ? { parentID: session.parentID } : {}),
       }),
+      hook: async () => ({ dispose: async () => {} }),
+    },
+    event: {
+      subscribe: () =>
+        (async function* () {
+          // No host events in the fake; the mission registration must still
+          // complete and expose its tools.
+        })(),
     },
     vcs: {
       status: async () => ({ data: [] }),
@@ -244,6 +274,7 @@ function makeHarness(seed: Record<string, Partial<RegisteredAgent>> = {}): Harne
     tools,
     skills,
     storage,
+    missions,
     session,
   }
 }
@@ -257,14 +288,28 @@ async function registerAll(
   const harness = makeHarness(seed)
   configureDiagnostics(harness.ctx, diagnostics ?? {})
   const registered = await registerAgents(harness.ctx, options)
-  // Five canonical registrations, plus any custom alias registration created.
-  expect(registered).toBeGreaterThanOrEqual(5)
+  // Six canonical registrations, plus any custom alias registration created.
+  expect(registered).toBeGreaterThanOrEqual(6)
   await registerSkill(harness.ctx, options)
   const store = new StorageLedger(harness.ctx.storage as unknown as StorageLike)
-  await registerDispatch(harness.ctx, store, options)
-  await registerVerify(harness.ctx, store, options)
-  await registerStatus(harness.ctx, store)
+  await registerDispatch(harness.ctx, store, options, [], harness.missions)
+  await registerVerify(harness.ctx, store, options, [], harness.missions)
+  await registerStatus(harness.ctx, store, [], harness.missions)
+  await registerMissionTools(harness, store)
   return harness
+}
+
+/**
+ * Register the mission control tools through their production registration; this
+ * harness never reimplements them. The fake mission lookup above still drives the
+ * authority checks, so the tests stay independent of the mission store's writes.
+ */
+async function registerMissionTools(
+  harness: Harness,
+  _store: StorageLedger,
+): Promise<void> {
+  const missionStore = new MissionStore(harness.ctx.storage as unknown as StorageLike)
+  await registerMissions(harness.ctx, missionStore, [])
 }
 
 function execution(agent: unknown): any {
@@ -279,10 +324,27 @@ function execution(agent: unknown): any {
   }
 }
 
-/** A dispatch caller that can spawn one child successfully. */
-function dispatchExecution(): any {
+function bindMission(harness: Harness, overrides: Partial<MissionRef> = {}): MissionRef {
+  const mission: MissionRef = {
+    id: "mission_1",
+    mainSessionID: "ses_main",
+    coordinatorSessionID: "ses_root",
+    state: "running",
+    goal: "ship the change",
+    updatedAt: Date.now(),
+    ...overrides,
+  }
+  harness.missions.entries = [
+    ...harness.missions.entries.filter((entry) => entry.id !== mission.id),
+    mission,
+  ]
+  return mission
+}
+
+/** A coordinator caller bound to a live mission that can spawn one child. */
+function dispatchExecution(agent = "orca-coordinator"): any {
   return {
-    agent: "orca",
+    agent,
     sessionID: "ses_root",
     tool: {
       call: () => Effect.succeed({ metadata: { sessionID: "ses_child" } }),
@@ -293,9 +355,10 @@ function dispatchExecution(): any {
 async function executeDispatch(
   harness: Harness,
   agent: string,
-): Promise<{ runID: string; orders: { id: string; stage: string; childSessionID?: string }[] }> {
+): Promise<{ runID: string; orders: { id: string; agent: string; stage: string; childSessionID?: string }[] }> {
   const tool = harness.tools.get("orca_dispatch")
   if (!tool) throw new Error("orca_dispatch was not registered")
+  bindMission(harness)
   const executed = (await tool.execute(
     {
       orders: [{ id: "W1", goal: "empty scope", files: [], prompt: "Review only.", agent }],
@@ -323,8 +386,23 @@ function assertRealAgentInfo(agent: RegisteredAgent): void {
   expect(decoded.permissions).toEqual(agent.permissions)
 }
 
-const ORCA_TOOLS = ["orca_dispatch", "orca_verify", "orca_status"]
-const DIRECT_TOOLS = ["orca_dispatch", "orca_verify"]
+const ORCA_TOOLS = [
+  "orca_dispatch",
+  "orca_verify",
+  "orca_delegate",
+  "orca_escalate",
+  "orca_answer",
+  "orca_resume",
+  "orca_status",
+]
+const DIRECT_TOOLS = [
+  "orca_dispatch",
+  "orca_verify",
+  "orca_delegate",
+  "orca_escalate",
+  "orca_answer",
+  "orca_resume",
+]
 const CODEMODE_TOOLS = ["orca_status"]
 const READ_ONLY_IDS = ["orca-reviewer", "orca-researcher"]
 const WRITER_IDS = ["orca-builder", "orca-general"]
@@ -339,9 +417,15 @@ const NON_ORCA_AGENTS: unknown[] = [
   "plan",
   undefined,
 ]
+const WORKER_AGENTS: unknown[] = [
+  "orca-builder",
+  "orca-general",
+  "orca-reviewer",
+  "orca-researcher",
+]
 
 describe("Code Mode tool boundary", () => {
-  test("registers direct dispatch and verify plus the enabled status read tool", async () => {
+  test("registers direct control tools plus the enabled status read tool", async () => {
     const harness = await registerAll()
 
     expect([...harness.tools.keys()].sort()).toEqual([...ORCA_TOOLS].sort())
@@ -376,6 +460,10 @@ describe("Code Mode tool boundary", () => {
     expect(status).toBeDefined()
     if (!status) return
 
+    // An unbound coordinator has no mission, so it is not an alternate root.
+    await expect(status.execute({}, execution("orca-coordinator"))).rejects.toThrow(
+      "orca_status is only available to the Orca agent.",
+    )
     for (const agent of NON_ORCA_AGENTS) {
       await expect(status.execute({}, execution(agent))).rejects.toThrow(
         "orca_status is only available to the Orca agent.",
@@ -405,55 +493,124 @@ describe("Code Mode tool boundary", () => {
 })
 
 describe("execute guards", () => {
-  test("orca_dispatch rejects every non-Orca agent before creating a run", async () => {
+  const dispatchInput = {
+    orders: [{ id: "W1", goal: "change a", files: ["a.ts"], prompt: "Change a." }],
+  }
+
+  test("orca_dispatch rejects workers and unbound coordinators before creating a run", async () => {
     const harness = await registerAll()
     const tool = harness.tools.get("orca_dispatch")
     expect(tool).toBeDefined()
     if (!tool) return
 
-    const input = {
-      orders: [{ id: "W1", goal: "change a", files: ["a.ts"], prompt: "Change a." }],
-    }
-    for (const agent of NON_ORCA_AGENTS) {
-      await expect(tool.execute(input, execution(agent))).rejects.toThrow(
-        "orca_dispatch is only available to the Orca agent.",
+    for (const agent of WORKER_AGENTS) {
+      await expect(tool.execute(dispatchInput, execution(agent))).rejects.toThrow(
+        "orca_dispatch is only available to the Orca coordinator agent",
       )
     }
+    await expect(tool.execute(dispatchInput, execution("orca-coordinator"))).rejects.toThrow(
+      "orca_dispatch requires an active Orca mission bound to this coordinator session.",
+    )
     expect([...harness.storage.values.keys()]).toEqual([])
   })
 
-  test("orca_verify rejects every non-Orca agent before reading or writing a run", async () => {
+  test("orca_verify rejects workers and unbound coordinators before reading a run", async () => {
     const harness = await registerAll()
     const tool = harness.tools.get("orca_verify")
     expect(tool).toBeDefined()
     if (!tool) return
 
-    for (const agent of NON_ORCA_AGENTS) {
+    for (const agent of WORKER_AGENTS) {
       await expect(tool.execute({}, execution(agent))).rejects.toThrow(
-        "orca_verify is only available to the Orca agent.",
+        "orca_verify is only available to the Orca coordinator agent",
+      )
+    }
+    await expect(tool.execute({}, execution("orca-coordinator"))).rejects.toThrow(
+      "orca_verify requires an active Orca mission bound to this coordinator session.",
+    )
+    expect([...harness.storage.values.keys()]).toEqual([])
+  })
+
+  test("the main orca agent can only verify a legacy run and never dispatches", async () => {
+    const harness = await registerAll()
+    const dispatch = harness.tools.get("orca_dispatch")
+    const verify = harness.tools.get("orca_verify")
+    expect(dispatch).toBeDefined()
+    expect(verify).toBeDefined()
+    if (!dispatch || !verify) return
+
+    await expect(dispatch.execute(dispatchInput, execution("orca"))).rejects.toThrow(
+      /use orca_delegate/,
+    )
+    // Main may verify its own legacy run, but this main session has none.
+    await expect(verify.execute({}, execution("orca"))).rejects.toThrow(
+      "No active Orca run to verify for this session.",
+    )
+    expect([...harness.storage.values.keys()]).toEqual([])
+  })
+
+  test("a terminal mission and a failing lookup fail closed", async () => {
+    const harness = await registerAll()
+    const tool = harness.tools.get("orca_dispatch")
+    expect(tool).toBeDefined()
+    if (!tool) return
+
+    for (const state of ["done", "failed"]) {
+      bindMission(harness, { state })
+      await expect(tool.execute(dispatchInput, execution("orca-coordinator"))).rejects.toThrow(
+        "the mission bound to this coordinator session is finished",
+      )
+    }
+
+    bindMission(harness, { state: "running" })
+    harness.missions.failFind = true
+    await expect(tool.execute(dispatchInput, execution("orca-coordinator"))).rejects.toThrow(
+      "no live Orca mission lookup",
+    )
+    expect([...harness.storage.values.keys()]).toEqual([])
+  })
+
+  test("stalled is revivable; every terminal mission state rejects dispatch and verify", async () => {
+    const harness = await registerAll()
+    const dispatch = harness.tools.get("orca_dispatch")
+    const verify = harness.tools.get("orca_verify")
+    expect(dispatch).toBeDefined()
+    expect(verify).toBeDefined()
+    if (!dispatch || !verify) return
+
+    // A stalled mission is revivable: both control tools pass the authority
+    // guard and fail later on input/run state instead.
+    bindMission(harness, { state: "stalled" })
+    await expect(dispatch.execute({ orders: [] }, execution("orca-coordinator"))).rejects.toThrow(
+      "Orca dispatch needs at least one order.",
+    )
+    await expect(verify.execute({}, execution("orca-coordinator"))).rejects.toThrow(
+      "No active Orca run to verify for this session.",
+    )
+
+    for (const state of [
+      "done",
+      "complete",
+      "completed",
+      "failed",
+      "cancelled",
+      "canceled",
+      "aborted",
+    ]) {
+      bindMission(harness, { state })
+      await expect(
+        dispatch.execute(dispatchInput, execution("orca-coordinator")),
+      ).rejects.toThrow("the mission bound to this coordinator session is finished")
+      await expect(verify.execute({}, execution("orca-coordinator"))).rejects.toThrow(
+        "the mission bound to this coordinator session is finished",
       )
     }
     expect([...harness.storage.values.keys()]).toEqual([])
   })
 
-  test("orca_dispatch rejects an Orca-labelled child session", async () => {
+  test("a live mission bound to the coordinator passes the guard", async () => {
     const harness = await registerAll()
-    harness.session.parentID = "ses_parent"
-    const tool = harness.tools.get("orca_dispatch")
-    expect(tool).toBeDefined()
-    if (!tool) return
-
-    await expect(
-      tool.execute(
-        { orders: [{ goal: "g", files: ["a.ts"], prompt: "p" }] },
-        execution("orca"),
-      ),
-    ).rejects.toThrow("orca_dispatch is only available to the Orca agent.")
-    expect([...harness.storage.values.keys()]).toEqual([])
-  })
-
-  test("the guards accept the Orca agent instead of rejecting every caller", async () => {
-    const harness = await registerAll()
+    bindMission(harness)
 
     const dispatch = harness.tools.get("orca_dispatch")
     const verify = harness.tools.get("orca_verify")
@@ -461,12 +618,12 @@ describe("execute guards", () => {
     expect(verify).toBeDefined()
     if (!dispatch || !verify) return
 
-    // Empty orders fail validation after the guard; that proves the agent check passed.
-    await expect(dispatch.execute({ orders: [] }, execution("orca"))).rejects.toThrow(
+    // Empty orders fail validation after the guard; that proves the guard passed.
+    await expect(dispatch.execute({ orders: [] }, execution("orca-coordinator"))).rejects.toThrow(
       "Orca dispatch needs at least one order.",
     )
-    // No active run fails lookup after the guard, again proving the agent check passed.
-    await expect(verify.execute({}, execution("orca"))).rejects.toThrow(
+    // No active run fails lookup after the guard, again proving the guard passed.
+    await expect(verify.execute({}, execution("orca-coordinator"))).rejects.toThrow(
       "No active Orca run to verify for this session.",
     )
   })
@@ -475,7 +632,7 @@ describe("execute guards", () => {
 describe("real Agent.Info registration", () => {
   test("every registered agent decodes as a valid Agent.Info with permission entries", async () => {
     const harness = await registerAll()
-    expect(harness.agents.size).toBe(5)
+    expect(harness.agents.size).toBe(6)
     for (const agent of harness.agents.values()) assertRealAgentInfo(agent)
   })
 })
@@ -585,7 +742,7 @@ describe("reviewerAgent read-only trust", () => {
     const output = await executeDispatch(harness, "acme-reviewer")
 
     expect(output.orders).toEqual([
-      { id: "W1", stage: "running", childSessionID: "ses_child" },
+      { id: "W1", agent: "acme-reviewer", stage: "running", childSessionID: "ses_child" },
     ])
     expect([...harness.storage.values.keys()].length).toBeGreaterThan(0)
   })
@@ -641,7 +798,7 @@ describe("reviewerAgent read-only trust", () => {
     for (const id of READ_ONLY_IDS) {
       const output = await executeDispatch(harness, id)
       expect(output.orders).toEqual([
-        { id: "W1", stage: "running", childSessionID: "ses_child" },
+        { id: "W1", agent: id, stage: "running", childSessionID: "ses_child" },
       ])
     }
   })

@@ -4,25 +4,53 @@ import {
   assertDiagnosticsEnvelope,
   assertDoctorReport,
   assertLinkedWorktree,
+  assertMissionDeliveries,
+  assertMissionDiagnostics,
+  assertMissionProgress,
+  assertMissionRun,
   assertNoReplayedRunEvents,
   assertProviderBudget,
   assertSetupEvents,
   assertStaleWorktreeView,
   assertWorktreeVerified,
+  collectMessagePages,
   countEvents,
+  countMissionDeliveries,
+  deliveriesFromEvents,
+  deliveryFromInboxItem,
+  deliveryFromMessage,
+  isSessionIdle,
+  LEGACY_SCENARIOS,
+  legacyScenarioMessage,
   linkedWorktreeParent,
+  MESSAGE_PAGE_LIMIT,
+  MESSAGE_PAGE_MAX,
+  mergeDeliveryChannels,
   locationRequest,
+  parseEventStreamChunk,
+  parseInboxItems,
   parseLocation,
+  parseMessagePage,
+  parseScenarioArg,
   parseServerAnnouncement,
+  parseSessionInfo,
+  parseSessionList,
   parseWorktreeDirectory,
   parseWorktreeList,
+  ProviderBudget,
   redactLog,
   rpcErrorLabel,
   rpcOutput,
+  sessionGetRequest,
+  sessionInboxRequest,
+  sessionListRequest,
+  sessionMessageRequest,
+  sessionPromptRequest,
   SmokeError,
   vcsStatusRequest,
   worktreeCreateRequest,
   worktreeListRequest,
+  type DeliveryObservation,
   type DiagnosticEvent,
 } from "../scripts/host-smoke.ts"
 import { DOCTOR_CHECK_NAMES } from "../src/orca/doctor.ts"
@@ -381,5 +409,659 @@ describe("host smoke pure helpers", () => {
     const error = new SmokeError("doctor", "unhealthy")
     expect(error.phase).toBe("doctor")
     expect(error.message).toBe("unhealthy")
+  })
+})
+
+describe("host smoke mission helpers", () => {
+  const MAIN = "ses_main"
+  const COORD = "ses_coord"
+  const B1 = "ses_builder_one"
+  const B2 = "ses_builder_two"
+  const ROOT = "Call the orca_delegate tool exactly once, now."
+
+  function observation(overrides: Partial<DeliveryObservation>): DeliveryObservation {
+    return {
+      sessionID: MAIN,
+      type: "synthetic",
+      text: "",
+      channel: "message",
+      ...overrides,
+    }
+  }
+
+  function worker(childID: string): DeliveryObservation {
+    return observation({
+      sessionID: COORD,
+      type: "synthetic",
+      source: "subagent",
+      childID,
+      text: `status: done\nfiles: ${childID}`,
+    })
+  }
+
+  function finalDelivery(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return observation({
+      type: "user",
+      text: "[orca] Mission mis_abc finished: verified\nGoal: two files\nsummary: done",
+      ...overrides,
+    })
+  }
+
+  test("parses mission, help, and rejects unknown scenarios", () => {
+    expect(parseScenarioArg(["--scenario", "mission"])).toEqual({
+      scenario: "mission",
+      help: false,
+    })
+    expect(parseScenarioArg(["--scenario=doctor"])).toEqual({
+      scenario: "doctor",
+      help: false,
+    })
+    expect(parseScenarioArg(["--help"])).toEqual({ help: true })
+    expect(() => parseScenarioArg(["--scenario", "nope"])).toThrow(/doctor, mission/)
+    expect(() => parseScenarioArg(["--wat"])).toThrow(/unknown argument/)
+    expect(LEGACY_SCENARIOS.has("canonical")).toBe(true)
+    expect(LEGACY_SCENARIOS.has("worktree")).toBe(true)
+    expect(LEGACY_SCENARIOS.has("mission")).toBe(false)
+    expect(legacyScenarioMessage("canonical")).toContain("legacy-incompatible")
+    expect(legacyScenarioMessage("worktree")).toContain("No server or provider call")
+  })
+
+  test("enforces a hard provider budget before every prompt", () => {
+    const budget = new ProviderBudget(1)
+    budget.spend("root")
+    expect(() => budget.spend("second")).toThrow(/provider budget exhausted before second/)
+    budget.assert()
+
+    const unused = new ProviderBudget(2)
+    expect(() => unused.assert()).toThrow(/expected 2 provider invocations, used 0/)
+    expect(() => new ProviderBudget(-1)).toThrow(/non-negative integer/)
+  })
+
+  test("shapes the discovered host routes", () => {
+    expect(sessionListRequest("/tmp/opencode/scratch")).toEqual({
+      method: "GET",
+      path: "/api/session?directory=%2Ftmp%2Fopencode%2Fscratch",
+    })
+    expect(sessionGetRequest("ses_1")).toEqual({ method: "GET", path: "/api/session/ses_1" })
+    expect(sessionInboxRequest("ses_1")).toEqual({
+      method: "GET",
+      path: "/api/session/ses_1/inbox",
+    })
+    expect(MESSAGE_PAGE_LIMIT).toBe(200)
+    expect(sessionMessageRequest("ses_1")).toEqual({
+      method: "GET",
+      path: "/api/session/ses_1/message?limit=200&order=asc",
+    })
+    expect(sessionMessageRequest("ses_1", "cursor_2")).toEqual({
+      method: "GET",
+      path: "/api/session/ses_1/message?limit=200&cursor=cursor_2",
+    })
+    expect(sessionPromptRequest("ses_1", "hello")).toEqual({
+      method: "POST",
+      path: "/api/session/ses_1/prompt",
+      body: { text: "hello", delivery: "steer" },
+    })
+  })
+
+  test("reduces inbox items and messages to comparable observations", () => {
+    const inbox = deliveryFromInboxItem(COORD, {
+      id: "msg_1",
+      sessionID: COORD,
+      type: "synthetic",
+      payload: {
+        text: "child report",
+        metadata: { source: "subagent", childID: B1, state: "done", missionID: "mis_1" },
+      },
+    })
+    expect(inbox).toEqual({
+      sessionID: COORD,
+      id: "msg_1",
+      type: "synthetic",
+      text: "child report",
+      channel: "inbox",
+      source: "subagent",
+      childID: B1,
+      state: "done",
+      missionID: "mis_1",
+    })
+
+    const message = deliveryFromMessage(MAIN, {
+      id: "msg_2",
+      type: "user",
+      text: ROOT,
+      metadata: { kind: "final", missionID: "mis_1" },
+    })
+    expect(message?.kind).toBe("final")
+    expect(message?.missionID).toBe("mis_1")
+    expect(deliveryFromInboxItem(COORD, { payload: { text: "no type" } })).toBeUndefined()
+  })
+
+  test("parses SSE events and extracts inbox deliveries", () => {
+    const item = {
+      id: "msg_1",
+      type: "synthetic",
+      payload: { text: "done", metadata: { source: "subagent", childID: B1 } },
+    }
+    const chunk = [
+      `data: ${JSON.stringify({ type: "session.inbox.enqueued", data: { sessionID: COORD, item } })}`,
+      "",
+      'data: {"type":"session.idle","data":{"sessionID":"ses_1"}}',
+      "",
+      'data: {"type":"truncated"',
+    ].join("\n")
+    const parsed = parseEventStreamChunk(chunk)
+    expect(parsed.events.map((event) => event.type)).toEqual([
+      "session.inbox.enqueued",
+      "session.idle",
+    ])
+    expect(parsed.rest).toBe('data: {"type":"truncated"')
+    expect(deliveriesFromEvents(parsed.events)).toEqual([
+      {
+        sessionID: COORD,
+        id: "msg_1",
+        type: "synthetic",
+        text: "done",
+        channel: "event",
+        source: "subagent",
+        childID: B1,
+      },
+    ])
+  })
+
+  test("parses session info and decides idle from busy/idle timestamps", () => {
+    const info = parseSessionInfo({
+      data: {
+        id: "ses_1",
+        parentID: "ses_parent",
+        agent: "orca-coordinator",
+        time: { created: 1, updated: 2, busy: 5, idle: 7 },
+      },
+    })
+    expect(info).toEqual({
+      id: "ses_1",
+      parentID: "ses_parent",
+      agent: "orca-coordinator",
+      time: { created: 1, updated: 2, busy: 5, idle: 7 },
+    })
+    expect(isSessionIdle(info)).toBe(true)
+    expect(isSessionIdle({ ...info, time: { busy: 9, idle: 7 } })).toBe(false)
+    expect(isSessionIdle({ ...info, time: { busy: 9 } })).toBe(false)
+    expect(parseSessionList({ data: [info] })).toHaveLength(1)
+    expect(() => parseSessionList({ sessions: [] })).toThrow(/malformed/)
+    expect(() => parseSessionInfo({ data: { id: "" } })).toThrow(/malformed/)
+  })
+
+  test("rejects malformed inbox and message pages", () => {
+    expect(parseInboxItems({ data: [{ id: "msg_1" }] })).toHaveLength(1)
+    expect(() => parseInboxItems({ items: [] })).toThrow(/malformed list/)
+    expect(parseMessagePage({ data: [], cursor: { next: "c2" } })).toEqual({
+      items: [],
+      next: "c2",
+    })
+    expect(parseMessagePage({ data: [], cursor: { next: null } })).toEqual({
+      items: [],
+      next: undefined,
+    })
+    expect(() => parseMessagePage({ data: "nope" })).toThrow(/malformed page/)
+  })
+
+  test("follows message cursors to exhaustion within a bounded page count", async () => {
+    const pages: Array<{ data: unknown[]; cursor: { next: string | null } }> = [
+      { data: [{ id: "m1" }, { id: "m2" }], cursor: { next: "c2" } },
+      { data: [{ id: "m3" }], cursor: { next: "c3" } },
+      { data: [{ id: "m4" }], cursor: { next: null } },
+    ]
+    const cursors: Array<string | undefined> = []
+    const collected = await collectMessagePages(async (cursor) => {
+      cursors.push(cursor)
+      return pages[cursors.length - 1]!
+    })
+    expect(cursors).toEqual([undefined, "c2", "c3"])
+    expect(collected.pages).toBe(3)
+    expect(collected.items).toEqual([
+      { id: "m1" },
+      { id: "m2" },
+      { id: "m3" },
+      { id: "m4" },
+    ])
+
+    await expect(
+      collectMessagePages(async () => ({
+        data: [],
+        cursor: { next: "always" },
+      }), 3),
+    ).rejects.toThrow(/exceeded the 3-page bound/)
+
+    expect(MESSAGE_PAGE_MAX).toBeGreaterThanOrEqual(3)
+    await expect(
+      collectMessagePages(async () => ({ data: [], cursor: { next: null } }), 1),
+    ).resolves.toEqual({ items: [], pages: 1 })
+  })
+
+  test("counts worker completions at the coordinator and isolates main", () => {
+    const counts = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      missionID: "mis_1",
+      deliveries: [
+        observation({ sessionID: MAIN, type: "user", text: ROOT }),
+        // Main's own output is not a delivery.
+        observation({ sessionID: MAIN, type: "assistant", text: "delegated" }),
+        observation({ sessionID: MAIN, type: "idle" }),
+        worker(B1),
+        worker(B2),
+        finalDelivery(),
+      ],
+    })
+
+    expect(counts).toEqual({
+      coordinatorWorkerCompletions: 2,
+      coordinatorBuilderIDs: [B1, B2],
+      mainWorkerCompletions: 0,
+      mainCoordinatorIdle: 0,
+      mainFinal: 1,
+      mainFinalOutcome: "verified",
+      mainStalled: 0,
+      mainFailed: 0,
+      mainOther: 0,
+      mainUnsolicited: 1,
+    })
+    expect(() => assertMissionDeliveries(counts, [B1, B2])).not.toThrow()
+  })
+
+  test("counts one delivery seen through inbox, SSE, and message once", () => {
+    const finalMessage = finalDelivery({ id: "msg_final" })
+    const finalEvent = finalDelivery({ id: "evt_final", channel: "event" })
+    const finalInbox = finalDelivery({ channel: "inbox" })
+    delete finalInbox.id
+
+    for (const duplicate of [finalEvent, finalInbox]) {
+      const counts = countMissionDeliveries({
+        mainSessionID: MAIN,
+        coordinatorSessionID: COORD,
+        builderSessionIDs: [B1, B2],
+        rootPrompt: ROOT,
+        deliveries: [
+          observation({ sessionID: MAIN, type: "user", text: ROOT }),
+          worker(B1),
+          worker(B2),
+          finalMessage,
+          duplicate,
+        ],
+      })
+      expect(counts.mainFinal).toBe(1)
+      expect(counts.mainFinalOutcome).toBe("verified")
+      expect(counts.mainUnsolicited).toBe(1)
+      expect(() => assertMissionDeliveries(counts, [B1, B2])).not.toThrow()
+    }
+
+    // The same child's completion on two channels is still one worker.
+    const coordinatorCounts = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1],
+      rootPrompt: ROOT,
+      deliveries: [
+        worker(B1),
+        { ...worker(B1), id: "evt_worker", channel: "event" },
+      ],
+    })
+    expect(coordinatorCounts.coordinatorWorkerCompletions).toBe(1)
+  })
+
+  test("counts two genuine identical final messages as two deliveries", () => {
+    const counts = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      deliveries: [
+        worker(B1),
+        worker(B2),
+        finalDelivery({ id: "msg_final_1" }),
+        finalDelivery({ id: "msg_final_2" }),
+      ],
+    })
+    expect(counts.mainFinal).toBe(2)
+    expect(counts.mainUnsolicited).toBe(2)
+    expect(counts.mainFinalOutcome).toBeUndefined()
+    expect(() => assertMissionProgress(counts, [B1, B2])).toThrow(
+      /2 final deliveries, expected exactly 1/,
+    )
+    expect(() => assertMissionDeliveries(counts, [B1, B2])).toThrow(/2 final deliveries/)
+  })
+
+  test("fails progress immediately on misrouted or malformed deliveries", () => {
+    const base = {
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+    }
+    const workerToMain = countMissionDeliveries({
+      ...base,
+      deliveries: [
+        worker(B1),
+        worker(B2),
+        observation({ sessionID: MAIN, source: "subagent", childID: B1, text: "done" }),
+        finalDelivery(),
+      ],
+    })
+    expect(() => assertMissionProgress(workerToMain, [B1, B2])).toThrow(
+      /main received 1 worker-completion/,
+    )
+
+    const unrecognized = countMissionDeliveries({
+      ...base,
+      deliveries: [worker(B1), worker(B2), observation({ text: "mission complete" })],
+    })
+    expect(() => assertMissionProgress(unrecognized, [B1, B2])).toThrow(
+      /not the real final shape/,
+    )
+
+    const unverified = countMissionDeliveries({
+      ...base,
+      deliveries: [
+        worker(B1),
+        worker(B2),
+        finalDelivery({ text: "[orca] Mission mis_abc finished: unverified" }),
+      ],
+    })
+    expect(() => assertMissionProgress(unverified, [B1, B2])).toThrow(
+      /final outcome was unverified/,
+    )
+  })
+
+  test("flags worker and coordinator-idle deliveries to main", () => {
+    const counts = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      missionID: "mis_1",
+      deliveries: [
+        observation({ sessionID: MAIN, type: "user", text: ROOT }),
+        worker(B1),
+        worker(B2),
+        observation({
+          sessionID: MAIN,
+          type: "synthetic",
+          source: "subagent",
+          childID: B1,
+          text: "worker done",
+        }),
+        observation({
+          sessionID: MAIN,
+          type: "synthetic",
+          source: "subagent",
+          childID: COORD,
+          text: "coordinator idle",
+        }),
+        finalDelivery(),
+      ],
+    })
+
+    expect(counts.mainWorkerCompletions).toBe(1)
+    expect(counts.mainCoordinatorIdle).toBe(1)
+    expect(counts.mainUnsolicited).toBe(3)
+    expect(() => assertMissionDeliveries(counts, [B1, B2])).toThrow(
+      /main received 1 worker-completion deliveries/,
+    )
+
+    const idleOnly = { ...counts, mainWorkerCompletions: 0, mainUnsolicited: 2 }
+    expect(() => assertMissionDeliveries(idleOnly, [B1, B2])).toThrow(
+      /1 coordinator-idle deliveries/,
+    )
+  })
+
+  test("requires both worker completions and exactly one final delivery", () => {
+    const missingOne = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      missionID: "mis_1",
+      deliveries: [worker(B1), finalDelivery()],
+    })
+    expect(() => assertMissionDeliveries(missingOne, [B1, B2])).toThrow(/1\/2 worker completions/)
+
+    const twoFinals = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      missionID: "mis_1",
+      deliveries: [worker(B1), worker(B2), finalDelivery(), finalDelivery({ id: "msg_3" })],
+    })
+    expect(twoFinals.mainFinal).toBe(2)
+    expect(twoFinals.mainUnsolicited).toBe(2)
+    expect(() => assertMissionDeliveries(twoFinals, [B1, B2])).toThrow(/2 final deliveries/)
+
+    const unexpected = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      missionID: "mis_1",
+      deliveries: [worker(B1), worker(B2), finalDelivery(), observation({ text: "extra" })],
+    })
+    expect(unexpected.mainOther).toBe(1)
+    expect(() => assertMissionDeliveries(unexpected, [B1, B2])).toThrow(/1 unexpected deliveries/)
+  })
+
+  test("requires the real final heading instead of inferring any single delivery", () => {
+    const unrecognized = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      deliveries: [worker(B1), worker(B2), observation({ text: "mission complete" })],
+    })
+    expect(unrecognized.mainFinal).toBe(0)
+    expect(unrecognized.mainOther).toBe(1)
+    expect(unrecognized.mainUnsolicited).toBe(1)
+    expect(() => assertMissionDeliveries(unrecognized, [B1, B2])).toThrow(
+      /0 final deliveries.*real \[orca\] Mission/,
+    )
+
+    const tagged = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      deliveries: [worker(B1), worker(B2), finalDelivery()],
+    })
+    expect(tagged.mainFinal).toBe(1)
+    expect(tagged.mainFinalOutcome).toBe("verified")
+    expect(() => assertMissionDeliveries(tagged, [B1, B2])).not.toThrow()
+  })
+
+  test("rejects a final whose outcome is not verified", () => {
+    for (const outcome of ["unverified", "failed"] as const) {
+      const counts = countMissionDeliveries({
+        mainSessionID: MAIN,
+        coordinatorSessionID: COORD,
+        builderSessionIDs: [B1, B2],
+        rootPrompt: ROOT,
+        deliveries: [
+          worker(B1),
+          worker(B2),
+          finalDelivery({
+            text: `[orca] Mission mis_abc finished: ${outcome}\nGoal: two files`,
+          }),
+        ],
+      })
+      expect(counts.mainFinalOutcome).toBe(outcome)
+      expect(() => assertMissionDeliveries(counts, [B1, B2])).toThrow(
+        new RegExp(`final outcome was ${outcome}`),
+      )
+    }
+  })
+
+  test("classifies stalled and failed mission notices separately", () => {
+    for (const [text, field] of [
+      ["[orca] Mission mis_abc stalled.\nGoal: two files", "mainStalled"],
+      ["[orca] Mission mis_abc failed.\nGoal: two files\nReason: boom", "mainFailed"],
+    ] as const) {
+      const counts = countMissionDeliveries({
+        mainSessionID: MAIN,
+        coordinatorSessionID: COORD,
+        builderSessionIDs: [B1, B2],
+        rootPrompt: ROOT,
+        deliveries: [worker(B1), worker(B2), observation({ text })],
+      })
+      expect(counts[field]).toBe(1)
+      expect(counts.mainOther).toBe(0)
+      expect(() => assertMissionDeliveries(counts, [B1, B2])).toThrow(/mission notices/)
+    }
+  })
+
+  test("counts duplicate finals so the no-crash scenario asserts exactly one", () => {
+    const counts = countMissionDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1, B2],
+      rootPrompt: ROOT,
+      deliveries: [worker(B1), worker(B2), finalDelivery(), finalDelivery({ id: "msg_3" })],
+    })
+    expect(counts.mainFinal).toBe(2)
+    expect(counts.mainFinalOutcome).toBeUndefined()
+    expect(() => assertMissionDeliveries(counts, [B1, B2])).toThrow(/2 final deliveries/)
+  })
+
+  test("requires one dispatch of two orders/two children and a verified verify", () => {
+    const runID = "run_mission"
+    const events = [
+      event({
+        event: "dispatch.ok",
+        runID,
+        subsystem: "dispatch",
+        data: { orders: 2, spawned: 2 },
+      }),
+      event({
+        event: "order.stage",
+        runID,
+        orderID: "a",
+        subsystem: "order",
+        data: { stage: "verified" },
+      }),
+      event({
+        event: "verify.ok",
+        runID,
+        subsystem: "verify",
+        data: { orders: 2, verdict: "verified" },
+      }),
+    ]
+    expect(assertMissionDiagnostics(events, runID)).toEqual({
+      dispatch: 1,
+      verify: 1,
+      stages: 1,
+    })
+
+    expect(() =>
+      assertMissionDiagnostics(
+        [
+          ...events,
+          event({
+            event: "dispatch.ok",
+            runID,
+            subsystem: "dispatch",
+            data: { orders: 2, spawned: 2 },
+          }),
+        ],
+        runID,
+      ),
+    ).toThrow(/one dispatch.ok.*found 2/)
+    expect(() =>
+      assertMissionDiagnostics(
+        events.map((entry) =>
+          entry.event === "dispatch.ok" ? { ...entry, data: { orders: 1, spawned: 2 } } : entry,
+        ),
+        runID,
+      ),
+    ).toThrow(/1 orders, expected 2/)
+    expect(() =>
+      assertMissionDiagnostics(
+        events.map((entry) =>
+          entry.event === "dispatch.ok" ? { ...entry, data: { orders: 2, spawned: 1 } } : entry,
+        ),
+        runID,
+      ),
+    ).toThrow(/1 spawned children, expected 2/)
+    expect(() =>
+      assertMissionDiagnostics(events.filter((entry) => entry.event !== "verify.ok"), runID),
+    ).toThrow(/expected a verify.ok/)
+    expect(() =>
+      assertMissionDiagnostics(
+        events.map((entry) =>
+          entry.event === "verify.ok" ? { ...entry, data: { orders: 2, verdict: "unverified" } } : entry,
+        ),
+        runID,
+      ),
+    ).toThrow(/did not record a verified verdict/)
+    expect(() =>
+      assertMissionDiagnostics(
+        [...events, event({ event: "verify.error", runID, subsystem: "verify", outcome: "error" })],
+        runID,
+      ),
+    ).toThrow(/error diagnostic/)
+  })
+
+  test("accepts two verified builder orders and rejects a missing file or verdict", () => {
+    const run = {
+      id: "run_mission",
+      rootSessionID: COORD,
+      revision: 4,
+      orders: [
+        {
+          id: "a",
+          stage: "verified",
+          agent: "orca-builder",
+          files: ["mission-alpha.txt"],
+          childSessionID: B1,
+          verdict: "verified",
+          reasons: [],
+          changedFiles: ["mission-alpha.txt"],
+          checks: [{ name: "alpha", passed: true }],
+        },
+        {
+          id: "b",
+          stage: "verified",
+          agent: "orca-builder",
+          files: ["mission-beta.txt"],
+          childSessionID: B2,
+          verdict: "verified",
+          reasons: [],
+          changedFiles: ["mission-beta.txt"],
+          checks: [{ name: "beta", passed: true }],
+        },
+      ],
+      unattributed: [],
+    }
+
+    expect(() => assertMissionRun(run)).not.toThrow()
+    expect(() =>
+      assertMissionRun({ ...run, orders: [run.orders[0]!] }),
+    ).toThrow(/exactly two orders/)
+    expect(() =>
+      assertMissionRun({
+        ...run,
+        orders: [run.orders[0]!, { ...run.orders[1]!, stage: "returned" }],
+      }),
+    ).toThrow(/not verified/)
+    expect(() =>
+      assertMissionRun({
+        ...run,
+        orders: [run.orders[0]!, { ...run.orders[1]!, changedFiles: [] }],
+      }),
+    ).toThrow(/not attributed/)
+    expect(() =>
+      assertMissionRun({
+        ...run,
+        orders: [run.orders[0]!, { ...run.orders[1]!, agent: "orca-researcher" }],
+      }),
+    ).toThrow(/used agent/)
   })
 })

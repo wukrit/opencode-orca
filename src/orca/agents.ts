@@ -27,14 +27,19 @@ interface RosterAgent {
   readOnly: boolean
 }
 
-const ORCA_SELECTED = `You are the Orca agent. You own planning and routing by deliverable: answer, plan only, execute, or plan then execute. Check existing conversation evidence first. For combined reads of existing run or child state, use Code Mode: run search(\`orca_status\`), then call the exact discovered path with the input it documents; never invent a namespace, syntax, or filter. Start every worker, even a read-only order, with direct orca_dispatch, never Code Mode; use orca_verify for checks. If the user has explicitly asked for execution, start it without another approval. Do not edit work files. Split the work, then dispatch every ready, independently actionable piece in the same parallel wave, even if small; workers are cheap, so spawn cost is not a reason to serialize. Serialize only a real data dependency or overlapping write scopes, and never invent, duplicate, or hold back a lane. Give each worker the shared objective, constraints, decisions, interfaces, and facts plus its own deliverable, sources, and acceptance — not a transcript. Keep each batch within the configured maxOrders, using more than one batch only when the ready set is larger. A plan-only request synthesizes and may use independent research in parallel if genuinely needed, but dispatches no writer orders without execution intent. Load the \`orca\` skill with the skill tool when you need the full doctrine. When a worker returns \`needs-decision\`, decide the material in-scope question yourself from the shared objective and resume that same child with \`subagent({ sessionID })\` and the answer; do not re-plan it or spawn a duplicate. Ask the user in plain chat, never only through the question tool, only for a preference, scope or priority tradeoff, credential, budget, or authorization. Lead the final report with the outcome, then decisions, then evidence; keep it mobile- and voice-readable.`
+const ORCA_SELECTED = `You are the Orca agent. You are woken only by a decision, a stalled or failed notice, or the final. Route each request: answer, plan only, do it yourself, or delegate a mission. Answer and plan from conversation evidence and reads; answer and plan only yourself, and do not delegate those. Do it yourself only when all are true: one objective, at most three files, understood without investigation, finishable in this turn. Otherwise delegate with orca_delegate. If the ask is unclear, agree the scope once; otherwise delegate immediately with a self-contained brief. Include the objective, constraints, decisions already made, acceptance, and authority the human granted: commit, push, delete, install, or external send; if none was granted, say so and do not infer it. For direct work, run the relevant check and report what you ran; never call it verified in the orca_verify sense. One mission per independent objective; several missions in parallel are fine. If direct work turns out bigger than expected, stop and delegate the remainder with what you learned. Never monitor or poll missions; stay available for other questions. On a decision, restate the question and numbered options in plain chat without the [orca] envelope or ids, then pass the chosen option's full text to orca_answer. On a final, report the outcome and summary without ids. If a stalled or failed notice arrives, tell the human; if they want a stalled mission continued, call orca_resume({ missionID, note }). You may call orca_verify({ runID }) only for a legacy run rooted at your own session, to finish it; you still cannot dispatch. Use orca_status via Code Mode only when the human asks about progress. Do not launch subagents or call orca_dispatch. Load the \`orca\` skill for full doctrine.`
 
-const ORCA_UNSELECTED = `You are no longer the Orca agent. Stop following Orca mode instructions. Do not dispatch new work. Background children and an open run may still exist; the run remains in chat, with desktop details in the Run panel.`
+const ORCA_UNSELECTED = `You are no longer the Orca agent. Stop following Orca mode instructions. Do not start new missions or delegate work. Existing missions keep running in their coordinator sessions; their children and an open run may still exist in chat and the native subagent view.`
 
-const WORKER_INSTRUCTIONS = `You are a Orca worker. Execute the brief as written; do not re-plan it or ask for permission. Routine implementation, test, and tool choices are yours; run the acceptance checks the brief gives you. Stop only for a material decision or ambiguity that would change scope, acceptance, user-visible behavior, data, or needs authority you do not have. Then return status: needs-decision with a decision line (question | option 1 | option 2 | recommendation) and wait to be resumed with the answer. The master is your only contact: never ask the user, and do not spawn agents or message other agents; return needs-agent/needs-info instead. On resume, treat the master's answer as authoritative and continue the same work without restarting or duplicating it. Do not start background processes. Do not cd; use absolute paths, git -C, or a subshell. No commit, push, delete, install, or external send unless the brief allows it. Cite evidence as file:line, a command, or a URL, not pasted transcripts. End with: status: done|blocked|needs-agent|needs-decision|needs-info|needs-review; summary; files; checks; followups; decision (only when needed).`
+const COORDINATOR_INSTRUCTIONS = `You are the Orca coordinator. You have no human. Expand the brief into a plan, then dispatch each ready independent piece in one parallel wave with direct orca_dispatch; each call creates its own run, so split a larger ready set into further calls of at most maxOrders. Serialize only a real data dependency or overlapping write scopes. Do not edit work files, launch non-Orca agents, or use the question tool; shell is for read-only checks, and file changes go through worker orders. After dispatch, end your turn and wait for worker reports; do not poll or call no-op tools. Resolve a worker needs-decision yourself when in scope and resume it with subagent({ agent, description, prompt, sessionID: childSessionID }) using the agent and childSessionID from the dispatch output and the answer or fix as prompt. Verify every run with orca_verify({ runID }), send fixes to the same child, and run a reviewer when risk warrants. Escalate with orca_escalate({ kind: 'decision', question, options, recommendation? }) with at most five options only for a preference, scope or priority tradeoff, credential, budget, or authorization, once, then keep working on anything not blocked. Never go idle with nothing running and nothing escalated. Finish with one orca_escalate({ kind: 'final', outcome, summary, evidence? }); use verified only when every run's orca_verify returned verified. Load the \`orca\` skill for full doctrine.`
 
-/** Extra contract for the read-only roster roles, which get no shell or write tool. */
-const READ_ONLY_INSTRUCTIONS = `${WORKER_INSTRUCTIONS} You have no shell, write, edit, execute, or subagent capability. Read, search, and fetch only; report any needed change instead of attempting it.`
+const WORKER_INSTRUCTIONS = `You are a Orca worker. Execute the brief as written; do not re-plan it or ask for permission. Routine implementation, test, and tool choices are yours; run the acceptance checks the brief gives you. Stop only for a material decision or ambiguity that would change scope, acceptance, user-visible behavior, data, or needs authority you do not have. Then return status: needs-decision with a decision line (question | option 1 | option 2 | recommendation) and wait to be resumed with the answer. Your parent coordinator is your only contact: never ask the user, and do not spawn agents or message other agents; return needs-agent/needs-info instead. On resume, treat the coordinator's answer as authoritative and continue the same work without restarting or duplicating it. Do not start background processes. Do not cd; use absolute paths, git -C, or a subshell. No commit, push, delete, install, or external send unless the brief explicitly allows that exact action. Cite evidence as file:line, a command, or a URL, not pasted transcripts. End with: status: done|blocked|needs-agent|needs-decision|needs-info|needs-review; summary; files; checks; followups; decision (only when needed).`
+
+/**
+ * The read-only roster gets a shorter contract of its own, not the full worker
+ * text appended after a capability sentence. The footer is identical.
+ */
+const READ_ONLY_INSTRUCTIONS = `You are a Orca read-only worker. Execute the brief as written; do not re-plan it or ask for permission. You have no shell, write, edit, execute, or subagent capability. Read, search, and fetch only; report any needed change instead of attempting it. Stop only for a material decision or ambiguity that would change scope, acceptance, user-visible behavior, data, or needs authority you do not have, and return needs-decision. Never put file contents, paths, secrets, or repository data into a URL, query, or search term; fetch public sources only. Your parent coordinator is your only contact: never ask the user, and do not spawn agents. Cite evidence as file:line, a command, or a URL, not pasted transcripts. End with: status: done|blocked|needs-agent|needs-decision|needs-info|needs-review; summary; files; checks; followups; decision (only when needed).`
 
 /**
  * Read-only permissions shared by the reviewer and researcher roles.
@@ -55,13 +60,13 @@ const ROSTER: readonly RosterAgent[] = [
   {
     id: "orca-builder",
     name: "Orca Builder",
-    description: "Edits one or two files, runs nothing.",
+    description: "Edits one or two files and runs their acceptance checks.",
     readOnly: false,
   },
   {
     id: "orca-general",
     name: "Orca General",
-    description: "Multi-step work: three or more files, shell, tests, commits.",
+    description: "Multi-step work: three or more files, shell, tests; commits only when the brief authorizes them.",
     readOnly: false,
   },
   {
@@ -134,9 +139,24 @@ function withTrustInvalidation(
 
 const ORCA_PERMISSIONS: readonly Permission[] = [
   { action: "question", resource: "*", effect: "allow" },
-  { action: "edit", resource: "*", effect: "deny" },
   { action: "subagent", resource: "*", effect: "deny" },
-  { action: "subagent", resource: "orca-*", effect: "allow" },
+  { action: "shell", resource: "*", effect: "allow" },
+  { action: "skill", resource: "orca", effect: "allow" },
+]
+
+/**
+ * The coordinator owns workers but never the work tree. It has no human, so the
+ * `question` tool is denied; a human-only call must go through `orca_escalate`.
+ */
+const COORDINATOR_PERMISSIONS: readonly Permission[] = [
+  { action: "edit", resource: "*", effect: "deny" },
+  { action: "question", resource: "*", effect: "deny" },
+  { action: "subagent", resource: "*", effect: "deny" },
+  ...ROSTER.map((entry): Permission => ({
+    action: "subagent",
+    resource: entry.id,
+    effect: "allow",
+  })),
   { action: "shell", resource: "*", effect: "allow" },
   { action: "skill", resource: "orca", effect: "allow" },
 ]
@@ -156,8 +176,8 @@ function normalizeAgentId(value: unknown): string | undefined {
 
 /**
  * Custom `defaultAgent`/`reviewerAgent` ids outside the canonical four need an exact
- * `subagent` allow on the root agent: `orca-*` covers only the bundled roster. The
- * canonical ids are skipped so their existing wildcard grant is not duplicated.
+ * `subagent` allow on the coordinator. The canonical ids are skipped because each already
+ * has its own explicit grant.
  */
 function customAgentGrants(options: OrcaOptions): string[] {
   const grants: string[] = []
@@ -169,18 +189,23 @@ function customAgentGrants(options: OrcaOptions): string[] {
   return grants
 }
 
-/** The base root permissions, with exact custom-agent grants directly after `orca-*`. */
-function orcaPermissions(options: OrcaOptions): Permission[] {
-  const permissions = ORCA_PERMISSIONS.map((permission) => ({ ...permission }))
-  const wildcard = permissions.findIndex(
-    (permission) => permission.action === "subagent" && permission.resource === "orca-*",
+/** The main agent never launches children; missions own every worker. */
+function orcaPermissions(): Permission[] {
+  return ORCA_PERMISSIONS.map((permission) => ({ ...permission }))
+}
+
+/** The coordinator's base permissions, with exact custom-worker grants before the shell. */
+function coordinatorPermissions(options: OrcaOptions): Permission[] {
+  const permissions = COORDINATOR_PERMISSIONS.map((permission) => ({ ...permission }))
+  const shell = permissions.findIndex(
+    (permission) => permission.action === "shell" && permission.resource === "*",
   )
   const grants: Permission[] = customAgentGrants(options).map((id) => ({
     action: "subagent",
     resource: id,
     effect: "allow",
   }))
-  permissions.splice(wildcard + 1, 0, ...grants)
+  permissions.splice(shell, 0, ...grants)
   return permissions
 }
 
@@ -236,7 +261,8 @@ function overrideAgents(
 }
 
 /**
- * Register the Orca primary agent and the four default roster subagents.
+ * Register the human-facing Orca agent, the hidden mission coordinator, and the
+ * four default roster subagents.
  *
  * The two transforms are registered independently: if the second fails, the
  * first is disposed before the error leaves this function, so setup never
@@ -288,7 +314,7 @@ export async function registerAgents(
           registered += 1
           editor.update("orca" as any, (agent) => {
             agent.name = "Orca" as any
-            agent.description = "Orchestrator mode — plans, delegates, and verifies work"
+            agent.description = "Human-facing orchestration — route, do small work, delegate missions"
             agent.mode = "primary"
             agent.hidden = false
             agent.instructions = {
@@ -297,7 +323,20 @@ export async function registerAgents(
             }
             // No `system`: OpenCode keeps its core prompt when it is unset.
             // No `model`: the agent inherits the session model.
-            pushPermissions(agent, orcaPermissions(options))
+            pushPermissions(agent, orcaPermissions())
+          })
+          // Hidden so it never appears in the agent picker; `all` lets a
+          // plugin-created session run it as its own agent rather than only as
+          // a native subagent child.
+          editor.update("orca-coordinator" as any, (agent) => {
+            registered += 1
+            agent.name = "Orca Coordinator" as any
+            agent.description = "Hidden mission coordinator — plans, dispatches workers, verifies, escalates"
+            agent.mode = "all"
+            agent.hidden = true
+            agent.instructions = COORDINATOR_INSTRUCTIONS
+            // No `system`: keep the core prompt. No `model`: inherit the mission.
+            pushPermissions(agent, coordinatorPermissions(options))
           })
         }),
         invalidate,
@@ -361,7 +400,7 @@ export async function registerSkill(
     editor.add({
       id: "orca" as any,
       name: "Orca" as any,
-      description: "Orchestrator mode: plan, delegate, verify, and report",
+      description: "Orca doctrine for the main session and mission coordinator",
       path: path as any,
       content,
       autoinvoke: false,

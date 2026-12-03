@@ -7,6 +7,7 @@ import { configureDiagnostics, emitDiagnostic, exportDiagnostics } from "./orca/
 import type { DiagnosticsExportFilter } from "./orca/diagnostics.ts"
 import { runDoctor } from "./orca/doctor.ts"
 import { StorageLedger } from "./orca/ledger.ts"
+import { MissionStore, registerMissions } from "./orca/mission.ts"
 import { registerDispatch } from "./orca/dispatch.ts"
 import { registerStatus } from "./orca/status.ts"
 import { registerVerify } from "./orca/verify.ts"
@@ -26,11 +27,13 @@ export default Plugin.define({
     const options = (ctx.options ?? {}) as OrcaOptions
     const orca = ctx as OrcaContext
     let changed: ((run: Run) => void) | undefined
+    let missionRuntime: { stop: () => Promise<void> } | undefined
     let phase: SetupPhase = "agents"
     let registeredAgents = 0
     const startedAt = Date.now()
-    // Every host handle owned by this setup: five transforms plus the RPC
-    // registration. Both unload and a partial setup failure release them.
+    // Every host handle owned by this setup, including the mission tools,
+    // idle hook and RPC registration. Both unload and a partial setup failure
+    // release them.
     const registrations: OrcaRegistration[] = []
 
     // Configuration must happen before any other registration so the very
@@ -42,6 +45,7 @@ export default Plugin.define({
       const store = new StorageLedger(ctx.storage as unknown as StorageLike, (run) => {
         changed?.(run)
       })
+      const missions = new MissionStore(ctx.storage as unknown as StorageLike)
 
       registeredAgents = await registerAgents(orca, options, registrations)
 
@@ -49,9 +53,13 @@ export default Plugin.define({
       await registerSkill(orca, options, registrations)
 
       phase = "tools"
-      await registerDispatch(orca, store, options, registrations)
-      await registerVerify(orca, store, options, registrations)
-      await registerStatus(orca, store, registrations)
+      await registerDispatch(orca, store, options, registrations, missions)
+      await registerVerify(orca, store, options, registrations, missions)
+      await registerStatus(orca, store, registrations, missions)
+      missionRuntime = await registerMissions(orca, missions, registrations, {
+        ledger: store,
+        coordinatorParent: options.coordinatorParent,
+      })
 
       phase = "rpc"
       const rpc = await ctx.rpc.register(Orca, {
@@ -73,7 +81,9 @@ export default Plugin.define({
             // restarted root's old per-run instructions. This is cached per
             // root: the first call may scan once, later calls return with no
             // instruction read or extra queue entry.
-            await warmRunContext(orca, rootSessionID)
+            await warmRunContext(orca, rootSessionID, {
+              isCoordinatorRoot: (root) => missions.isCoordinatorSession(root),
+            })
             // Staleness is the only view field that needs the tree. With no
             // stored verdict there is nothing to mark stale, so skip the VCS
             // read (and its cost) entirely.
@@ -113,7 +123,9 @@ export default Plugin.define({
 
       changed = (run) => {
         const emitStartedAt = Date.now()
-        void syncRunSummary(orca, run)
+        void syncRunSummary(orca, run, {
+          isCoordinatorRoot: (rootSessionID) => missions.isCoordinatorSession(rootSessionID),
+        })
         void rpc.events
           .emit("changed", {
             rootSessionID: run.rootSessionID,
@@ -141,17 +153,19 @@ export default Plugin.define({
         event: "setup.ok",
         durationMs: Date.now() - startedAt,
         outcome: "ok",
-        data: { agents: registeredAgents, skills: 1, tools: 3 },
+        data: { agents: registeredAgents, skills: 1, tools: 7 },
       })
 
       return async () => {
         try {
+          await missionRuntime?.stop()
           stopTracking()
         } finally {
           await disposeRegistrations(registrations)
         }
       }
     } catch (error) {
+      await missionRuntime?.stop()
       emitDiagnostic(orca, {
         event: "setup.error",
         durationMs: Date.now() - startedAt,

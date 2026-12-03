@@ -119,6 +119,7 @@ const diagnosticsDataSchema = {
     tools: { type: "number" },
     runs: { type: "number" },
     pruned: { type: "number" },
+    missions: { type: "number" },
     operation: {
       type: "string",
       enum: ["get", "set", "remove", "scan", "create", "update"],

@@ -2,25 +2,30 @@
 /**
  * Real-host smoke harness for Orca.
  *
- * Three scenarios:
+ * Scenarios:
  *   doctor     zero provider calls. Creates an isolated scratch git repo and an
  *              `opencode serve` on loopback/ephemeral port, calls the `doctor` RPC
  *              over raw HTTP, then exports diagnostics and checks setup events
  *              and redaction.
- *   canonical  a no-model doctor preflight plus exactly two provider prompts in
- *              one explicit root session: dispatch one read-only orca-researcher
- *              order, wait for the child report through `orca.state`, then ask
- *              for `orca_verify` on that run. There is no retry after either
- *              prompt; the budget is two provider invocations.
- *   worktree   zero-call doctor plus exactly two provider prompts in a linked
- *              worktree created through OpenCode's own inventory. Dispatch one
- *              orca-builder order that writes smoke.txt, verify it, then prove
- *              the view goes stale after an external edit and survives a server
- *              restart without another provider call.
+ *   mission    one provider prompt to the main `orca` session. Main delegates a
+ *              mission; the plugin-created `orca-coordinator` dispatches exactly
+ *              two independent orca-builder orders, verifies them, and escalates
+ *              one final report. The harness never prompts again and proves from
+ *              host session/inbox/message state that both worker completions
+ *              reached the coordinator, main received zero worker or
+ *              coordinator-idle deliveries and exactly one final delivery, main
+ *              stayed idle while the coordinator worked, both files exist, the
+ *              run verified, and diagnostics dropped no events.
+ *   canonical  LEGACY-INCOMPATIBLE after the coordinator refactor: main can no
+ *              longer call `orca_dispatch` directly. Exits with an explanatory
+ *              error before spending anything; use `mission`.
+ *   worktree   LEGACY-INCOMPATIBLE for the same reason. Exits with an
+ *              explanatory error before spending anything; use `mission`.
  *
  * Nothing here changes global OpenCode config. The scratch project points at the
  * absolute source worktree plugin, sets an isolated XDG_CONFIG_HOME, and keeps
- * its artifacts under /tmp/opencode. The admin password announced by the server
+ * its artifacts under `$ORCA_SMOKE_ROOT`, else `$TMPDIR/opencode`. The admin
+ * password announced by the server
  * is used only for loopback requests and is redacted from the retained log.
  */
 
@@ -33,11 +38,27 @@ import { fileURLToPath } from "node:url"
 import { DIAGNOSTIC_EVENT_NAMES, DIAGNOSTIC_SUBSYSTEMS } from "../src/orca/diagnostics.ts"
 import { DOCTOR_CHECK_CODES, DOCTOR_CHECK_NAMES, isWithin } from "../src/orca/doctor.ts"
 
-const SMOKE_ROOT = process.env.ORCA_SMOKE_ROOT ?? "/tmp/opencode"
+// `/tmp` is often a small tmpfs. Prefer an explicit root, then `TMPDIR`, and
+// only then the historical `/tmp/opencode` default.
+const SMOKE_ROOT =
+  process.env.ORCA_SMOKE_ROOT ?? join(process.env.TMPDIR ?? "/tmp", "opencode")
 const SOURCE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const CANONICAL_AGENT = "orca"
 const CANONICAL_MODEL = { providerID: "opencode-go", id: "deepseek-v4.1-flash" } as const
 const PROVIDER_BUDGET = 2
+const COORDINATOR_AGENT = "orca-coordinator"
+const MISSION_PROVIDER_BUDGET = 1
+const MISSION_COORDINATOR_TIMEOUT_MS = 180_000
+const MISSION_COMPLETE_TIMEOUT_MS = 600_000
+const MISSION_ALPHA_FILE = "mission-alpha.txt"
+const MISSION_ALPHA_LINE = "mission alpha 7f3a"
+const MISSION_BETA_FILE = "mission-beta.txt"
+const MISSION_BETA_LINE = "mission beta 9c2d"
+// `grep -c ''` counts the final unterminated line, so one exact line passes.
+const MISSION_ALPHA_CHECK = `test "$(grep -c '' ${MISSION_ALPHA_FILE})" = 1 && grep -qx '${MISSION_ALPHA_LINE}' ${MISSION_ALPHA_FILE}`
+const MISSION_BETA_CHECK = `test "$(grep -c '' ${MISSION_BETA_FILE})" = 1 && grep -qx '${MISSION_BETA_LINE}' ${MISSION_BETA_FILE}`
+const MISSION_DELEGATE_MARKER = "Call the orca_delegate tool exactly once"
+const MISSION_AGENT = "orca-builder"
 const READ_ONLY_AGENT = "orca-researcher"
 const SMOKE_ORDER_ID = "smoke-read"
 const DEFAULT_CHECK = "git status --porcelain"
@@ -52,7 +73,13 @@ const WORKTREE_CONTENT = "orca worktree smoke"
 const WORKTREE_CHECK = `test "$(grep -c '' ${WORKTREE_FILE})" = 1 && grep -qx '${WORKTREE_CONTENT}' ${WORKTREE_FILE}`
 const WORKTREE_MARKER = "Create smoke.txt in the current directory"
 
-type Scenario = "doctor" | "canonical" | "worktree"
+type Scenario = "doctor" | "canonical" | "worktree" | "mission"
+
+/** Scenarios that assumed main could call `orca_dispatch` directly. */
+export const LEGACY_SCENARIOS: ReadonlySet<Scenario> = new Set(["canonical", "worktree"])
+
+/** The only two scenarios this harness will start without extra approval. */
+export const ACTIVE_SCENARIOS: ReadonlySet<Scenario> = new Set(["doctor", "mission"])
 
 interface ServerHandle {
   child: ChildProcess
@@ -173,6 +200,7 @@ const DATA_KEYS = new Set([
   "skills",
   "tools",
   "runs",
+  "missions",
   "pruned",
   "operation",
   "orders",
@@ -290,6 +318,48 @@ export function worktreeListRequest(projectID: string): RequestShape {
   return { method: "GET", path: `/api/worktree?${query}` }
 }
 
+/** Sessions at a location, including plugin-created coordinator sessions. */
+export function sessionListRequest(directory: string): RequestShape {
+  const query = new URLSearchParams({ directory }).toString()
+  return { method: "GET", path: `/api/session?${query}` }
+}
+
+export function sessionGetRequest(sessionID: string): RequestShape {
+  return { method: "GET", path: `/api/session/${sessionID}` }
+}
+
+/** Pending items; delivered synthetic/user items move to `/message`. */
+export function sessionInboxRequest(sessionID: string): RequestShape {
+  return { method: "GET", path: `/api/session/${sessionID}/inbox` }
+}
+
+/**
+ * The host rejects `limit` above 200 (`Expected a value less than or equal to
+ * 200`), even though the OpenAPI schema only says string. Stay at the cap.
+ */
+export const MESSAGE_PAGE_LIMIT = 200
+/** Bound on cursor following; 20 pages of 200 is far above any smoke session. */
+export const MESSAGE_PAGE_MAX = 20
+
+/** Oldest first, one capped page, then follow `cursor.next` when present. */
+export function sessionMessageRequest(sessionID: string, cursor?: string): RequestShape {
+  const query = new URLSearchParams({ limit: String(MESSAGE_PAGE_LIMIT), order: "asc" })
+  if (cursor !== undefined) {
+    query.set("cursor", cursor)
+    query.delete("order")
+  }
+  return { method: "GET", path: `/api/session/${sessionID}/message?${query.toString()}` }
+}
+
+/** One prompt; the mission scenario spends exactly one of these. */
+export function sessionPromptRequest(
+  sessionID: string,
+  text: string,
+  delivery: "steer" | "queue" = "steer",
+): RequestShape {
+  return { method: "POST", path: `/api/session/${sessionID}/prompt`, body: { text, delivery } }
+}
+
 /** A read-only VCS touch; the host initializes its provider lazily on this route. */
 export function vcsStatusRequest(directory: string): RequestShape {
   const query = new URLSearchParams({ "location[directory]": directory }).toString()
@@ -367,6 +437,54 @@ export function parseWorktreeList(value: unknown): string[] {
   })
 }
 
+/** The subset of `Session.Info` the mission scenario observes. */
+export interface SessionObservation {
+  id: string
+  parentID?: string
+  agent?: string
+  time: { created?: number; updated?: number; busy?: number; idle?: number }
+}
+
+export function parseSessionInfo(value: unknown): SessionObservation {
+  const data = objectData(value)
+  if (!data || typeof data.id !== "string" || data.id.length === 0) {
+    throw new SmokeError("mission-session", "session lookup returned a malformed session")
+  }
+  const time = isRecord(data.time) ? data.time : {}
+  const number = (key: string): number | undefined =>
+    typeof time[key] === "number" ? (time[key] as number) : undefined
+  return {
+    id: data.id,
+    ...(typeof data.parentID === "string" ? { parentID: data.parentID } : {}),
+    ...(typeof data.agent === "string" ? { agent: data.agent } : {}),
+    time: {
+      ...(number("created") !== undefined ? { created: number("created") } : {}),
+      ...(number("updated") !== undefined ? { updated: number("updated") } : {}),
+      ...(number("busy") !== undefined ? { busy: number("busy") } : {}),
+      ...(number("idle") !== undefined ? { idle: number("idle") } : {}),
+    },
+  }
+}
+
+/** `session.list` returns `{ data: [...] }`; keep the fields we classify on. */
+export function parseSessionList(value: unknown): SessionObservation[] {
+  if (!isRecord(value) || !Array.isArray(value.data)) {
+    throw new SmokeError("mission-coordinator", "session list returned a malformed page")
+  }
+  return value.data.map((entry) => parseSessionInfo(entry))
+}
+
+/**
+ * Main is idle when its last busy timestamp is not newer than its last idle
+ * timestamp. Undefined idle means it has never finished a turn.
+ */
+export function isSessionIdle(session: SessionObservation): boolean {
+  const busy = session.time.busy
+  const idle = session.time.idle
+  if (idle === undefined) return false
+  return busy === undefined || idle >= busy
+}
+
 /**
  * A linked location must resolve to the linked checkout, keep the canonical
  * project id, and still point its working-copy root at the linked root.
@@ -395,6 +513,502 @@ export function assertProviderBudget(
 ): void {
   if (invocations !== budget) {
     throw new SmokeError("budget", `expected ${budget} provider invocations, used ${invocations}`)
+  }
+}
+
+/**
+ * A hard cap on prompts this harness sends. Every provider-backed phase calls
+ * `spend` before sending, so an accidental second prompt fails instead of
+ * silently overspending the approved budget.
+ */
+export class ProviderBudget {
+  used = 0
+
+  constructor(readonly limit: number) {
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw new SmokeError("budget", "provider budget must be a non-negative integer")
+    }
+  }
+
+  spend(phase: string): void {
+    if (this.used >= this.limit) {
+      throw new SmokeError(
+        "budget",
+        `provider budget exhausted before ${phase} (${this.used}/${this.limit})`,
+      )
+    }
+    this.used += 1
+  }
+
+  assert(): void {
+    assertProviderBudget(this.used, this.limit)
+  }
+}
+
+/**
+ * One inbox enqueue or saved message, reduced to the fields the mission
+ * assertions need. `metadata` is where OpenCode's native subagent synthetic
+ * delivery records `source` and `childID`; the coordinator refactor is expected
+ * to tag its own final delivery with a `kind` and/or `missionID`.
+ */
+export interface DeliveryObservation {
+  sessionID: string
+  id?: string
+  type: string
+  text: string
+  /** Which host surface produced this observation. */
+  channel?: "inbox" | "message" | "event"
+  source?: string
+  childID?: string
+  state?: string
+  kind?: string
+  missionID?: string
+}
+
+function metadataOf(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {}
+}
+
+function observation(
+  sessionID: string,
+  value: unknown,
+  text: string | undefined,
+  metadata: unknown,
+  id: string | undefined,
+  channel: "inbox" | "message" | "event",
+): DeliveryObservation | undefined {
+  if (!isRecord(value)) return undefined
+  const type = value.type
+  if (typeof type !== "string") return undefined
+  const meta = metadataOf(metadata)
+  const pick = (key: string): string | undefined =>
+    typeof meta[key] === "string" ? (meta[key] as string) : undefined
+  return {
+    sessionID,
+    ...(typeof id === "string" ? { id } : {}),
+    type,
+    channel,
+    text: typeof text === "string" ? text : "",
+    ...(pick("source") !== undefined ? { source: pick("source") } : {}),
+    ...(pick("childID") !== undefined ? { childID: pick("childID") } : {}),
+    ...(pick("state") !== undefined ? { state: pick("state") } : {}),
+    ...(pick("kind") !== undefined ? { kind: pick("kind") } : {}),
+    ...(pick("missionID") !== undefined ? { missionID: pick("missionID") } : {}),
+  }
+}
+
+/** Reduce one `session.inbox.list` item to an observation. */
+export function deliveryFromInboxItem(
+  sessionID: string,
+  item: unknown,
+  channel: "inbox" | "event" = "inbox",
+): DeliveryObservation | undefined {
+  if (!isRecord(item)) return undefined
+  const payload = isRecord(item.payload) ? item.payload : undefined
+  return observation(
+    sessionID,
+    item,
+    typeof payload?.text === "string" ? payload.text : undefined,
+    payload?.metadata,
+    typeof item.id === "string" ? item.id : undefined,
+    channel,
+  )
+}
+
+/** Reduce one `session.message.list` item to an observation. */
+export function deliveryFromMessage(
+  sessionID: string,
+  message: unknown,
+): DeliveryObservation | undefined {
+  if (!isRecord(message)) return undefined
+  return observation(
+    sessionID,
+    message,
+    typeof message.text === "string" ? message.text : undefined,
+    message.metadata,
+    typeof message.id === "string" ? message.id : undefined,
+    "message",
+  )
+}
+
+/** An inbox list response is `{ data: [...] }`; reject anything else. */
+export function parseInboxItems(value: unknown): unknown[] {
+  if (!isRecord(value) || !Array.isArray(value.data)) {
+    throw new SmokeError("mission-delivery", "session inbox returned a malformed list")
+  }
+  return value.data
+}
+
+/** A message list response is `{ data, cursor }`; reject anything else. */
+export function parseMessagePage(value: unknown): {
+  items: unknown[]
+  next: string | undefined
+} {
+  if (!isRecord(value) || !Array.isArray(value.data)) {
+    throw new SmokeError("mission-delivery", "session messages returned a malformed page")
+  }
+  const cursor = isRecord(value.cursor) ? value.cursor : undefined
+  return {
+    items: value.data,
+    next: typeof cursor?.next === "string" ? cursor.next : undefined,
+  }
+}
+
+/**
+ * Follow `cursor.next` until the host reports no next page. A page size of at
+ * most 200 is a host validation constraint, and `maxPages` keeps a broken or
+ * looping cursor from running forever.
+ */
+export async function collectMessagePages(
+  fetchPage: (cursor: string | undefined) => Promise<unknown>,
+  maxPages: number = MESSAGE_PAGE_MAX,
+): Promise<{ items: unknown[]; pages: number }> {
+  const items: unknown[] = []
+  let cursor: string | undefined
+  for (let pages = 1; pages <= maxPages; pages += 1) {
+    const page = parseMessagePage(await fetchPage(cursor))
+    items.push(...page.items)
+    if (page.next === undefined) return { items, pages }
+    cursor = page.next
+  }
+  throw new SmokeError(
+    "mission-delivery",
+    `session messages exceeded the ${maxPages}-page bound`,
+  )
+}
+
+/** One event from the host `/api/event` SSE stream. */
+export interface RecordedEvent {
+  type: string
+  data: Record<string, unknown>
+}
+
+/**
+ * Turn recorded `session.inbox.enqueued` events into observations. Other event
+ * types carry no deliverable payload. The stream is a live cross-check on the
+ * inbox/message snapshots, deduplicated by message id before counting.
+ */
+export function deliveriesFromEvents(events: readonly RecordedEvent[]): DeliveryObservation[] {
+  const deliveries: DeliveryObservation[] = []
+  for (const event of events) {
+    if (event.type !== "session.inbox.enqueued") continue
+    const sessionID = event.data.sessionID
+    if (typeof sessionID !== "string") continue
+    const delivery = deliveryFromInboxItem(sessionID, event.data.item, "event")
+    if (delivery !== undefined) deliveries.push(delivery)
+  }
+  return deliveries
+}
+
+export interface MissionDeliveryInput {
+  mainSessionID: string
+  coordinatorSessionID: string
+  builderSessionIDs: readonly string[]
+  deliveries: readonly DeliveryObservation[]
+  /** The single root prompt; it is not an unsolicited delivery. */
+  rootPrompt?: string
+  missionID?: string
+}
+
+export type MissionFinalOutcome = "verified" | "unverified" | "failed"
+
+export interface MissionDeliveryCounts {
+  /** Distinct builder sessions whose completion reached the coordinator. */
+  coordinatorWorkerCompletions: number
+  coordinatorBuilderIDs: string[]
+  mainWorkerCompletions: number
+  mainCoordinatorIdle: number
+  mainFinal: number
+  /** Outcome parsed from the one real final delivery, when exactly one arrived. */
+  mainFinalOutcome?: MissionFinalOutcome
+  mainStalled: number
+  mainFailed: number
+  mainOther: number
+  mainUnsolicited: number
+}
+
+function normalized(text: string): string {
+  return text.trim().replace(/\s+/g, " ")
+}
+
+function isWorkerCompletion(
+  delivery: DeliveryObservation,
+  coordinatorSessionID: string,
+  builderSessionIDs: readonly string[],
+): boolean {
+  if (delivery.sessionID !== coordinatorSessionID) return false
+  if (delivery.type !== "synthetic") return false
+  if (delivery.source !== "subagent") return false
+  if (delivery.childID === undefined) return false
+  return builderSessionIDs.length === 0 || builderSessionIDs.includes(delivery.childID)
+}
+
+function isCoordinatorIdle(
+  delivery: DeliveryObservation,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+): boolean {
+  if (delivery.sessionID !== mainSessionID) return false
+  if (delivery.kind === "idle") return true
+  if (delivery.source === "subagent" && delivery.childID === coordinatorSessionID) return true
+  return delivery.source === "subagent" && /\bcoordinator\b[^\n]*\bidle\b/i.test(delivery.text)
+}
+
+const FINAL_LINE = /^\[orca\] Mission mis_[a-z0-9]+ finished: (verified|unverified|failed)$/
+const STALLED_LINE = /^\[orca\] Mission mis_[a-z0-9]+ stalled\.$/
+const FAILED_LINE = /^\[orca\] Mission mis_[a-z0-9]+ failed\.$/
+
+function firstLine(text: string): string {
+  return text.trim().split(/\r?\n/, 1)[0] ?? ""
+}
+
+/** The only acceptable final shape: mission.ts's one-line outcome heading. */
+function finalOutcome(delivery: DeliveryObservation): MissionFinalOutcome | undefined {
+  const match = FINAL_LINE.exec(firstLine(delivery.text))
+  return match?.[1] as MissionFinalOutcome | undefined
+}
+
+function isStalledNotice(delivery: DeliveryObservation): boolean {
+  return STALLED_LINE.test(firstLine(delivery.text))
+}
+
+function isFailedNotice(delivery: DeliveryObservation): boolean {
+  return FAILED_LINE.test(firstLine(delivery.text))
+}
+
+/**
+ * Count worker-completion, coordinator-idle and final deliveries from a
+ * de-duplicated set of inbox/message observations. Root prompt and main's own
+ * messages are excluded by session and exact text, never by event shape alone.
+ */
+/** Stable identity of a delivery's payload, independent of the observing id. */
+export function deliveryContentKey(delivery: DeliveryObservation): string {
+  return [
+    delivery.sessionID,
+    delivery.type,
+    normalized(delivery.text),
+    delivery.source ?? "",
+    delivery.childID ?? "",
+    delivery.kind ?? "",
+    delivery.missionID ?? "",
+  ].join("\u0000")
+}
+
+/**
+ * Collapse the same delivery seen through more than one host surface.
+ *
+ * `/message` is authoritative for delivered items. An inbox or SSE observation
+ * is kept only when no message carries the same id or the same payload, which
+ * handles hosts that assign a different id per channel or omit it on the event.
+ * Two genuine messages are never merged: they are both authoritative and stay
+ * distinct even when their text is identical.
+ */
+export function mergeDeliveryChannels(
+  deliveries: readonly DeliveryObservation[],
+): DeliveryObservation[] {
+  const messages: DeliveryObservation[] = []
+  const pending: DeliveryObservation[] = []
+  for (const delivery of deliveries) {
+    if (delivery.channel === "message") messages.push(delivery)
+    else pending.push(delivery)
+  }
+
+  const messageIDs = new Set<string>()
+  const messageKeys = new Set<string>()
+  const seenIDs = new Set<string>()
+  const merged: DeliveryObservation[] = []
+
+  for (const delivery of messages) {
+    if (delivery.id !== undefined) {
+      if (seenIDs.has(delivery.id)) continue
+      seenIDs.add(delivery.id)
+      messageIDs.add(delivery.id)
+    }
+    messageKeys.add(deliveryContentKey(delivery))
+    merged.push(delivery)
+  }
+
+  // Content de-duplication among pending observations is safe: a delivery is
+  // counted from messages once it is delivered, and worker counts are by
+  // child id, not by repeat volume.
+  const pendingKeys = new Set<string>()
+  for (const delivery of pending) {
+    if (delivery.id !== undefined && (messageIDs.has(delivery.id) || seenIDs.has(delivery.id))) {
+      continue
+    }
+    const key = deliveryContentKey(delivery)
+    if (messageKeys.has(key) || pendingKeys.has(key)) continue
+    if (delivery.id !== undefined) seenIDs.add(delivery.id)
+    pendingKeys.add(key)
+    merged.push(delivery)
+  }
+
+  return merged
+}
+
+export function countMissionDeliveries(input: MissionDeliveryInput): MissionDeliveryCounts {
+  const unique = mergeDeliveryChannels(input.deliveries)
+
+  const expectedBuilders = [...new Set(input.builderSessionIDs)]
+  const coordinatorBuilderIDs = [
+    ...new Set(
+      unique
+        .filter((delivery) => isWorkerCompletion(delivery, input.coordinatorSessionID, expectedBuilders))
+        .map((delivery) => delivery.childID)
+        .filter((id): id is string => typeof id === "string"),
+    ),
+  ]
+
+  const root = input.rootPrompt === undefined ? undefined : normalized(input.rootPrompt)
+  // Assistant, idle, and switch messages are main's own activity, not inbound
+  // deliveries. Only user/synthetic items can deliver work or a report to it.
+  const inbound = new Set(["user", "synthetic"])
+  const mainDeliveries = unique.filter(
+    (delivery) =>
+      delivery.sessionID === input.mainSessionID &&
+      inbound.has(delivery.type) &&
+      (root === undefined || normalized(delivery.text) !== root),
+  )
+
+  const mainWorkerCompletions = mainDeliveries.filter(
+    (delivery) => isWorkerCompletion(delivery, input.mainSessionID, expectedBuilders),
+  ).length
+  const mainCoordinatorIdle = mainDeliveries.filter((delivery) =>
+    isCoordinatorIdle(delivery, input.mainSessionID, input.coordinatorSessionID),
+  ).length
+  const other = mainDeliveries.filter(
+    (delivery) =>
+      !isWorkerCompletion(delivery, input.mainSessionID, expectedBuilders) &&
+      !isCoordinatorIdle(delivery, input.mainSessionID, input.coordinatorSessionID),
+  )
+  const finals = other.filter((delivery) => finalOutcome(delivery) !== undefined)
+  const stalled = other.filter(isStalledNotice)
+  const failed = other.filter(isFailedNotice)
+  const classified = new Set([...finals, ...stalled, ...failed])
+  const unclassified = other.filter((delivery) => !classified.has(delivery))
+  const mainFinal = finals.length
+  const mainFinalOutcome = mainFinal === 1 ? finalOutcome(finals[0]!) : undefined
+
+  return {
+    coordinatorWorkerCompletions: coordinatorBuilderIDs.length,
+    coordinatorBuilderIDs,
+    mainWorkerCompletions,
+    mainCoordinatorIdle,
+    mainFinal,
+    ...(mainFinalOutcome !== undefined ? { mainFinalOutcome } : {}),
+    mainStalled: stalled.length,
+    mainFailed: failed.length,
+    mainOther: unclassified.length,
+    // At-least-once delivery means a retry after a crash could legitimately
+    // duplicate the final. This no-crash scenario asserts exactly one; that is
+    // a scenario property, not a promise that delivery is at-most-once.
+    mainUnsolicited: mainDeliveries.length,
+  }
+}
+
+/**
+ * Fail the wait loop as soon as a count is impossible for a passing run, rather
+ * than waiting out the mission timeout. Missing work is not wrong yet; excess
+ * or misrouted deliveries are.
+ */
+export function assertMissionProgress(
+  counts: MissionDeliveryCounts,
+  expectedBuilderIDs: readonly string[],
+): void {
+  if (counts.mainWorkerCompletions > 0 || counts.mainCoordinatorIdle > 0) {
+    throw new SmokeError(
+      "mission-main-isolation",
+      `main received ${counts.mainWorkerCompletions} worker-completion and ` +
+        `${counts.mainCoordinatorIdle} coordinator-idle deliveries while the mission ran`,
+    )
+  }
+  if (counts.mainStalled > 0 || counts.mainFailed > 0) {
+    throw new SmokeError(
+      "mission-notice",
+      `main received ${counts.mainStalled} stalled and ${counts.mainFailed} failed mission notices`,
+    )
+  }
+  if (counts.mainFinal > 1) {
+    throw new SmokeError(
+      "mission-final",
+      `main received ${counts.mainFinal} final deliveries, expected exactly 1`,
+    )
+  }
+  if (counts.mainOther > 0) {
+    throw new SmokeError(
+      "mission-final",
+      `main received ${counts.mainOther} deliveries that are not the real final shape`,
+    )
+  }
+  if (counts.mainFinal === 1 && counts.mainFinalOutcome !== "verified") {
+    throw new SmokeError(
+      "mission-final",
+      `final outcome was ${counts.mainFinalOutcome ?? "unrecognized"}, expected verified`,
+    )
+  }
+  const expected = new Set(expectedBuilderIDs)
+  if (expected.size > 0 && counts.coordinatorWorkerCompletions > expected.size) {
+    throw new SmokeError(
+      "mission-delivery",
+      `coordinator received ${counts.coordinatorWorkerCompletions} worker completions, ` +
+        `expected ${expected.size}`,
+    )
+  }
+}
+
+/**
+ * Assert the mission's delivery contract. Phase names identify the exact
+ * violation: worker delivery, main isolation, or final reporting.
+ */
+export function assertMissionDeliveries(
+  counts: MissionDeliveryCounts,
+  expectedBuilderIDs: readonly string[],
+): void {
+  const expected = [...new Set(expectedBuilderIDs)]
+  const missing = expected.filter((id) => !counts.coordinatorBuilderIDs.includes(id))
+  if (counts.coordinatorWorkerCompletions !== expected.length || missing.length > 0) {
+    throw new SmokeError(
+      "mission-delivery",
+      `coordinator received ${counts.coordinatorWorkerCompletions}/${expected.length} worker completions` +
+        (missing.length > 0 ? ` (missing ${missing.length})` : ""),
+    )
+  }
+  if (counts.mainWorkerCompletions !== 0) {
+    throw new SmokeError(
+      "mission-main-isolation",
+      `main received ${counts.mainWorkerCompletions} worker-completion deliveries`,
+    )
+  }
+  if (counts.mainCoordinatorIdle !== 0) {
+    throw new SmokeError(
+      "mission-main-isolation",
+      `main received ${counts.mainCoordinatorIdle} coordinator-idle deliveries`,
+    )
+  }
+  if (counts.mainStalled > 0 || counts.mainFailed > 0) {
+    throw new SmokeError(
+      "mission-notice",
+      `main received ${counts.mainStalled} stalled and ${counts.mainFailed} failed mission notices`,
+    )
+  }
+  if (counts.mainFinal !== 1 || counts.mainOther !== 0) {
+    throw new SmokeError(
+      "mission-final",
+      `main received ${counts.mainFinal} final deliveries (real [orca] Mission ... finished shape) ` +
+        `and ${counts.mainOther} unexpected deliveries`,
+    )
+  }
+  if (counts.mainFinalOutcome !== "verified") {
+    throw new SmokeError(
+      "mission-final",
+      `final outcome was ${counts.mainFinalOutcome ?? "unrecognized"}, expected verified`,
+    )
+  }
+  if (counts.mainUnsolicited !== 1) {
+    throw new SmokeError(
+      "mission-main-isolation",
+      `main received ${counts.mainUnsolicited} unsolicited deliveries (expected 1 final)`,
+    )
   }
 }
 
@@ -442,10 +1056,14 @@ export function buildSmokeConfig(sourceRoot: string): Record<string, unknown> {
     $schema: "https://opencode.ai/config.json",
     default_agent: CANONICAL_AGENT,
     agents: Object.fromEntries(
-      ["orca", "orca-builder", "orca-general", "orca-reviewer", "orca-researcher"].map((id) => [
-        id,
-        { model: `${CANONICAL_MODEL.providerID}/${CANONICAL_MODEL.id}` },
-      ]),
+      [
+        "orca",
+        COORDINATOR_AGENT,
+        "orca-builder",
+        "orca-general",
+        "orca-reviewer",
+        "orca-researcher",
+      ].map((id) => [id, { model: `${CANONICAL_MODEL.providerID}/${CANONICAL_MODEL.id}` }]),
     ),
     plugins: [
       {
@@ -835,6 +1453,90 @@ async function httpRequest(
     }
   }
   return { status: response.status, body: parsed }
+}
+
+/** Split an SSE buffer into decoded V2 events, keeping the incomplete tail. */
+export function parseEventStreamChunk(buffer: string): {
+  events: RecordedEvent[]
+  rest: string
+} {
+  const parts = buffer.split(/\r?\n\r?\n/)
+  const rest = parts.pop() ?? ""
+  const events: RecordedEvent[] = []
+  for (const part of parts) {
+    const payload = part
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice("data:".length).trimStart())
+      .join("\n")
+    if (payload.length === 0) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(payload)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed) || typeof parsed.type !== "string" || !isRecord(parsed.data)) continue
+    events.push({ type: parsed.type, data: parsed.data })
+  }
+  return { events, rest }
+}
+
+interface EventRecorder {
+  events: RecordedEvent[]
+  stop: () => void
+  connected: boolean
+}
+
+/**
+ * Subscribe to the host event stream before the root prompt so no enqueue can
+ * race the first snapshot. Snapshot polling stays authoritative for final
+ * assertions; this stream is a live cross-check of delivery channels.
+ */
+async function startEventRecorder(client: HttpClient): Promise<EventRecorder> {
+  const controller = new AbortController()
+  const recorder: EventRecorder = {
+    events: [],
+    stop: () => controller.abort(),
+    connected: false,
+  }
+  const headers: Record<string, string> = {
+    authorization: `Basic ${Buffer.from(`opencode:${client.password}`).toString("base64")}`,
+    accept: "text/event-stream",
+  }
+  let response: Response
+  try {
+    response = await fetch(`${client.baseUrl}/api/event`, {
+      headers,
+      signal: controller.signal,
+    })
+  } catch {
+    throw new SmokeError("mission-events", "could not subscribe to the host event stream")
+  }
+  if (response.status !== 200 || response.body === null) {
+    controller.abort()
+    throw new SmokeError("mission-events", `event stream returned ${response.status}`)
+  }
+  recorder.connected = true
+
+  void (async () => {
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const parsed = parseEventStreamChunk(buffer)
+        buffer = parsed.rest
+        if (parsed.events.length > 0) recorder.events.push(...parsed.events)
+      }
+    } catch {
+      // An aborted stream is expected at mission end; snapshots still decide.
+    }
+  })()
+  return recorder
 }
 
 function rpc(
@@ -1271,6 +1973,57 @@ function secondPrompt(runID: string): string {
   ].join("\n")
 }
 
+/**
+ * The single root prompt. `brief` is the coordinator's mission: exactly two
+ * independent builder orders, one file each, then verification and one final
+ * escalation. Main must not do the work or dispatch workers itself.
+ */
+export function missionPrompt(): string {
+  const brief = [
+    "You are the coordinator for this mission. Do not ask the user anything.",
+    "Call orca_dispatch exactly once with exactly two independent orca-builder",
+    "orders in one parallel wave; do not merge, duplicate, or add orders and do",
+    "not use any other agent.",
+    "",
+    `Order A: agent orca-builder, files [${JSON.stringify(MISSION_ALPHA_FILE)}],`,
+    `acceptance [${JSON.stringify(MISSION_ALPHA_CHECK)}].`,
+    `Its prompt must say: create ${MISSION_ALPHA_FILE} in the current directory containing exactly this single line and nothing else: ${MISSION_ALPHA_LINE}`,
+    `Then run ${MISSION_ALPHA_CHECK} and confirm it passes.`,
+    "",
+    `Order B: agent orca-builder, files [${JSON.stringify(MISSION_BETA_FILE)}],`,
+    `acceptance [${JSON.stringify(MISSION_BETA_CHECK)}].`,
+    `Its prompt must say: create ${MISSION_BETA_FILE} in the current directory containing exactly this single line and nothing else: ${MISSION_BETA_LINE}`,
+    `Then run ${MISSION_BETA_CHECK} and confirm it passes.`,
+    "",
+    "Each builder prompt must also require the worker to end with the formal",
+    "status/summary/files/checks/followups report block and `status: done`.",
+    "orca_dispatch returns the run id. After both worker completions are",
+    "delivered to your inbox, call `orca_verify({ runID })` with that exact run",
+    "id. Only if verify returns `verified`, call",
+    '`orca_escalate({ kind: "final", outcome: "verified", summary, evidence })`',
+    "with a concise summary and evidence listing both files and the verified",
+    "verdict. Never escalate a final with outcome unverified or failed here.",
+  ].join("\n")
+
+  return [
+    `${MISSION_DELEGATE_MARKER}, now, with exactly this input and no other work:`,
+    "```json",
+    JSON.stringify(
+      {
+        goal: "Two independent builder orders, then one final report",
+        brief,
+        acceptance: [MISSION_ALPHA_CHECK, MISSION_BETA_CHECK],
+      },
+      null,
+      2,
+    ),
+    "```",
+    "Do not edit files, do not call orca_dispatch or any worker yourself, and do",
+    "not poll or message the coordinator. After the tool returns, reply briefly",
+    "with the mission id and coordinator session id, then stop.",
+  ].join("\n")
+}
+
 function worktreeFirstPrompt(): string {
   const builderPrompt = [
     `Create ${WORKTREE_FILE} in the current directory with exactly this single line and nothing else:`,
@@ -1499,6 +2252,465 @@ async function runCanonical(client: HttpClient, scratch: string, handle: ServerH
       () => undefined,
     )
     throw error
+  }
+}
+
+/**
+ * The mission's run must show one dispatch of exactly two orders/two spawned
+ * children and at least one verify for the same run, ending verified.
+ */
+export function assertMissionDiagnostics(
+  events: readonly DiagnosticEvent[],
+  runID: string,
+): { dispatch: number; verify: number; stages: number } {
+  const relevant = events.filter((event) => event.runID === runID)
+  const errors = relevant.filter((event) => event.event.endsWith(".error"))
+  if (errors.length > 0) {
+    throw new SmokeError("mission-diagnostics", "the mission run retained an error diagnostic")
+  }
+
+  const dispatchEvents = relevant.filter((event) => event.event === "dispatch.ok")
+  if (dispatchEvents.length !== 1) {
+    throw new SmokeError(
+      "mission-diagnostics",
+      `expected one dispatch.ok for the mission run, found ${dispatchEvents.length}`,
+    )
+  }
+  const dispatch = dispatchEvents[0]!
+  if (dispatch.data?.orders !== 2) {
+    throw new SmokeError(
+      "mission-diagnostics",
+      `dispatch.ok reported ${String(dispatch.data?.orders)} orders, expected 2`,
+    )
+  }
+  if (dispatch.data?.spawned !== 2) {
+    throw new SmokeError(
+      "mission-diagnostics",
+      `dispatch.ok reported ${String(dispatch.data?.spawned)} spawned children, expected 2`,
+    )
+  }
+
+  const verifyEvents = relevant.filter((event) => event.event === "verify.ok")
+  if (verifyEvents.length < 1) {
+    throw new SmokeError("mission-diagnostics", "expected a verify.ok event for the mission run")
+  }
+  if (verifyEvents.at(-1)?.data?.verdict !== "verified") {
+    throw new SmokeError("mission-diagnostics", "verify.ok did not record a verified verdict")
+  }
+
+  const stages = countEvents(
+    relevant,
+    "order.stage",
+    (event) => event.data?.stage === "verified",
+  )
+  return { dispatch: dispatchEvents.length, verify: verifyEvents.length, stages }
+}
+
+/** Exactly two builder orders, one per expected file, both verified. */
+export function assertMissionRun(
+  run: RunLike,
+  expectedFiles: readonly string[] = [MISSION_ALPHA_FILE, MISSION_BETA_FILE],
+): void {
+  if (run.orders.length !== 2) {
+    throw new SmokeError("mission-workers", `expected exactly two orders, found ${run.orders.length}`)
+  }
+  const files = [...new Set(run.orders.flatMap((order) => order.files ?? []))].sort()
+  const expected = [...expectedFiles].sort()
+  if (files.length !== expected.length || files.some((file, index) => file !== expected[index])) {
+    throw new SmokeError("mission-workers", `orders declared ${files.length} distinct expected files`)
+  }
+  for (const order of run.orders) {
+    if (order.agent !== MISSION_AGENT) {
+      throw new SmokeError("mission-workers", `order used agent ${order.agent}, not ${MISSION_AGENT}`)
+    }
+    if (order.stage !== "verified" || order.verdict !== "verified" || order.stale === true) {
+      throw new SmokeError(
+        "mission-state",
+        `order was not verified (stage=${order.stage}, verdict=${order.verdict ?? "none"})`,
+      )
+    }
+    if (order.files.length !== 1) {
+      throw new SmokeError("mission-workers", "an order did not declare exactly one file")
+    }
+    const file = order.files[0]!
+    if (!Array.isArray(order.changedFiles) || !order.changedFiles.includes(file)) {
+      throw new SmokeError("mission-state", `${file} was not attributed to its order`)
+    }
+  }
+  if (!Array.isArray(run.unattributed) || run.unattributed.length > 0) {
+    throw new SmokeError("mission-state", "the run has unattributed changes")
+  }
+}
+
+async function fetchSessionList(client: HttpClient, directory: string): Promise<SessionObservation[]> {
+  const result = expectOk(
+    await sendShape(client, sessionListRequest(directory)),
+    "mission-session",
+    "session list",
+  )
+  return parseSessionList(result.body)
+}
+
+async function fetchSessionInfo(
+  client: HttpClient,
+  sessionID: string,
+): Promise<SessionObservation> {
+  const result = expectOk(
+    await sendShape(client, sessionGetRequest(sessionID)),
+    "mission-session",
+    "session get",
+  )
+  return parseSessionInfo(result.body)
+}
+
+async function fetchSessionDeliveries(
+  client: HttpClient,
+  sessionID: string,
+): Promise<DeliveryObservation[]> {
+  const inbox = expectOk(
+    await sendShape(client, sessionInboxRequest(sessionID)),
+    "mission-delivery",
+    "session inbox",
+  )
+  const deliveries: DeliveryObservation[] = []
+  for (const item of parseInboxItems(inbox.body)) {
+    const parsed = deliveryFromInboxItem(sessionID, item)
+    if (parsed !== undefined) deliveries.push(parsed)
+  }
+
+  const messages = await collectMessagePages(async (cursor) => {
+    const page = expectOk(
+      await sendShape(client, sessionMessageRequest(sessionID, cursor)),
+      "mission-delivery",
+      "session messages",
+    )
+    return page.body
+  })
+  for (const message of messages.items) {
+    const delivery = deliveryFromMessage(sessionID, message)
+    if (delivery !== undefined) deliveries.push(delivery)
+  }
+  return deliveries
+}
+
+async function waitForCoordinator(
+  client: HttpClient,
+  directory: string,
+  mainSessionID: string,
+  timeoutMs = MISSION_COORDINATOR_TIMEOUT_MS,
+): Promise<SessionObservation> {
+  const deadline = Date.now() + timeoutMs
+  let last = 0
+  while (Date.now() < deadline) {
+    const sessions = await fetchSessionList(client, directory)
+    const coordinators = sessions.filter(
+      (session) => session.agent === COORDINATOR_AGENT && session.id !== mainSessionID,
+    )
+    last = coordinators.length
+    if (coordinators.length === 1) return coordinators[0]!
+    if (coordinators.length > 1) {
+      throw new SmokeError(
+        "mission-coordinator",
+        `expected one coordinator session, found ${coordinators.length}`,
+      )
+    }
+    await sleep(500)
+  }
+  throw new SmokeError(
+    "mission-coordinator",
+    `orca_delegate did not create a ${COORDINATOR_AGENT} session in time (${last} found)`,
+  )
+}
+
+async function waitForMainIdle(
+  client: HttpClient,
+  sessionID: string,
+  timeoutMs = 120_000,
+): Promise<SessionObservation> {
+  const deadline = Date.now() + timeoutMs
+  let last: SessionObservation | undefined
+  while (Date.now() < deadline) {
+    last = await fetchSessionInfo(client, sessionID)
+    if (isSessionIdle(last)) return last
+    await sleep(250)
+  }
+  throw new SmokeError(
+    "mission-busy",
+    `main session never became idle after its delegation turn (busy=${last?.time.busy ?? "none"})`,
+  )
+}
+
+async function readMissionRun(
+  client: HttpClient,
+  directory: string,
+  coordinatorSessionID: string,
+): Promise<RunLike | undefined> {
+  const result = await rpc(client, "state", directory, { rootSessionID: coordinatorSessionID }, 10_000)
+  if (result.status !== 200) {
+    throw new SmokeError("mission-state", `state RPC returned ${result.status} (${rpcErrorLabel(result.body)})`)
+  }
+  const output = rpcOutput(result.body)
+  if (!isRecord(output) || !Array.isArray(output.runs)) return undefined
+  const runs = output.runs as RunLike[]
+  if (runs.length > 1) {
+    throw new SmokeError("mission-state", `expected one mission run, found ${runs.length}`)
+  }
+  return runs[0]
+}
+
+interface MissionObservation {
+  run: RunLike
+  counts: MissionDeliveryCounts
+  builderSessionIDs: string[]
+  mainBusyAtIdle: number
+}
+
+async function waitForMission(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompt: string,
+  mainBusyAtIdle: number,
+  recorder: EventRecorder,
+): Promise<MissionObservation> {
+  const deadline = Date.now() + MISSION_COMPLETE_TIMEOUT_MS
+  let last = "no run"
+  while (Date.now() < deadline) {
+    const run = await readMissionRun(client, scratch, coordinatorSessionID)
+    const sessions = await fetchSessionList(client, scratch)
+    const runBuilderIDs = (run?.orders ?? [])
+      .map((order) => order.childSessionID)
+      .filter((id): id is string => typeof id === "string")
+    // Prefer the ledger's two declared orders; session-list children are only a
+    // fallback while the ids are not yet bound.
+    const builderSessionIDs = [
+      ...new Set(
+        runBuilderIDs.length === 2
+          ? runBuilderIDs
+          : [
+              ...runBuilderIDs,
+              ...sessions
+                .filter(
+                  (session) =>
+                    session.parentID === coordinatorSessionID && session.agent === MISSION_AGENT,
+                )
+                .map((session) => session.id),
+            ],
+      ),
+    ]
+
+    const deliveries = [
+      ...deliveriesFromEvents(recorder.events),
+      ...(await fetchSessionDeliveries(client, coordinatorSessionID)),
+      ...(await fetchSessionDeliveries(client, mainSessionID)),
+    ]
+    const counts = countMissionDeliveries({
+      mainSessionID,
+      coordinatorSessionID,
+      builderSessionIDs,
+      deliveries,
+      rootPrompt,
+    })
+
+    assertMissionProgress(counts, builderSessionIDs)
+
+    const verified =
+      run !== undefined &&
+      run.orders.length === 2 &&
+      run.orders.every(
+        (order) =>
+          order.childSessionID !== undefined &&
+          order.stage === "verified" &&
+          order.verdict === "verified" &&
+          order.stale !== true,
+      )
+
+    // Main must not start another turn while the coordinator is still working.
+    // Once the run verifies, a wake-up is the one final escalation being
+    // processed, which the delivery counts below classify.
+    if (!verified && counts.mainFinal === 0) {
+      const info = await fetchSessionInfo(client, mainSessionID)
+      if ((info.time.busy ?? 0) > mainBusyAtIdle) {
+        throw new SmokeError(
+          "mission-busy",
+          "main became busy again after its delegation turn while the coordinator worked",
+        )
+      }
+    }
+    last = `orders=${run?.orders.length ?? 0} verified=${verified} workers=${counts.coordinatorWorkerCompletions}/${builderSessionIDs.length} final=${counts.mainFinal}`
+
+    // Escalations are delivered at-least-once (a crash between persisting and
+    // sending permits a retry). This no-crash scenario asserts exactly one
+    // final and one unsolicited delivery to main; duplicates here are a bug.
+    if (
+      verified &&
+      builderSessionIDs.length === 2 &&
+      counts.coordinatorWorkerCompletions === 2 &&
+      counts.mainWorkerCompletions === 0 &&
+      counts.mainCoordinatorIdle === 0 &&
+      counts.mainFinal === 1 &&
+      counts.mainUnsolicited === 1
+    ) {
+      return { run: run!, counts, builderSessionIDs, mainBusyAtIdle }
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError("mission-timeout", `mission did not complete in time (${last})`)
+}
+
+async function runMission(
+  client: HttpClient,
+  scratch: string,
+  handle: ServerHandle,
+): Promise<void> {
+  const doctor = await waitForDoctor(client, scratch)
+  const session = await createRootSession(client, scratch)
+  const budget = new ProviderBudget(MISSION_PROVIDER_BUDGET)
+  const prompt = missionPrompt()
+  let coordinatorSessionID: string | undefined
+  let runID: string | undefined
+  let counts: MissionDeliveryCounts | undefined
+  const recorder = await startEventRecorder(client)
+
+  try {
+    budget.spend("mission root prompt")
+    await sendPrompt(client, session.id, prompt, "mission-root")
+
+    const mainIdle = await waitForMainIdle(client, session.id)
+    const mainBusyAtIdle = mainIdle.time.busy ?? 0
+
+    const coordinator = await waitForCoordinator(client, scratch, session.id)
+    coordinatorSessionID = coordinator.id
+
+    const observed = await waitForMission(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      prompt,
+      mainBusyAtIdle,
+      recorder,
+    )
+    runID = observed.run.id
+    counts = observed.counts
+
+    assertMissionDeliveries(counts, observed.builderSessionIDs)
+    assertMissionRun(observed.run)
+
+    for (const [file, line] of [
+      [MISSION_ALPHA_FILE, MISSION_ALPHA_LINE],
+      [MISSION_BETA_FILE, MISSION_BETA_LINE],
+    ] as const) {
+      const content = await readFile(join(scratch, file), "utf8").catch(() => undefined)
+      if (content === undefined) {
+        throw new SmokeError("mission-files", `${file} does not exist`)
+      }
+      if (content !== `${line}\n` && content !== line) {
+        throw new SmokeError("mission-files", `${file} does not contain exactly its expected line`)
+      }
+    }
+
+    const exported = assertDiagnosticsEnvelope(
+      await exportDiagnostics(client, scratch),
+      forbiddenValues(scratch, handle, [
+        session.id,
+        coordinator.id,
+        ...observed.builderSessionIDs,
+        MISSION_DELEGATE_MARKER,
+        MISSION_ALPHA_LINE,
+        MISSION_BETA_LINE,
+        MISSION_ALPHA_CHECK,
+        MISSION_BETA_CHECK,
+      ]),
+    )
+    assertSetupEvents(exported.events)
+    if (exported.dropped !== 0) {
+      throw new SmokeError("mission-diagnostics", `diagnostics dropped ${exported.dropped} events`)
+    }
+    const diagnosticCounts = assertMissionDiagnostics(exported.events, observed.run.id)
+    budget.assert()
+
+    await writeFile(
+      join(scratch, "result.json"),
+      `${JSON.stringify(
+        {
+          scenario: "mission",
+          verdict: "verified",
+          mainSessionID: session.id,
+          coordinatorSessionID: coordinator.id,
+          builderSessionIDs: observed.builderSessionIDs,
+          runID,
+          files: [MISSION_ALPHA_FILE, MISSION_BETA_FILE],
+          deliveries: counts,
+          mainBusyAtIdle,
+          diagnostics: {
+            enabled: exported.enabled,
+            events: exported.events.length,
+            total: exported.total,
+            dropped: exported.dropped,
+            ...diagnosticCounts,
+          },
+          providerInvocations: budget.used,
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
+    console.log("mission: verified (2 builder orders, 2 files)")
+    console.log(`main: ${session.id}`)
+    console.log(`coordinator: ${coordinator.id}`)
+    console.log(`run: ${runID}`)
+    console.log(
+      `coordinator worker completions: ${counts.coordinatorWorkerCompletions}/2`,
+    )
+    console.log(
+      `main unsolicited deliveries: ${counts.mainUnsolicited} ` +
+        `(final=${counts.mainFinal} ${counts.mainFinalOutcome ?? "unrecognized"}, ` +
+        `worker=${counts.mainWorkerCompletions}, ` +
+        `coordinator-idle=${counts.mainCoordinatorIdle}, ` +
+        `stalled=${counts.mainStalled}, failed=${counts.mainFailed})`,
+    )
+    console.log(`main busy while coordinator worked: no (busy at ${mainBusyAtIdle})`)
+    console.log(`files: ${MISSION_ALPHA_FILE}, ${MISSION_BETA_FILE} exact lines present`)
+    console.log(
+      `diagnostics: enabled, ${exported.events.length} events, ` +
+        `dispatch.ok=${diagnosticCounts.dispatch} (2 orders, 2 children), ` +
+        `verify.ok=${diagnosticCounts.verify}, dropped=${exported.dropped}`,
+    )
+    console.log(`host events observed: ${recorder.events.length}`)
+    console.log(`scratch: ${scratch}`)
+  } catch (error) {
+    const phase = error instanceof SmokeError ? error.phase : "unknown"
+    const message = error instanceof SmokeError ? error.message : "unexpected error"
+    const evidence = {
+      scenario: "mission",
+      phase,
+      message,
+      mainSessionID: session.id,
+      coordinatorSessionID,
+      runID,
+      providerInvocations: budget.used,
+      deliveries: counts,
+      doctor: {
+        ok: doctor.ok,
+        checks: doctor.checks.map((check) => ({
+          name: check.name,
+          ok: check.ok,
+          ...(check.code !== undefined ? { code: check.code } : {}),
+        })),
+      },
+      state: await safeStateSummary(client, scratch, coordinatorSessionID ?? session.id),
+      diagnostics: await safeDiagnosticsSummary(client, scratch),
+    }
+    await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
+      () => undefined,
+    )
+    throw error
+  } finally {
+    recorder.stop()
   }
 }
 
@@ -1764,6 +2976,8 @@ async function runScenario(scenario: Scenario): Promise<string> {
 
     if (scenario === "doctor") {
       await runDoctor(client, scratch, handle)
+    } else if (scenario === "mission") {
+      await runMission(client, scratch, handle)
     } else if (scenario === "canonical") {
       await runCanonical(client, scratch, handle)
     } else {
@@ -1819,8 +3033,15 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   process.exit(signal === "SIGINT" ? 130 : 143)
 }
 
-function parseScenario(argv: string[]): Scenario {
+export interface ParsedScenario {
+  scenario?: Scenario
+  help: boolean
+}
+
+/** Pure argument parser so help and errors are unit-testable. */
+export function parseScenarioArg(argv: string[]): ParsedScenario {
   let scenario: string | undefined
+  let help = false
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!
     if (arg === "--scenario") {
@@ -1829,19 +3050,50 @@ function parseScenario(argv: string[]): Scenario {
     } else if (arg.startsWith("--scenario=")) {
       scenario = arg.slice("--scenario=".length)
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run smoke:host -- --scenario doctor|canonical|worktree")
-      console.log("  doctor     no provider calls")
-      console.log("  canonical  exactly two provider prompts (dispatch, verify)")
-      console.log("  worktree   exactly two provider prompts in a linked worktree")
-      process.exit(0)
+      help = true
     } else {
       throw new SmokeError("args", "unknown argument")
     }
   }
-  if (scenario !== "doctor" && scenario !== "canonical" && scenario !== "worktree") {
-    throw new SmokeError("args", "use --scenario doctor, canonical, or worktree")
+  if (help) return { help: true }
+  if (
+    scenario !== "doctor" &&
+    scenario !== "mission" &&
+    scenario !== "canonical" &&
+    scenario !== "worktree"
+  ) {
+    throw new SmokeError("args", "use --scenario doctor, mission, canonical, or worktree")
   }
-  return scenario
+  return { scenario, help: false }
+}
+
+/** Informational text for a scenario that the coordinator refactor made invalid. */
+export function legacyScenarioMessage(scenario: Scenario): string {
+  return (
+    `${scenario} is legacy-incompatible: main can no longer call orca_dispatch ` +
+    "directly, so its prompts would now spend provider calls on a rejected tool. " +
+    "No server or provider call was started. Use --scenario mission, which routes " +
+    "through orca_delegate and the coordinator."
+  )
+}
+
+function printUsage(): void {
+  console.log("Usage: bun run smoke:host -- --scenario doctor|mission|canonical|worktree")
+  console.log("  doctor     no provider calls")
+  console.log("  mission    hard budget: 1 harness prompt to main; it delegates to a")
+  console.log("             coordinator with two independent orca-builder orders. The")
+  console.log("             coordinator and workers then spend their own provider calls.")
+  console.log("  canonical  LEGACY-INCOMPATIBLE: exits with an explanatory error")
+  console.log("  worktree   LEGACY-INCOMPATIBLE: exits with an explanatory error")
+}
+
+function parseScenario(argv: string[]): Scenario {
+  const parsed = parseScenarioArg(argv)
+  if (parsed.help) {
+    printUsage()
+    process.exit(0)
+  }
+  return parsed.scenario!
 }
 
 async function main(): Promise<void> {
@@ -1851,6 +3103,12 @@ async function main(): Promise<void> {
   } catch (error) {
     console.error(`smoke: ${error instanceof SmokeError ? error.message : "invalid arguments"}`)
     process.exitCode = 2
+    return
+  }
+
+  if (LEGACY_SCENARIOS.has(scenario)) {
+    console.error(`smoke: ${legacyScenarioMessage(scenario)}`)
+    process.exitCode = 1
     return
   }
 

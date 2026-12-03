@@ -3,15 +3,13 @@
   "version": "0.1.0",
   "type": "module",
   "license": "MIT",
-  "description": "Orchestrator mode for OpenCode: the main session plans, delegates, and verifies",
+  "description": "Three-layer orchestration for OpenCode: the main session routes and does small work, coordinators dispatch and verify, workers execute.",
   "exports": {
     ".": "./src/index.ts",
-    "./rpc": "./src/rpc.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./rpc": "./src/rpc.ts"
   },
   "files": [
     "src",
-    "dist",
     "skill",
     "README.md"
   ],
@@ -20,7 +18,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "smoke:host": "bun scripts/host-smoke.ts",
-    "check": "bun run typecheck && bun test && bun run build:gui && bun -e \"import { existsSync } from 'node:fs'; if (!existsSync('dist/gui-experimental.cjs')) { console.error('missing dist/gui-experimental.cjs'); process.exit(1) }\""
+    "check": "bun run typecheck && bun test"
   },
   "dependencies": {
     "@opencode/plugin": "2.4.3",

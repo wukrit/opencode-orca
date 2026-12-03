@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
+import type { MissionLookup } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import {
   configureDiagnostics,
@@ -17,6 +18,18 @@ import type {
   Run,
   VerifyOutput,
 } from "../src/orca/types.ts"
+
+const LIVE_MISSIONS: MissionLookup = {
+  findByCoordinator: async (sessionID: string) => ({
+    id: "mission_test",
+    mainSessionID: "ses_main",
+    coordinatorSessionID: sessionID,
+    state: "running",
+    goal: "diagnostics mission",
+    updatedAt: 0,
+  }),
+  listByMain: async () => [],
+}
 
 function makeOrder(id: string, overrides: Partial<Order> = {}): Order {
   return {
@@ -114,7 +127,7 @@ async function makeDispatchHarness(options: DispatchHarnessOptions = {}) {
     vcs: { status: async () => [], diff: async () => [] },
   } as unknown as OrcaContext
 
-  await registerDispatch(ctx, store, {})
+  await registerDispatch(ctx, store, {}, [], LIVE_MISSIONS)
   if (!tool) throw new Error("orca_dispatch was not registered")
 
   const execute = async (
@@ -131,7 +144,7 @@ async function makeDispatchHarness(options: DispatchHarnessOptions = {}) {
     const executed = (await tool.execute(
       { orders },
       {
-        agent: "orca",
+        agent: "orca-coordinator",
         sessionID: "ses_root",
         tool: {
           call: (name: string, input: any) => {
@@ -147,7 +160,7 @@ async function makeDispatchHarness(options: DispatchHarnessOptions = {}) {
     )) as any
     return (executed?.output ?? executed) as {
       runID: string
-      orders: { id: string; stage: string; childSessionID?: string }[]
+      orders: { id: string; agent: string; stage: string; childSessionID?: string }[]
     }
   }
 
@@ -163,7 +176,7 @@ describe("dispatch diagnostics", () => {
     const events = eventsOf(harness.ctx)
 
     expect(output.orders).toEqual([
-      { id: "W1", stage: "running", childSessionID: "ses_child" },
+      { id: "W1", agent: "orca-general", stage: "running", childSessionID: "ses_child" },
     ])
     expect(events.map((event) => event.event)).toEqual([
       "dispatch.start",
@@ -246,7 +259,7 @@ describe("dispatch diagnostics", () => {
     const output = await harness.execute()
     const events = eventsOf(harness.ctx)
 
-    expect(output.orders).toEqual([{ id: "W1", stage: "failed" }])
+    expect(output.orders).toEqual([{ id: "W1", agent: "orca-general", stage: "failed" }])
     expect(events.map((event) => event.event)).toEqual([
       "dispatch.start",
       "order.stage",
@@ -378,12 +391,12 @@ async function makeVerifyHarness(run: Run | undefined, options: VerifyHarnessOpt
     },
   } as unknown as OrcaContext
 
-  await registerVerify(ctx, store, {})
+  await registerVerify(ctx, store, {}, [], LIVE_MISSIONS)
   if (!tool) throw new Error("orca_verify was not registered")
 
   const execute = async (input: Record<string, unknown> = {}) => {
     const result = await tool.execute(input, {
-      agent: "orca",
+      agent: "orca-coordinator",
       sessionID: "ses_root",
       tool: { call: toolCall },
     })

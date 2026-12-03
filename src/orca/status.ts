@@ -14,6 +14,8 @@
  * reports, checks and check output never enter the result.
  */
 
+import type { MissionLookup, MissionRef } from "./authority.ts"
+import { resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import type { Decision, Order, Run, Stage } from "./types.ts"
 import { STATUS_RUN_LIMIT } from "./ledger.ts"
@@ -32,16 +34,14 @@ export const STATUS_MAX_QUESTION_CHARS = 240
 export const STATUS_MAX_OPTION_CHARS = 160
 export const STATUS_MAX_OPTIONS = 8
 export const STATUS_MAX_MODEL_CHARS = 160
+/** Most mission entries one main-session status read may fan out to. */
+export const STATUS_MISSION_LIMIT = 20
 
 const STATUS_DESCRIPTION = [
-  "Read compact state for existing Orca runs of the current root session: goals, stages,",
-  "child session ids, actual child-session model and token evidence, which orders need",
-  "intervention or a decision, and separately which work awaits or has recorded verification.",
-  "Code Mode tool `orca_status`; call it as `tools.orca.status({})`. `needsYou` counts",
-  "unique interventions as `ordersNeedingYou + standaloneDecisions`; do not add",
-  "`openDecisions` again. Verification counts are separate, and no stored success is presented",
-  "as a current verdict. Strictly read-only and bounded; it never dispatches, resumes, verifies,",
-  "hydrates, or claims a current verdict. Raw prompts and check output are never returned.",
+  "Read compact, strictly read-only state for existing Orca runs: goals, stages, child",
+  "sessions, model and token evidence, and what needs attention or verification. Call",
+  "`orca_status` as `tools.orca.status({})`. `needsYou = ordersNeedingYou + standaloneDecisions`;",
+  "do not add `openDecisions`. Never dispatches, resumes or verifies. No raw prompts or check output.",
 ].join(" ")
 
 /**
@@ -92,6 +92,8 @@ export interface StatusDecisionView {
 
 export interface StatusRunView {
   id: string
+  /** True when this is a pre-refactor run rooted directly at the main session. */
+  legacy: boolean
   active: boolean
   updatedAt: number
   /** Unique intervention units: order attention plus standalone decisions. */
@@ -119,10 +121,40 @@ export interface StatusTokens {
   total: number
 }
 
+export interface StatusMissionDecisionView {
+  id: string
+  question: string
+  options: string[]
+  recommendation: string | null
+}
+
+export interface StatusMissionView {
+  id: string
+  state: string
+  goal: string
+  coordinatorSessionID: string
+  updatedAt: number
+  /** Open human decisions persisted on the mission itself. */
+  openDecisions: StatusMissionDecisionView[]
+  decisionsTotal: number
+  decisionsTruncated: boolean
+  /** The mission's final report, when one was escalated. */
+  final: { outcome: string; summary: string } | null
+  /** That coordinator's own bounded runs, root-scoped on read. */
+  runs: StatusRunView[]
+  runsIndexed: number
+  runsTruncated: boolean
+  partial: boolean
+}
+
 export interface StatusSummary {
   runsShown: number
   runsIndexed: number
   runsTruncated: boolean
+  /** Missions owned by this main session and the bounded slice shown. */
+  missionsShown: number
+  missionsTotal: number
+  missionsTruncated: boolean
   ordersShown: number
   ordersTotal: number
   ordersTruncated: boolean
@@ -149,6 +181,7 @@ export interface StatusSummary {
 
 export interface StatusBounds {
   maxRuns: number
+  maxMissions: number
   maxOrdersPerRun: number
   maxOpenDecisionsPerRun: number
   maxGoalChars: number
@@ -159,7 +192,10 @@ export interface StatusBounds {
 
 export interface StatusOutput {
   rootSessionID: string
+  /** Legacy runs rooted directly at this main session (or the coordinator's own). */
   runs: StatusRunView[]
+  /** Missions owned by the main session, with each coordinator's bounded runs. */
+  missions: StatusMissionView[]
   summary: StatusSummary
   bounds: StatusBounds
 }
@@ -362,13 +398,19 @@ function selectOrders(run: Run): Order[] {
     .map((entry) => entry.order)
 }
 
-function runView(run: Run, activeID: string | undefined, flags: TextFlags): StatusRunView {
+function runView(
+  run: Run,
+  activeID: string | undefined,
+  flags: TextFlags,
+  legacy: boolean,
+): StatusRunView {
   const decisions = decisionViews(run, flags)
   const shown = selectOrders(run)
   const ordersNeedingYou = run.orders.filter((order) => orderNeed(order) !== null).length
   const verification = run.orders.map(orderVerification)
   return {
     id: run.id,
+    legacy,
     active: run.id === activeID,
     updatedAt: run.updatedAt,
     needsYou: ordersNeedingYou + decisions.standalone,
@@ -399,11 +441,12 @@ export function buildStatusOutput(
     unreadable: number
     activeID?: string
   },
+  legacy = false,
 ): StatusOutput {
   const flags: TextFlags = { truncated: false }
   const byRunID = new Map(snapshot.runs.map((run) => [run.id, run] as const))
   const runs = snapshot.runs
-    .map((run) => runView(run, snapshot.activeID, flags))
+    .map((run) => runView(run, snapshot.activeID, flags, legacy))
     .sort((left, right) => {
       // The view is already filtered to this root by the ledger read; urgency
       // here is presentation only. Open decisions lead, then interventions,
@@ -475,10 +518,14 @@ export function buildStatusOutput(
   return {
     rootSessionID,
     runs,
+    missions: [],
     summary: {
       runsShown: runs.length,
       runsIndexed: snapshot.indexedRuns,
       runsTruncated: snapshot.truncated,
+      missionsShown: 0,
+      missionsTotal: 0,
+      missionsTruncated: false,
       ordersShown,
       ordersTotal,
       ordersTruncated,
@@ -503,12 +550,277 @@ export function buildStatusOutput(
     },
     bounds: {
       maxRuns: STATUS_RUN_LIMIT,
+      maxMissions: STATUS_MISSION_LIMIT,
       maxOrdersPerRun: STATUS_MAX_ORDERS_PER_RUN,
       maxOpenDecisionsPerRun: STATUS_MAX_OPEN_DECISIONS,
       maxGoalChars: STATUS_MAX_GOAL_CHARS,
       maxQuestionChars: STATUS_MAX_QUESTION_CHARS,
       maxOptionChars: STATUS_MAX_OPTION_CHARS,
       maxModelChars: STATUS_MAX_MODEL_CHARS,
+    },
+  }
+}
+
+/**
+ * Bounded view of the decisions persisted on a mission record. These are
+ * human-facing attention units independent of the per-run ledger decisions.
+ */
+function missionDecisionViews(
+  mission: MissionRef,
+  flags: TextFlags,
+): { views: StatusMissionDecisionView[]; total: number; truncated: boolean } {
+  const open = Array.isArray(mission.openDecisions) ? mission.openDecisions : []
+  const selected = open.slice(0, STATUS_MAX_OPEN_DECISIONS)
+  const reported =
+    typeof mission.openDecisionCount === "number" &&
+    Number.isFinite(mission.openDecisionCount) &&
+    mission.openDecisionCount >= 0
+      ? Math.floor(mission.openDecisionCount)
+      : open.length
+  return {
+    views: selected.map((decision) => ({
+      id: typeof decision.id === "string" ? decision.id : "",
+      question: clip(decision.question, STATUS_MAX_QUESTION_CHARS, flags),
+      options: (Array.isArray(decision.options) ? decision.options : [])
+        .slice(0, STATUS_MAX_OPTIONS)
+        .map((option) => clip(option, STATUS_MAX_OPTION_CHARS, flags)),
+      recommendation:
+        decision.recommendation === undefined
+          ? null
+          : clip(decision.recommendation, STATUS_MAX_OPTION_CHARS, flags),
+    })),
+    total: reported,
+    truncated: reported > selected.length,
+  }
+}
+
+function missionFinalView(
+  mission: MissionRef,
+  flags: TextFlags,
+): { outcome: string; summary: string } | null {
+  if (!mission.final) return null
+  return {
+    outcome: clip(mission.final.outcome, 40, flags),
+    summary: clip(mission.final.summary, STATUS_MAX_GOAL_CHARS, flags),
+  }
+}
+
+/** Priority for spending the shared run budget: attention, then live work. */
+function missionReadPriority(state: string): number {
+  switch (state.trim().toLowerCase()) {
+    case "needs-decision":
+      return 0
+    case "running":
+      return 1
+    case "stalled":
+      return 3
+    default:
+      return 4
+  }
+}
+
+function emptyStatusSnapshot(truncated: boolean): {
+  runs: Run[]
+  indexedRuns: number
+  truncated: boolean
+  unreadable: number
+} {
+  return { runs: [], indexedRuns: 0, truncated, unreadable: 0 }
+}
+
+/**
+ * A main-session read fans out over its missions under ONE global run budget:
+ * legacy runs plus every mission share `STATUS_RUN_LIMIT` run-body reads. Roots
+ * that need attention or have running work are read first, and each gets a
+ * fair share, so no single mission can consume the whole budget. A mission
+ * whose runs were not read still reports its state, goal and coordinator.
+ */
+async function buildMainStatusOutput(
+  store: StatusLedgerStore,
+  mainSessionID: string,
+  missions: readonly MissionRef[],
+  limit = STATUS_MISSION_LIMIT,
+): Promise<StatusOutput> {
+  const bounded = Math.max(
+    1,
+    Math.min(STATUS_MISSION_LIMIT, Number.isFinite(limit) ? Math.floor(limit) : STATUS_MISSION_LIMIT),
+  )
+  // Re-check ownership on this read path: a lookup result must never fan a
+  // foreign main session's mission into this result.
+  const ordered = missions
+    .filter((mission) => mission.mainSessionID === mainSessionID)
+    .sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id))
+  const selected = ordered.slice(0, bounded)
+
+  // The legacy root gets a middle priority: after missions waiting on a human
+  // or doing live work, before stalled and finished missions.
+  const roots: Array<{ kind: "legacy" | "mission"; mission?: MissionRef; priority: number }> = [
+    { kind: "legacy", priority: 2 },
+    ...selected.map((mission) => ({
+      kind: "mission" as const,
+      mission,
+      priority: missionReadPriority(mission.state),
+    })),
+  ]
+  roots.sort(
+    (left, right) =>
+      left.priority - right.priority ||
+      (right.mission?.updatedAt ?? 0) - (left.mission?.updatedAt ?? 0) ||
+      (left.mission?.id ?? "").localeCompare(right.mission?.id ?? ""),
+  )
+
+  let remaining = STATUS_RUN_LIMIT
+  const snapshots = new Map<string, ReturnType<typeof emptyStatusSnapshot>>()
+  for (let index = 0; index < roots.length; index += 1) {
+    const root = roots[index]!
+    const key = root.kind === "legacy" ? "" : (root.mission?.id ?? "")
+    if (remaining <= 0) {
+      snapshots.set(key, emptyStatusSnapshot(true))
+      continue
+    }
+    // Fair share of what is left, with at least one body so breadth wins over
+    // letting the first root consume the budget.
+    const slotsLeft = roots.length - index
+    const allocation = Math.max(1, Math.floor(remaining / slotsLeft))
+    const take = Math.min(remaining, allocation)
+    const snapshot = await store.listForStatus(
+      root.kind === "legacy" ? mainSessionID : root.mission!.coordinatorSessionID,
+      take,
+    )
+    // Bodies actually opened: selected runs plus selected-but-unreadable ones.
+    remaining -= Math.min(take, snapshot.runs.length + snapshot.unreadable)
+    snapshots.set(key, snapshot)
+  }
+
+  const base = buildStatusOutput(
+    mainSessionID,
+    snapshots.get("") ?? emptyStatusSnapshot(false),
+    true,
+  )
+
+  const views: StatusMissionView[] = []
+  let runsShown = base.summary.runsShown
+  let runsIndexed = base.summary.runsIndexed
+  let runsTruncated = base.summary.runsTruncated
+  let ordersShown = base.summary.ordersShown
+  let ordersTotal = base.summary.ordersTotal
+  let ordersTruncated = base.summary.ordersTruncated
+  let running = base.summary.running
+  let queued = base.summary.queued
+  let ordersNeedingYou = base.summary.ordersNeedingYou
+  let standaloneDecisions = base.summary.standaloneDecisions
+  let awaitingVerification = base.summary.awaitingVerification
+  let recordedVerifications = base.summary.recordedVerifications
+  let openDecisions = base.summary.openDecisions
+  let decisionsTruncated = base.summary.decisionsTruncated
+  let failed = base.summary.failed
+  let unreadableRuns = base.summary.unreadableRuns
+  let textTruncated = base.summary.textTruncated
+  let partial = base.summary.partial
+  let tokensKnown = base.summary.tokens.known
+  let tokensUnknown = base.summary.tokens.unknown
+  let tokensTotal = base.summary.tokens.total
+
+  for (const mission of selected) {
+    const output = buildStatusOutput(
+      mission.coordinatorSessionID,
+      snapshots.get(mission.id) ?? emptyStatusSnapshot(true),
+    )
+    const flags: TextFlags = { truncated: false }
+    const decisions = missionDecisionViews(mission, flags)
+    const final = missionFinalView(mission, flags)
+    const goal = clip(mission.goal, STATUS_MAX_GOAL_CHARS, flags)
+    const missionPartial = output.summary.partial || flags.truncated
+
+    views.push({
+      id: mission.id,
+      state: mission.state,
+      goal,
+      coordinatorSessionID: mission.coordinatorSessionID,
+      updatedAt: mission.updatedAt,
+      openDecisions: decisions.views,
+      decisionsTotal: decisions.total,
+      decisionsTruncated: decisions.truncated,
+      final,
+      runs: output.runs,
+      runsIndexed: output.summary.runsIndexed,
+      runsTruncated: output.summary.runsTruncated,
+      partial: missionPartial,
+    })
+
+    runsShown += output.summary.runsShown
+    runsIndexed += output.summary.runsIndexed
+    runsTruncated = runsTruncated || output.summary.runsTruncated
+    ordersShown += output.summary.ordersShown
+    ordersTotal += output.summary.ordersTotal
+    ordersTruncated = ordersTruncated || output.summary.ordersTruncated
+    running += output.summary.running
+    queued += output.summary.queued
+    ordersNeedingYou += output.summary.ordersNeedingYou
+    standaloneDecisions += output.summary.standaloneDecisions
+    awaitingVerification += output.summary.awaitingVerification
+    recordedVerifications += output.summary.recordedVerifications
+    openDecisions += output.summary.openDecisions
+    decisionsTruncated = decisionsTruncated || output.summary.decisionsTruncated
+    failed += output.summary.failed
+    unreadableRuns += output.summary.unreadableRuns
+    textTruncated = textTruncated || output.summary.textTruncated || flags.truncated
+    partial = partial || output.summary.partial || flags.truncated
+    tokensKnown += output.summary.tokens.known
+    tokensUnknown += output.summary.tokens.unknown
+    tokensTotal += output.summary.tokens.total
+
+    // Mission decisions are separate human attention units, not represented by
+    // a run order. Count each once and keep the summary invariant intact.
+    if (decisions.total > 0) {
+      standaloneDecisions += decisions.total
+      openDecisions += decisions.total
+      decisionsTruncated = decisionsTruncated || decisions.truncated
+    }
+  }
+
+  const missionsTruncated = ordered.length > selected.length
+  const needsYou = ordersNeedingYou + standaloneDecisions
+  partial =
+    partial ||
+    textTruncated ||
+    decisionsTruncated ||
+    missionsTruncated ||
+    runsTruncated ||
+    ordersTruncated
+
+  return {
+    ...base,
+    missions: views,
+    summary: {
+      ...base.summary,
+      runsShown,
+      runsIndexed,
+      runsTruncated,
+      missionsShown: views.length,
+      missionsTotal: ordered.length,
+      missionsTruncated,
+      ordersShown,
+      ordersTotal,
+      ordersTruncated,
+      running,
+      queued,
+      needsYou,
+      ordersNeedingYou,
+      standaloneDecisions,
+      awaitingVerification,
+      recordedVerifications,
+      openDecisions,
+      decisionsTruncated,
+      failed,
+      unreadableRuns,
+      textTruncated,
+      partial,
+      tokens: {
+        known: tokensKnown,
+        unknown: tokensUnknown,
+        total: tokensTotal,
+      },
     },
   }
 }
@@ -576,6 +888,7 @@ const statusRunSchema = {
   type: "object",
   properties: {
     id: { type: "string" },
+    legacy: { type: "boolean" },
     active: { type: "boolean" },
     updatedAt: { type: "number" },
     needsYou: { type: "number" },
@@ -593,6 +906,7 @@ const statusRunSchema = {
   },
   required: [
     "id",
+    "legacy",
     "active",
     "updatedAt",
     "needsYou",
@@ -611,17 +925,78 @@ const statusRunSchema = {
   additionalProperties: false,
 } as const
 
+const statusMissionDecisionSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    question: { type: "string" },
+    options: { type: "array", items: { type: "string" } },
+    recommendation: nullableString,
+  },
+  required: ["id", "question", "options", "recommendation"],
+  additionalProperties: false,
+} as const
+
+const statusMissionFinalSchema = {
+  type: ["object", "null"],
+  properties: {
+    outcome: { type: "string" },
+    summary: { type: "string" },
+  },
+  required: ["outcome", "summary"],
+  additionalProperties: false,
+} as const
+
+const statusMissionSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    state: { type: "string" },
+    goal: { type: "string" },
+    coordinatorSessionID: { type: "string" },
+    updatedAt: { type: "number" },
+    openDecisions: { type: "array", items: statusMissionDecisionSchema },
+    decisionsTotal: { type: "number" },
+    decisionsTruncated: { type: "boolean" },
+    final: statusMissionFinalSchema,
+    runs: { type: "array", items: statusRunSchema },
+    runsIndexed: { type: "number" },
+    runsTruncated: { type: "boolean" },
+    partial: { type: "boolean" },
+  },
+  required: [
+    "id",
+    "state",
+    "goal",
+    "coordinatorSessionID",
+    "updatedAt",
+    "openDecisions",
+    "decisionsTotal",
+    "decisionsTruncated",
+    "final",
+    "runs",
+    "runsIndexed",
+    "runsTruncated",
+    "partial",
+  ],
+  additionalProperties: false,
+} as const
+
 const statusOutputSchema = {
   type: "object",
   properties: {
     rootSessionID: { type: "string" },
     runs: { type: "array", items: statusRunSchema },
+    missions: { type: "array", items: statusMissionSchema },
     summary: {
       type: "object",
       properties: {
         runsShown: { type: "number" },
         runsIndexed: { type: "number" },
         runsTruncated: { type: "boolean" },
+        missionsShown: { type: "number" },
+        missionsTotal: { type: "number" },
+        missionsTruncated: { type: "boolean" },
         ordersShown: { type: "number" },
         ordersTotal: { type: "number" },
         ordersTruncated: { type: "boolean" },
@@ -653,6 +1028,9 @@ const statusOutputSchema = {
         "runsShown",
         "runsIndexed",
         "runsTruncated",
+        "missionsShown",
+        "missionsTotal",
+        "missionsTruncated",
         "ordersShown",
         "ordersTotal",
         "ordersTruncated",
@@ -677,6 +1055,7 @@ const statusOutputSchema = {
       type: "object",
       properties: {
         maxRuns: { type: "number" },
+        maxMissions: { type: "number" },
         maxOrdersPerRun: { type: "number" },
         maxOpenDecisionsPerRun: { type: "number" },
         maxGoalChars: { type: "number" },
@@ -686,6 +1065,7 @@ const statusOutputSchema = {
       },
       required: [
         "maxRuns",
+        "maxMissions",
         "maxOrdersPerRun",
         "maxOpenDecisionsPerRun",
         "maxGoalChars",
@@ -696,7 +1076,7 @@ const statusOutputSchema = {
       additionalProperties: false,
     },
   },
-  required: ["rootSessionID", "runs", "summary", "bounds"],
+  required: ["rootSessionID", "runs", "missions", "summary", "bounds"],
   additionalProperties: false,
 } as const
 
@@ -709,6 +1089,7 @@ export async function registerStatus(
   ctx: OrcaContext,
   store: StatusLedgerStore,
   registrations: OrcaRegistration[] = [],
+  missions?: MissionLookup,
 ): Promise<void> {
   const registration = await ctx.tool.transform((editor) => {
     editor.namespace({
@@ -726,19 +1107,34 @@ export async function registerStatus(
       },
       execute: async (raw, context) => {
         validateStatusInput(raw)
-        if (String(context.agent) !== "orca") {
-          throw new Error("orca_status is only available to the Orca agent.")
+        // The root is never supplied by the caller. Authority comes from the
+        // mission binding: the coordinator sees its own runs, the main session
+        // sees all its missions plus legacy runs.
+        const authority = await resolveCaller(
+          missions,
+          context.agent === undefined ? undefined : String(context.agent),
+          context.sessionID,
+        )
+
+        if (authority.role === "coordinator") {
+          const snapshot = await store.listForStatus(context.sessionID, STATUS_RUN_LIMIT)
+          return { output: buildStatusOutput(context.sessionID, snapshot) }
         }
 
-        // The root is never supplied by the caller. A child session is rejected
-        // before any ledger read so status cannot become a cross-run probe.
-        const session = await ctx.session.get({ sessionID: context.sessionID })
-        if (session?.parentID) {
-          throw new Error("orca_status is only available to the Orca agent.")
+        if (authority.role === "main") {
+          // Keep the legacy child-session rejection for the main agent: only a
+          // real main session owns legacy runs. The coordinator path above
+          // deliberately does not consult `parentID`.
+          const session = await ctx.session.get({ sessionID: context.sessionID })
+          if (session?.parentID) {
+            throw new Error("orca_status is only available to the Orca agent.")
+          }
+          return {
+            output: await buildMainStatusOutput(store, context.sessionID, authority.missions),
+          }
         }
 
-        const snapshot = await store.listForStatus(context.sessionID, STATUS_RUN_LIMIT)
-        return { output: buildStatusOutput(context.sessionID, snapshot) }
+        throw new Error("orca_status is only available to the Orca agent.")
       },
     })
   })

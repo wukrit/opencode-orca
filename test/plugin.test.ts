@@ -9,6 +9,7 @@ import {
 } from "../src/rpc.ts"
 import { DOCTOR_CHECK_NAMES } from "../src/orca/doctor.ts"
 import { emitDiagnostic } from "../src/orca/diagnostics.ts"
+import { MissionStore } from "../src/orca/mission.ts"
 import { treeFingerprint } from "../src/orca/verify.ts"
 import type { Run, Stage } from "../src/orca/types.ts"
 
@@ -267,6 +268,22 @@ function createHarness(options: HarnessOptions = {}): Harness {
       sessionCalls.push({ method: "get", input })
       return { id: input.sessionID }
     },
+    create: async (input: any) => {
+      sessionCalls.push({ method: "create", input })
+      return { id: "ses_coordinator", agent: input?.agent }
+    },
+    prompt: async (input: any) => {
+      sessionCalls.push({ method: "prompt", input })
+      return { id: "inbox_prompt" }
+    },
+    synthetic: async (input: any) => {
+      sessionCalls.push({ method: "synthetic", input })
+      return { id: "inbox_synthetic" }
+    },
+    hook: async (name: string, callback: (input: any) => unknown) => {
+      sessionCalls.push({ method: "hook", name })
+      return registration("session-hook")
+    },
     context: async () => [],
     instructions: {
       entry: {
@@ -482,6 +499,13 @@ function makeRun(input: {
 async function dispatch(harness: Harness): Promise<any> {
   const tool = harness.tools.get("orca_dispatch")
   if (!tool) throw new Error("orca_dispatch was not registered")
+  // Dispatch is coordinator-only, so bind the session to a live mission first.
+  const missions = new MissionStore(harness.ctx.storage)
+  await missions.create({
+    mainSessionID: "ses_main",
+    coordinatorSessionID: "ses_root",
+    goal: "test mission",
+  })
   let child = 0
   return tool.execute(
     {
@@ -497,7 +521,7 @@ async function dispatch(harness: Harness): Promise<any> {
       ],
     },
     {
-      agent: "orca",
+      agent: "orca-coordinator",
       sessionID: "ses_root",
       tool: {
         call: (_name: string, _input: unknown) =>
@@ -520,8 +544,11 @@ describe("plugin setup", () => {
     const cleanup = await plugin.setup(harness.ctx)
     expect(typeof cleanup).toBe("function")
 
-    expect([...harness.agents.keys()].sort()).toEqual([...ROSTER_IDS, "orca"].sort())
+    expect([...harness.agents.keys()].sort()).toEqual(
+      [...ROSTER_IDS, "orca", "orca-coordinator"].sort(),
+    )
     expect(harness.agents.get("orca")?.mode).toBe("primary")
+    expect(harness.agents.get("orca-coordinator")?.hidden).toBe(true)
     for (const id of ROSTER_IDS) {
       expect(harness.agents.get(id)?.mode).toBe("subagent")
       expect(harness.agents.get(id)?.hidden).toBe(true)
@@ -536,11 +563,22 @@ describe("plugin setup", () => {
     expect(harness.skills[0]!.content).toContain("Orca")
 
     expect([...harness.tools.keys()].sort()).toEqual([
+      "orca_answer",
+      "orca_delegate",
       "orca_dispatch",
+      "orca_escalate",
+      "orca_resume",
       "orca_status",
       "orca_verify",
     ])
-    for (const name of ["orca_dispatch", "orca_verify"]) {
+    for (const name of [
+      "orca_dispatch",
+      "orca_verify",
+      "orca_delegate",
+      "orca_escalate",
+      "orca_answer",
+      "orca_resume",
+    ]) {
       const tool = harness.tools.get(name)
       expect(tool).toBeDefined()
       expect(tool.options).toEqual({ codemode: false })
@@ -561,14 +599,17 @@ describe("plugin setup", () => {
       "revision",
     ])
 
-    expect(harness.subscriptions).toHaveLength(1)
-    expect(harness.subscriptions[0]!.types).toContain("session.synthetic")
-    expect(harness.subscriptions[0]!.signal.aborted).toBe(false)
+    const tracking = harness.subscriptions.find((entry) =>
+      entry.types.includes("session.synthetic"),
+    )
+    expect(tracking).toBeDefined()
+    expect(harness.subscriptions.length).toBeGreaterThanOrEqual(2)
+    expect(harness.subscriptions.every((entry) => entry.signal.aborted === false)).toBe(true)
     expect(harness.worktreeCalls).toEqual([])
 
     if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
     await cleanup()
-    expect(harness.subscriptions[0]!.signal.aborted).toBe(true)
+    expect(harness.subscriptions.every((entry) => entry.signal.aborted === true)).toBe(true)
   })
 
   test("disposes every transform and the RPC registration on unload", async () => {
@@ -582,7 +623,9 @@ describe("plugin setup", () => {
       "agent",
       "agent",
       "rpc",
+      "session-hook",
       "skill",
+      "tool",
       "tool",
       "tool",
       "tool",
@@ -590,7 +633,7 @@ describe("plugin setup", () => {
 
     // A second unload is a no-op rather than a second disposal.
     await cleanup()
-    expect(harness.disposals).toHaveLength(7)
+    expect(harness.disposals).toHaveLength(9)
   })
 
   test("releases earlier registrations when a later setup phase fails", async () => {
@@ -604,7 +647,9 @@ describe("plugin setup", () => {
       expect([...harness.disposals].sort()).toEqual([
         "agent",
         "agent",
+        "session-hook",
         "skill",
+        "tool",
         "tool",
         "tool",
         "tool",
@@ -642,8 +687,10 @@ describe("plugin setup", () => {
     const cleanup = await plugin.setup(harness.ctx)
     if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
     try {
-      await waitFor(() => harness.scans.length > 0, "storage scan")
-      expect(harness.scans[0]!.prefix).toBe("orca/run/")
+      await waitFor(
+        () => harness.scans.some((scan) => scan.prefix === "orca/run/"),
+        "run storage scan",
+      )
 
       await waitFor(() => {
         const stored = harness.values.get(`orca/run/${run.id}`) as Run | undefined
@@ -805,7 +852,9 @@ describe("orca.state RPC", () => {
       expect(harness.instructionEntries.has("orca.run.run_legacy")).toBe(false)
       expect(harness.instructionEntries.get("orca.run.user_note")).toBe("keep this")
       expect(harness.instructionEntries.get("user.notes")).toBe("keep that")
-      expect(harness.instructionEntries.get("orca.context")).toContain("run_legacy")
+      // A legacy run rooted at the human's main session is not a mission
+      // coordinator: its entries are scrubbed instead of injected.
+      expect(harness.instructionEntries.has("orca.context")).toBe(false)
       // Two simultaneous reads share one warm request; the later read is a cache hit.
       expect(harness.instructionLists.filter((id) => id === rootSessionID)).toHaveLength(1)
       expect(harness.instructionRemovals.map((call) => call.key)).toEqual([
@@ -1292,7 +1341,7 @@ describe("diagnostics setup events", () => {
 
       const ok = exported.events.find((event: any) => event.event === "setup.ok")
       expect(ok?.outcome).toBe("ok")
-      expect(ok?.data).toEqual({ agents: 5, skills: 1, tools: 3 })
+      expect(ok?.data).toEqual({ agents: 6, skills: 1, tools: 7 })
       expect(JSON.stringify(exported)).not.toContain(process.cwd())
     } finally {
       await cleanup()

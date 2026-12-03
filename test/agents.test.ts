@@ -74,7 +74,7 @@ function makeContext() {
       if (skill) update(skill)
     },
     remove: (id: string) => {
-      const index = skills.findIndex((skill) => skill.id === id)
+      const index = skills.findIndex((item) => item.id === id)
       if (index >= 0) skills.splice(index, 1)
     },
   }
@@ -124,9 +124,16 @@ const ROSTER_IDS = ["orca-builder", "orca-general", "orca-reviewer", "orca-resea
 
 const BASE_ORCA_PERMISSIONS: Permission[] = [
   { action: "question", resource: "*", effect: "allow" },
-  { action: "edit", resource: "*", effect: "deny" },
   { action: "subagent", resource: "*", effect: "deny" },
-  { action: "subagent", resource: "orca-*", effect: "allow" },
+  { action: "shell", resource: "*", effect: "allow" },
+  { action: "skill", resource: "orca", effect: "allow" },
+]
+
+const BASE_COORDINATOR_PERMISSIONS: Permission[] = [
+  { action: "edit", resource: "*", effect: "deny" },
+  { action: "question", resource: "*", effect: "deny" },
+  { action: "subagent", resource: "*", effect: "deny" },
+  ...ROSTER_IDS.map((id): Permission => ({ action: "subagent", resource: id, effect: "allow" })),
   { action: "shell", resource: "*", effect: "allow" },
   { action: "skill", resource: "orca", effect: "allow" },
 ]
@@ -139,7 +146,7 @@ function find(permissions: Permission[], action: string, resource: string): Perm
 }
 
 describe("registerAgents", () => {
-  test("registers orca as a visible primary agent with the mode doctrine", async () => {
+  test("registers orca as a visible primary agent with routing doctrine", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {})
     env.apply()
@@ -149,7 +156,9 @@ describe("registerAgents", () => {
     if (!orca) return
 
     expect(orca.name).toBe("Orca")
-    expect(orca.description).toBe("Orchestrator mode — plans, delegates, and verifies work")
+    expect(orca.description).toBe(
+      "Human-facing orchestration — route, do small work, delegate missions",
+    )
     expect(orca.mode).toBe("primary")
     expect(orca.hidden).toBe(false)
 
@@ -157,26 +166,48 @@ describe("registerAgents", () => {
     expect(typeof instructions).toBe("object")
     if (typeof instructions === "object") {
       expect(instructions.selected).toContain("You are the Orca agent.")
-      expect(instructions.selected).toContain("orca_dispatch")
-      expect(instructions.selected).toContain("orca_verify")
-      expect(instructions.selected).toContain("own planning and routing by deliverable")
-      expect(instructions.selected).toContain("the same parallel wave, even if small")
-      expect(instructions.selected).toContain("real data dependency or overlapping write scopes")
-      expect(instructions.selected).toContain("configured maxOrders")
-      expect(instructions.selected).toContain("plan-only request")
-      expect(instructions.selected).toContain("without execution intent")
-      expect(instructions.selected).toContain("needs-decision")
-      expect(instructions.selected).toContain("resume that same child")
-      expect(instructions.selected).toContain("do not re-plan it or spawn a duplicate")
       expect(instructions.selected).toContain(
-        "only for a preference, scope or priority tradeoff, credential, budget, or authorization",
+        "Route each request: answer, plan only, do it yourself, or delegate a mission",
       )
-      expect(instructions.selected).toContain("plain chat")
       expect(instructions.selected).toContain(
-        "Load the `orca` skill with the skill tool when you need the full doctrine.",
+        "Do it yourself only when all are true: one objective, at most three files, understood without investigation, finishable in this turn",
+      )
+      expect(instructions.selected).toContain("Otherwise delegate with orca_delegate")
+      expect(instructions.selected).toContain(
+        "If the ask is unclear, agree the scope once; otherwise delegate immediately with a self-contained brief",
+      )
+      expect(instructions.selected).toContain("run the relevant check and report what you ran")
+      expect(instructions.selected).toContain("never call it verified in the orca_verify sense")
+      expect(instructions.selected).toContain(
+        "commit, push, delete, install, or external send; if none was granted, say so and do not infer it",
+      )
+      expect(instructions.selected).toContain("One mission per independent objective")
+      expect(instructions.selected).toContain("Never monitor or poll missions")
+      expect(instructions.selected).toContain(
+        "restate the question and numbered options in plain chat without the [orca] envelope or ids",
+      )
+      expect(instructions.selected).toContain("pass the chosen option's full text to orca_answer")
+      expect(instructions.selected).toContain("report the outcome and summary without ids")
+      expect(instructions.selected).toContain(
+        "You are woken only by a decision, a stalled or failed notice, or the final",
+      )
+      expect(instructions.selected).toContain(
+        "If a stalled or failed notice arrives, tell the human; if they want a stalled mission continued, call orca_resume({ missionID, note })",
+      )
+      expect(instructions.selected).toContain("orca_status")
+      expect(instructions.selected).toContain("Do not launch subagents")
+      expect(instructions.selected).toContain(
+        "You may call orca_verify({ runID }) only for a legacy run rooted at your own session, to finish it; you still cannot dispatch",
+      )
+      expect(instructions.selected).not.toContain("orca_dispatch or orca_verify")
+      expect(instructions.selected).not.toContain("few-file")
+      expect(instructions.selected).not.toContain("Agree the scope, then")
+      expect(instructions.selected).toContain(
+        "Load the `orca` skill for full doctrine.",
       )
       expect(instructions.unselected).toContain("no longer the Orca agent")
-      expect(instructions.unselected).toContain("Do not dispatch new work")
+      expect(instructions.unselected).toContain("Do not start new missions")
+      expect(instructions.unselected).toContain("native subagent view")
     }
 
     // Core prompt stays intact; the session model is inherited.
@@ -186,12 +217,124 @@ describe("registerAgents", () => {
     expect(orca.permissions).toEqual(BASE_ORCA_PERMISSIONS)
   })
 
-  test("registers the four roster agents as hidden subagents with the worker contract", async () => {
+  test("the main agent may edit directly but cannot launch subagents", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {})
     env.apply()
 
-    expect([...env.agents.keys()].sort()).toEqual([...ROSTER_IDS, "orca"].sort())
+    const permissions = env.agents.get("orca")?.permissions ?? []
+    expect(find(permissions, "edit", "*")).toBeUndefined()
+    expect(find(permissions, "subagent", "*")).toEqual({
+      action: "subagent",
+      resource: "*",
+      effect: "deny",
+    })
+    expect(permissions.filter((permission) => permission.action === "subagent")).toEqual([
+      { action: "subagent", resource: "*", effect: "deny" },
+    ])
+  })
+
+  test("registers the hidden coordinator with a mission contract and no human tools", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, {})
+    env.apply()
+
+    const coordinator = env.agents.get("orca-coordinator")
+    expect(coordinator).toBeDefined()
+    if (!coordinator) return
+
+    expect(coordinator.name).toBe("Orca Coordinator")
+    expect(coordinator.mode).toBe("all")
+    expect(coordinator.hidden).toBe(true)
+
+    const instructions = coordinator.instructions
+    expect(typeof instructions).toBe("string")
+    if (typeof instructions === "string") {
+      expect(instructions).toContain("You are the Orca coordinator.")
+      expect(instructions).toContain("You have no human")
+      expect(instructions).toContain("Expand the brief into a plan")
+      expect(instructions).toContain(
+        "dispatch each ready independent piece in one parallel wave with direct orca_dispatch",
+      )
+      expect(instructions).toContain("each call creates its own run")
+      expect(instructions).toContain("further calls of at most maxOrders")
+      expect(instructions).toContain("end your turn and wait for worker reports")
+      expect(instructions).toContain("do not poll")
+      expect(instructions).toContain("needs-decision")
+      expect(instructions).toContain(
+        "subagent({ agent, description, prompt, sessionID: childSessionID })",
+      )
+      expect(instructions).toContain("using the agent and childSessionID from the dispatch output")
+      expect(instructions).toContain("the answer or fix as prompt")
+      expect(instructions).toContain("Verify every run with orca_verify({ runID })")
+      expect(instructions).toContain(
+        "orca_escalate({ kind: 'decision', question, options, recommendation? })",
+      )
+      expect(instructions).toContain("with at most five options")
+      expect(instructions).toContain("once, then keep working on anything not blocked")
+      expect(instructions).toContain("Never go idle")
+      expect(instructions).toContain(
+        "one orca_escalate({ kind: 'final', outcome, summary, evidence? })",
+      )
+      expect(instructions).toContain(
+        "use verified only when every run's orca_verify returned verified",
+      )
+      expect(instructions).toContain("Do not edit work files")
+      expect(instructions).toContain("shell is for read-only checks")
+      expect(instructions).toContain("file changes go through worker orders")
+      expect(instructions).toContain("use the question tool")
+      expect(instructions).not.toContain("workers are cheap")
+      expect(instructions).not.toContain("Give each worker")
+    }
+
+    expect(coordinator.system).toBeUndefined()
+    expect(coordinator.model).toBeUndefined()
+    expect(coordinator.permissions).toEqual(BASE_COORDINATOR_PERMISSIONS)
+  })
+
+  test("the coordinator can launch orca workers but cannot edit or ask the human", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, {})
+    env.apply()
+
+    const permissions = env.agents.get("orca-coordinator")?.permissions ?? []
+    for (const id of ROSTER_IDS) {
+      expect(find(permissions, "subagent", id)).toEqual({
+        action: "subagent",
+        resource: id,
+        effect: "allow",
+      })
+    }
+    expect(find(permissions, "subagent", "orca-*")).toBeUndefined()
+    expect(find(permissions, "subagent", "orca-coordinator")).toBeUndefined()
+    expect(
+      permissions.some(
+        (permission) =>
+          permission.action === "subagent" &&
+          permission.effect === "allow" &&
+          permission.resource === "orca-coordinator",
+      ),
+    ).toBe(false)
+    expect(find(permissions, "edit", "*")).toEqual({
+      action: "edit",
+      resource: "*",
+      effect: "deny",
+    })
+    expect(find(permissions, "question", "*")).toEqual({
+      action: "question",
+      resource: "*",
+      effect: "deny",
+    })
+  })
+
+  test("registers orca, the coordinator, and four roster agents as hidden subagents", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, {})
+    env.apply()
+
+    expect([...env.agents.keys()].sort()).toEqual(
+      [...ROSTER_IDS, "orca", "orca-coordinator"].sort(),
+    )
 
     for (const id of ROSTER_IDS) {
       const agent = env.agents.get(id)
@@ -202,19 +345,23 @@ describe("registerAgents", () => {
       expect(agent.hidden).toBe(true)
       expect(typeof agent.instructions).toBe("string")
       if (typeof agent.instructions === "string") {
-        expect(agent.instructions).toContain("You are a Orca worker.")
+        const readOnly = id === "orca-reviewer" || id === "orca-researcher"
+        expect(agent.instructions).toContain(
+          readOnly ? "You are a Orca read-only worker." : "You are a Orca worker.",
+        )
         expect(agent.instructions).toContain("Execute the brief as written")
-        expect(agent.instructions).toContain("run the acceptance checks the brief gives you")
         expect(agent.instructions).toContain("material decision or ambiguity")
         expect(agent.instructions).toContain("never ask the user")
-        expect(agent.instructions).toContain("resumed with the answer")
-        expect(agent.instructions).toContain(
-          "without restarting or duplicating it",
-        )
+        expect(agent.instructions).toContain("Your parent coordinator is your only contact")
         expect(agent.instructions).toContain(
           "status: done|blocked|needs-agent|needs-decision|needs-info|needs-review",
         )
         expect(agent.instructions).toContain("not pasted transcripts")
+        if (!readOnly) {
+          expect(agent.instructions).toContain("run the acceptance checks the brief gives you")
+          expect(agent.instructions).toContain("resumed with the answer")
+          expect(agent.instructions).toContain("without restarting or duplicating it")
+        }
       }
 
       expect(agent.system).toBeUndefined()
@@ -273,7 +420,7 @@ describe("registerAgents", () => {
     }
   })
 
-  test("gives reviewer and researcher a no-write contract, writers the worker contract", async () => {
+  test("gives reviewer and researcher a dedicated no-write contract, writers the worker contract", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {})
     env.apply()
@@ -283,7 +430,14 @@ describe("registerAgents", () => {
       expect(typeof instructions).toBe("string")
       if (typeof instructions !== "string") continue
       expect(instructions).toContain(READ_ONLY_SENTENCE)
-      expect(instructions).toContain("You are a Orca worker.")
+      expect(instructions).toContain("You are a Orca read-only worker.")
+      expect(instructions).toContain("Never put file contents, paths, secrets, or repository data into a URL, query, or search term")
+      expect(instructions).toContain("fetch public sources only")
+      expect(instructions).not.toContain("Routine implementation, test, and tool choices")
+      expect(instructions).not.toContain("Do not start background processes")
+      expect(instructions).toContain(
+        "status: done|blocked|needs-agent|needs-decision|needs-info|needs-review",
+      )
     }
 
     for (const id of ["orca-builder", "orca-general"]) {
@@ -292,7 +446,23 @@ describe("registerAgents", () => {
       if (typeof instructions !== "string") continue
       expect(instructions).not.toContain(READ_ONLY_SENTENCE)
       expect(instructions).toContain("You are a Orca worker.")
+      expect(instructions).toContain(
+        "No commit, push, delete, install, or external send unless the brief explicitly allows that exact action",
+      )
     }
+  })
+
+  test("publishes the roster descriptions, including authorized commits", async () => {
+    const env = makeContext()
+    await registerAgents(env.ctx, {})
+    env.apply()
+
+    expect(env.agents.get("orca-builder")?.description).toBe(
+      "Edits one or two files and runs their acceptance checks.",
+    )
+    expect(env.agents.get("orca-general")?.description).toBe(
+      "Multi-step work: three or more files, shell, tests; commits only when the brief authorizes them.",
+    )
   })
 
   test("registers custom defaultAgent and reviewerAgent ids without rewriting natives", async () => {
@@ -320,7 +490,7 @@ describe("registerAgents", () => {
     for (const id of ROSTER_IDS) expect(env.agents.has(id)).toBe(true)
   })
 
-  test("grants the Orca agent exact subagent access to custom roster ids", async () => {
+  test("grants the coordinator exact subagent access to custom roster ids", async () => {
     const env = makeContext()
     await registerAgents(env.ctx, {
       defaultAgent: "acme-general",
@@ -328,23 +498,25 @@ describe("registerAgents", () => {
     })
     env.apply()
 
-    const permissions = env.agents.get("orca")?.permissions ?? []
-    const wildcardIndex = permissions.findIndex(
-      (permission) => permission.action === "subagent" && permission.resource === "orca-*",
+    const permissions = env.agents.get("orca-coordinator")?.permissions ?? []
+    const shellIndex = permissions.findIndex(
+      (permission) => permission.action === "shell" && permission.resource === "*",
     )
-    expect(wildcardIndex).toBeGreaterThanOrEqual(0)
+    expect(shellIndex).toBeGreaterThan(0)
 
-    // Exact grants follow the existing orca-* allow, one per custom id.
-    expect(permissions[wildcardIndex + 1]).toEqual({
+    // Exact custom grants sit before the shell, one per custom id.
+    expect(permissions[shellIndex - 2]).toEqual({
       action: "subagent",
       resource: "acme-general",
       effect: "allow",
     })
-    expect(permissions[wildcardIndex + 2]).toEqual({
+    expect(permissions[shellIndex - 1]).toEqual({
       action: "subagent",
       resource: "acme-reviewer",
       effect: "allow",
     })
+    expect(find(permissions, "subagent", "orca-*")).toBeUndefined()
+    expect(find(permissions, "subagent", "orca-coordinator")).toBeUndefined()
 
     // Custom ids are not granted twice when both options name the same agent.
     const shared = makeContext()
@@ -353,12 +525,16 @@ describe("registerAgents", () => {
       reviewerAgent: "acme-general",
     })
     shared.apply()
-    const sharedPermissions = shared.agents.get("orca")?.permissions ?? []
+    const sharedPermissions = shared.agents.get("orca-coordinator")?.permissions ?? []
     expect(
       sharedPermissions.filter(
         (permission) => permission.action === "subagent" && permission.resource === "acme-general",
       ),
     ).toHaveLength(1)
+
+    // The main agent never gains a worker grant.
+    const mainPermissions = env.agents.get("orca")?.permissions ?? []
+    expect(mainPermissions.some((permission) => permission.action === "subagent" && permission.effect === "allow")).toBe(false)
   })
 
   test("does not duplicate grants for canonical defaultAgent and reviewerAgent ids", async () => {
@@ -369,10 +545,10 @@ describe("registerAgents", () => {
     })
     env.apply()
 
-    const permissions = env.agents.get("orca")?.permissions ?? []
-    expect(permissions).toEqual(BASE_ORCA_PERMISSIONS)
+    const permissions = env.agents.get("orca-coordinator")?.permissions ?? []
+    expect(permissions).toEqual(BASE_COORDINATOR_PERMISSIONS)
     for (const id of ["orca-general", "orca-reviewer"]) {
-      expect(permissions.some((permission) => permission.resource === id)).toBe(false)
+      expect(permissions.filter((permission) => permission.resource === id)).toHaveLength(1)
     }
   })
 })
@@ -463,7 +639,7 @@ describe("read-only alias trust", () => {
 })
 
 describe("registerSkill", () => {
-  test("registers the orca skill with its bundled content", async () => {
+  test("registers the orca skill with both role sections", async () => {
     const env = makeContext()
     await registerSkill(env.ctx, {})
     env.apply()
@@ -475,150 +651,178 @@ describe("registerSkill", () => {
 
     expect(skill.id).toBe("orca")
     expect(skill.name).toBe("Orca")
-    expect(skill.description).toBe("Orchestrator mode: plan, delegate, verify, and report")
+    expect(skill.description).toBe("Orca doctrine for the main session and mission coordinator")
     expect(skill.autoinvoke).toBe(false)
-    expect(skill.content).toContain("Orca")
-    expect(skill.content).toContain("independently actionable")
-    expect(skill.content).toContain("same parallel wave")
-    expect(skill.content).toContain("configured `maxOrders`")
-    expect(skill.content).toContain("plan-only request")
-    expect(skill.content).toContain("Workers execute the brief")
-    expect(skill.content).toContain("material decision or ambiguity")
-    expect(skill.content).toContain("Resume the same child")
-    expect(skill.content).toContain("needs-decision")
-    expect(skill.content).toContain("Ask the user only for a preference")
-    expect(skill.content).toContain("Do not repeat it in their briefs")
-    expect(skill.content).toContain(
-      "status: done | blocked | needs-agent | needs-decision | needs-info | needs-review",
-    )
+    expect(skill.content).toContain("## Main session")
+    expect(skill.content).toContain("## Mission coordinator")
+    expect(skill.content).toContain("Do it yourself")
+    expect(skill.content).toContain("orca_delegate")
+    expect(skill.content).toContain("orca_escalate")
+    expect(skill.content).toContain("status: done | blocked | needs-agent | needs-decision | needs-info | needs-review")
     expect(skill.path.startsWith("/")).toBe(true)
   })
 })
 
 /**
- * Pins the paired guidance the parent and skill both read. These are policy
- * assertions, not a simulation of model behavior: dispatch validation, the
- * maxOrders limit, and verification stay deterministic in their own suites.
+ * Pins the routing and role policy the main and coordinator both read. These are
+ * policy assertions, not a simulation of model behavior: dispatch validation,
+ * the maxOrders limit, and verification stay deterministic in their own suites.
  */
-describe("parallel dispatch doctrine", () => {
-  const scenarios = [
-    {
-      name: "dispatches every ready independent piece in the same wave, even when small",
-      parent: [
-        "independently actionable piece in the same parallel wave",
-        "even if small",
-        "spawn cost is not a reason to serialize",
-      ],
-      skill: [
-        "independently actionable its own order in the same parallel wave",
-        "even if small",
-        "spawn cost is not a reason to serialize",
-      ],
-    },
-    {
-      name: "serializes only a real dependency or overlapping write scopes",
-      parent: ["real data dependency or overlapping write scopes"],
-      skill: ["real data dependency or overlapping", "write scopes", "a later wave"],
-    },
-    {
-      name: "batches a ready set over maxOrders instead of raising the limit",
-      parent: ["configured maxOrders", "more than one batch"],
-      skill: ["configured `maxOrders`", "further batches", "never raise or bypass"],
-    },
-    {
-      name: "keeps plan-only work to synthesis and research, never writer orders",
-      parent: ["plan-only request", "independent research in parallel", "no writer orders without execution intent"],
-      skill: ["plan-only request", "independent research in parallel", "never writer orders", "execution intent"],
-    },
-    {
-      name: "starts explicit execution without a second approval",
-      parent: ["explicitly asked for execution", "without another approval"],
-      skill: ["explicitly asked for execution", "without another approval"],
-    },
-    {
-      name: "gives workers shared context plus lane detail, not a transcript",
-      parent: [
-        "shared objective, constraints, decisions, interfaces, and facts",
-        "deliverable, sources, and acceptance",
-        "not a transcript",
-      ],
-      skill: [
-        "shared objective, constraints, decisions, interfaces",
-        "deliverable, sources, and acceptance",
-        "another child's transcript",
-      ],
-    },
-    {
-      name: "does not invent, duplicate, or hold back an independent lane",
-      parent: ["invent, duplicate, or hold back a lane"],
-      skill: ["invent, duplicate, or hold back a lane"],
-    },
-    {
-      name: "decides in-scope worker questions and resumes the same child",
-      parent: ["needs-decision", "resume that same child", "do not re-plan it or spawn a duplicate"],
-      skill: [
-        "Workers execute the brief",
-        "Resume the same child",
-        "create a new order, re-plan the lane, or spawn a duplicate child",
-      ],
-    },
-    {
-      name: "asks the user only for preferences, tradeoffs, or authorization",
-      parent: [
-        "only for a preference, scope or priority tradeoff, credential, budget, or authorization",
-      ],
-      skill: [
-        "Ask the user only for a preference, a scope or priority tradeoff, credentials, budget, or",
-      ],
-    },
-  ] as const
-
-  async function loadDoctrine(): Promise<{ selected: string; skill: string }> {
+describe("routing and delegation doctrine", () => {
+  async function loadDoctrine(): Promise<{
+    selected: string
+    unselected: string
+    coordinator: string
+    skill: string
+  }> {
     const env = makeContext()
     await registerAgents(env.ctx, {})
     await registerSkill(env.ctx, {})
     env.apply()
 
     const instructions = env.agents.get("orca")?.instructions
+    const coordinator = env.agents.get("orca-coordinator")?.instructions
     const registered = env.skills.find((entry) => entry.id === "orca")
-    if (typeof instructions !== "object" || !registered) {
+    if (
+      typeof instructions !== "object" ||
+      typeof coordinator !== "string" ||
+      !registered
+    ) {
       throw new Error("orca instructions and skill were not registered")
     }
-    return { selected: instructions.selected, skill: registered.content }
-  }
-
-  for (const scenario of scenarios) {
-    test(scenario.name, async () => {
-      const { selected, skill } = await loadDoctrine()
-      for (const phrase of scenario.parent) expect(selected).toContain(phrase)
-      for (const phrase of scenario.skill) expect(skill).toContain(phrase)
-    })
-  }
-
-  test("routes batched reads through Code Mode and keeps spawning workers direct", async () => {
-    const { selected, skill } = await loadDoctrine()
-    for (const text of [selected, skill]) {
-      expect(text).toContain("existing conversation evidence")
-      expect(text).toContain("orca_status")
-      expect(text).toContain("search(")
-      expect(text).toContain("exact")
-      expect(text).toContain("invent a")
-      expect(text).toContain("namespace, syntax, or filter")
-      expect(text).toContain("even a read-only order")
-      expect(text).toContain("orca_dispatch")
-      expect(text).toContain("orca_verify")
+    return {
+      selected: instructions.selected,
+      unselected: instructions.unselected,
+      coordinator,
+      skill: registered.content,
     }
-    // The skill names the native resume path and the unchanged read-only roster.
-    expect(skill).toContain("subagent({ sessionID })")
-    expect(skill).toContain("remain read-only")
-    expect(skill).toContain("arbitrary scripts")
+  }
+
+  test("uses the same decidable direct-or-delegate rule everywhere", async () => {
+    const { selected, skill } = await loadDoctrine()
+    const normalize = (text: string) =>
+      text.replace(/\s+/g, " ").replace(/\*\*/g, "").toLowerCase()
+    const rule =
+      "Do it yourself only when all are true: one objective, at most three files, understood without investigation, finishable in this turn. Otherwise delegate with orca_delegate."
+    for (const text of [selected, skill]) {
+      expect(normalize(text)).toContain(normalize(rule))
+      expect(normalize(text)).toContain(
+        "if the ask is unclear, agree the scope once; otherwise delegate immediately with a self-contained brief.",
+      )
+      expect(normalize(text)).not.toContain("when unsure")
+      expect(normalize(text)).not.toContain("few-file")
+      expect(normalize(text)).toContain("run the relevant check")
+    }
   })
 
-  test("retires the old substantial-only default everywhere it was stated", async () => {
+  test("plan-only work uses neither direct execution nor a mission", async () => {
     const { selected, skill } = await loadDoctrine()
-    expect(selected).not.toContain("parallelize only independent substantial pieces")
-    expect(selected).not.toContain("one worker for coupled or small work")
-    expect(skill).not.toContain("parallel only independent")
-    expect(skill).not.toContain("Keep coupled or small changes in one order")
+    expect(selected).toContain("plan only")
+    expect(selected).toContain("do not delegate those")
+    expect(skill).toContain("Plan only")
+    expect(skill).toContain("Do not delegate")
+  })
+
+  test("the coordinator dispatches one wave per call and never polls", async () => {
+    const { coordinator } = await loadDoctrine()
+    expect(coordinator).toContain(
+      "dispatch each ready independent piece in one parallel wave with direct orca_dispatch",
+    )
+    expect(coordinator).toContain("each call creates its own run")
+    expect(coordinator).toContain("further calls of at most maxOrders")
+    expect(coordinator).toContain("real data dependency or overlapping write scopes")
+    expect(coordinator).toContain("end your turn and wait for worker reports")
+    expect(coordinator).toContain("do not poll or call no-op tools")
+    expect(coordinator).not.toContain("workers are cheap")
+    expect(coordinator).not.toContain("Give each worker")
+  })
+
+  test("the coordinator names the exact resume, verify, decision and final calls", async () => {
+    const { coordinator } = await loadDoctrine()
+    expect(coordinator).toContain(
+      "subagent({ agent, description, prompt, sessionID: childSessionID })",
+    )
+    expect(coordinator).toContain(
+      "using the agent and childSessionID from the dispatch output and the answer or fix as prompt",
+    )
+    expect(coordinator).toContain("Verify every run with orca_verify({ runID })")
+    expect(coordinator).toContain(
+      "orca_escalate({ kind: 'decision', question, options, recommendation? })",
+    )
+    expect(coordinator).toContain("with at most five options")
+    expect(coordinator).toContain(
+      "one orca_escalate({ kind: 'final', outcome, summary, evidence? })",
+    )
+    expect(coordinator).toContain(
+      "use verified only when every run's orca_verify returned verified",
+    )
+    expect(coordinator).toContain(
+      "only for a preference, scope or priority tradeoff, credential, budget, or authorization",
+    )
+    expect(coordinator).toContain("Never go idle")
+  })
+
+  test("the skill states the three layers and every wake-up path", async () => {
+    const { skill } = await loadDoctrine()
+    const normalized = skill.replace(/\s+/g, " ")
+    expect(skill).toContain("Orca has three layers")
+    expect(skill).not.toContain("Orca has two roles")
+    expect(normalized).toContain(
+      "woken only by a human-only decision, a stalled or failed mission notice, or the mission's final report",
+    )
+    expect(skill).toContain("tools.orca.status({})")
+    expect(skill).toContain("with no input")
+    expect(normalized).toContain("Seven tools")
+    expect(skill).toContain("orca_resume")
+    expect(normalized).toContain(
+      "You may call `orca_verify({ runID })` only for a legacy run rooted at your own session",
+    )
+  })
+
+  test("the skill documents composition, at-least-once delivery and missing-footers", async () => {
+    const { skill } = await loadDoctrine()
+    const normalized = skill.replace(/\s+/g, " ")
+    expect(normalized).toContain("composes `goal`, `files`, and `acceptance`")
+    expect(normalized).toContain("forwarded and need not be repeated")
+    expect(normalized).toContain("at-least-once")
+    expect(normalized).toContain("final only once")
+    expect(normalized).toContain(
+      "A report missing the footer below is `needs-review`, not `done`",
+    )
+    expect(normalized).toContain("ledger stage alone does not prove a worker finished")
+    expect(normalized).toContain("call `orca_resume({ missionID, note })`")
+  })
+
+  test("the skill keeps the worker footer contract unchanged", async () => {
+    const { skill } = await loadDoctrine()
+    expect(skill).toContain(
+      "status: done | blocked | needs-agent | needs-decision | needs-info | needs-review",
+    )
+    expect(skill).toContain("summary: one line")
+    expect(skill).toContain("files: path (added|modified|deleted), one per line")
+    expect(skill).toContain("checks: command — passed|failed, one per line")
+    expect(skill).toContain("followups: anything outside the ask, file:line")
+    expect(skill).toContain("decision: question | option 1 | option 2 | recommendation")
+  })
+
+  test("the skill keeps verification meanings and exact-action boundaries explicit", async () => {
+    const { skill } = await loadDoctrine()
+    for (const phrase of ["`verified`", "`unverified`", "`failed`", "unattributed"]) {
+      expect(skill).toContain(phrase)
+    }
+    expect(skill).toContain("No commit, push, delete, install, or external send unless the brief explicitly allows")
+    expect(skill).toContain("that exact action")
+  })
+
+  test("retires the old main-never-edits and main-dispatch doctrine", async () => {
+    const { selected, coordinator, skill } = await loadDoctrine()
+    expect(selected).not.toContain("Do not edit work files")
+    expect(selected).not.toContain("Start every worker")
+    expect(selected).not.toContain("few-file")
+    expect(selected).not.toContain("when unsure")
+    expect(coordinator).toContain("Do not edit work files")
+    expect(skill).not.toContain("Every change to the work goes to a subagent")
+    expect(skill).not.toContain("You may not edit or write the work")
+    expect(skill).not.toContain("Orca is a primary agent. The user selects it like Build or Plan")
   })
 })

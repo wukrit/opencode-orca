@@ -7,6 +7,8 @@
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
 import { DEFAULT_READ_ONLY_AGENT_IDS, readOnlyAgentIds } from "./agents.ts"
+import type { MissionLookup } from "./authority.ts"
+import { controlAuthorityError, resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
 import { flushPendingReports } from "./track.ts"
@@ -136,12 +138,13 @@ const ORDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
 
 const DISPATCH_DESCRIPTION = [
-  "Dispatch work to Orca subagents. Each order runs in its own child session, in parallel.",
-  "Write orders must declare disjoint files; an order with no files is read-only, may overlap,",
-  "and must use a read-only agent (orca-reviewer or orca-researcher).",
-  "Roster agents: orca-builder (small mechanical edits), orca-general (multi-step work and tests),",
-  "orca-reviewer (read-only review), orca-researcher (long investigation).",
-  "Returns the run id and the per-order stage once every child has been spawned.",
+  "Dispatch one parallel wave of Orca subagents as a single run; each order gets its own",
+  "child session. Write orders must declare disjoint files; an order with no files is",
+  "read-only, may overlap, and must use a read-only agent (orca-reviewer or orca-researcher).",
+  "Roster: orca-builder (one- or two-file edits and their checks), orca-general (multi-step",
+  "work and tests), orca-reviewer (read-only review), orca-researcher (long investigation).",
+  "Returns the run id and each order's id, agent and stage once its child is spawned.",
+  "Resume a returned child with subagent({ agent, description, prompt, sessionID: childSessionID }).",
 ].join(" ")
 
 const dispatchInputSchema = {
@@ -185,13 +188,14 @@ const dispatchOutputSchema = {
         type: "object",
         properties: {
           id: { type: "string" },
+          agent: { type: "string" },
           childSessionID: { type: "string" },
           stage: {
             type: "string",
             enum: ["queued", "running", "returned", "verifying", "verified", "failed", "needs-input"],
           },
         },
-        required: ["id", "stage"],
+        required: ["id", "agent", "stage"],
         additionalProperties: false,
       },
     },
@@ -477,6 +481,24 @@ export function validateDispatch(
   return errors.length === 0 ? { orders, errors } : { orders: [], errors }
 }
 
+/**
+ * The child sees the order's routing facts as well as its prompt. The ledger
+ * keeps the original fields untouched; this text is only what the worker reads.
+ */
+export function composeChildPrompt(order: Order): string {
+  const lines = [`Goal: ${order.goal}`]
+  if (order.files.length > 0) {
+    lines.push("Write only these files:", ...order.files.map((file) => `- ${file}`))
+  } else {
+    lines.push("Read-only: do not write files.")
+  }
+  if (order.acceptance.length > 0) {
+    lines.push("Acceptance:", ...order.acceptance.map((check) => `- ${check}`))
+  }
+  lines.push("", order.prompt)
+  return lines.join("\n")
+}
+
 export function childSessionIDFrom(result: unknown): string | undefined {
   const value = result as
     | { metadata?: { sessionID?: unknown }; output?: { sessionID?: unknown } | string }
@@ -505,6 +527,7 @@ export async function registerDispatch(
   store: LedgerStore,
   options: OrcaOptions,
   registrations: OrcaRegistration[] = [],
+  missions?: MissionLookup,
 ): Promise<void> {
   const registration = await ctx.tool.transform((editor) => {
     editor.add({
@@ -543,9 +566,20 @@ export async function registerDispatch(
           data: { orders: requestedCount },
         })
 
-        if (String(context.agent) !== "orca") {
+        // Authority is the mission binding, not the absence of a parent session:
+        // the coordinator is the run root, so worker reports land in its inbox.
+        const authority = await resolveCaller(
+          missions,
+          context.agent === undefined ? undefined : String(context.agent),
+          context.sessionID,
+        )
+        if (authority.role !== "coordinator") {
           emitError("validate", "validation", "agent")
-          throw new Error("orca_dispatch is only available to the Orca agent.")
+          throw controlAuthorityError("orca_dispatch", authority)
+        }
+        if (authority.terminal) {
+          emitError("validate", "validation", "terminal")
+          throw controlAuthorityError("orca_dispatch", authority)
         }
 
         const { orders, errors } = validateDispatch(
@@ -558,17 +592,6 @@ export async function registerDispatch(
           throw new Error(`orca_dispatch rejected:\n${errors.join("\n")}`)
         }
 
-        const root = await ctx.session
-          .get({ sessionID: context.sessionID })
-          .catch((error) => {
-            emitError("validate", "unknown", "session_lookup")
-            throw error
-          })
-        if (root?.parentID) {
-          emitError("validate", "validation", "child_session")
-          throw new Error("orca_dispatch is only available to the Orca agent.")
-        }
-
         const captureBaseline = async (): Promise<Baseline> => {
           const status = await ctx.vcs.status()
           const diff = await ctx.vcs.diff({ mode: "working", context: 3, untracked: "files" })
@@ -578,6 +601,19 @@ export async function registerDispatch(
           emitError("create", "unavailable", "baseline")
           throw error
         })
+
+        // Baseline capture can be slow. The mission may have been finalized or
+        // failed while it ran, so re-check the binding immediately before the
+        // side effect: a doomed dispatch must not create a run.
+        const rechecked = await resolveCaller(
+          missions,
+          context.agent === undefined ? undefined : String(context.agent),
+          context.sessionID,
+        )
+        if (rechecked.role !== "coordinator" || rechecked.terminal) {
+          emitError("create", "validation", "authority_changed")
+          throw controlAuthorityError("orca_dispatch", rechecked)
+        }
 
         const run = await store
           .create({
@@ -590,6 +626,13 @@ export async function registerDispatch(
             throw error
           })
         runID = run.id
+        // Real work exists now. Clear the mission's nudge state best-effort; a
+        // mission-store hiccup must never fail an accepted dispatch.
+        try {
+          await missions?.noteProgress?.(context.sessionID)
+        } catch {
+          // Best effort only.
+        }
 
         await Promise.allSettled(
           orders.map(async (order) => {
@@ -600,7 +643,7 @@ export async function registerDispatch(
                 context.tool.call("subagent", {
                   agent: order.agent,
                   description: order.goal.slice(0, 80),
-                  prompt: order.prompt,
+                  prompt: composeChildPrompt(order),
                   ...(order.model ? { model: order.model } : {}),
                 }) as any,
               )
@@ -682,6 +725,7 @@ export async function registerDispatch(
           const live = current.get(order.id) ?? order
           return {
             id: live.id,
+            agent: live.agent,
             stage: live.stage,
             ...(live.childSessionID ? { childSessionID: live.childSessionID } : {}),
           }

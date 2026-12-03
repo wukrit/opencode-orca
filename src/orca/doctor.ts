@@ -68,6 +68,7 @@ const CHECK_TIMEOUT_MS = 2000
 /** The canonical roster every setup registers beside the primary agent. */
 const REQUIRED_AGENTS = [
   "orca",
+  "orca-coordinator",
   "orca-builder",
   "orca-general",
   "orca-reviewer",
@@ -75,13 +76,18 @@ const REQUIRED_AGENTS = [
 ] as const
 
 /**
- * The tool registry Orca commits to. Dispatch and verify are direct-only because they
- * have side effects; status is the one read-only Code Mode tool. Any other enabled tool
- * is a regression the guardrails catch against the real registrations.
+ * The tool registry Orca commits to. Dispatch, verify, delegate, escalate,
+ * answer and resume are direct-only because they have side effects; status is
+ * the one read-only Code Mode tool. Any other enabled tool is a regression the
+ * guardrails catch against the real registrations.
  */
 const REQUIRED_TOOLS = [
   { name: "orca_dispatch", codemode: false },
   { name: "orca_verify", codemode: false },
+  { name: "orca_delegate", codemode: false },
+  { name: "orca_escalate", codemode: false },
+  { name: "orca_answer", codemode: false },
+  { name: "orca_resume", codemode: false },
   { name: "orca_status", codemode: true },
 ] as const
 

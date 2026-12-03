@@ -10,6 +10,8 @@
 import { createHash } from "node:crypto"
 import { isAbsolute, relative, resolve } from "node:path"
 import { Effect } from "effect"
+import type { MissionLookup } from "./authority.ts"
+import { controlAuthorityError, resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
 import type { DiagnosticErrorKind } from "./diagnostics.ts"
@@ -42,6 +44,7 @@ const VERIFY_DESCRIPTION = [
   "Captures the working tree, subtracts the run baseline, attributes changed paths to orders",
   "by their declared files, and runs the acceptance commands. Returns verified, unverified,",
   "or failed with reasons. Never call an order done without this.",
+  "Pass the runID returned by orca_dispatch; omit it only when exactly one run is active.",
 ].join(" ")
 
 const verdictSchema = {
@@ -885,6 +888,7 @@ export async function registerVerify(
   store: LedgerStore,
   options: OrcaOptions = {},
   registrations: OrcaRegistration[] = [],
+  missions?: MissionLookup,
 ): Promise<void> {
   const defaults = (options.defaultChecks ?? []).filter((command) => command.trim().length > 0)
 
@@ -921,6 +925,19 @@ export async function registerVerify(
         const startedAt = Date.now()
         const rootSessionID = context.sessionID
         const elapsed = (): number => Math.max(0, Date.now() - startedAt)
+
+        /** Set only for an accepted coordinator call, never the main legacy path. */
+        let progressSessionID: string | undefined
+        const noteAcceptedProgress = (): void => {
+          const sessionID = progressSessionID
+          if (sessionID === undefined) return
+          try {
+            const pending = missions?.noteProgress?.(sessionID)
+            if (pending) void pending.catch(() => undefined)
+          } catch {
+            // Best effort only.
+          }
+        }
 
         const emitVerdict = (
           output: VerifyOutput,
@@ -962,6 +979,47 @@ export async function registerVerify(
             ...(kind !== undefined ? { errorKind: kind } : {}),
             data: { orders: output.orders.length, verdict: output.verdict },
           })
+          // Every accepted coordinator output is real progress; a finalized
+          // mission must not be revived by its own rejection path.
+          if (errorCode !== "mission_inactive") noteAcceptedProgress()
+        }
+
+        const resolveControl = () =>
+          resolveCaller(
+            missions,
+            context.agent === undefined ? undefined : String(context.agent),
+            context.sessionID,
+          )
+        const stillAuthorized = async (run: Run): Promise<boolean> => {
+          const current = await resolveControl()
+          if (current.role === "coordinator") return !current.terminal
+          // A main session may only verify its own legacy run.
+          if (current.role === "main") return run.rootSessionID === context.sessionID
+          return false
+        }
+        /**
+         * A result for a mission that finished while verification was running.
+         * It is deliberately not persisted: a finalized mission must not gain a
+         * new verdict from work it no longer owns.
+         */
+        const inactiveOutput = (
+          current: Run,
+          reason: string,
+          checks: CheckResult[] = [],
+        ): VerifyOutput => {
+          const orders = current.orders.map((order) => ({
+            id: order.id,
+            verdict: (order.stage === "failed" ? "failed" : "unverified") as Verdict,
+            reasons: [reason],
+          }))
+          const failed = orders.some((order) => order.verdict === "failed")
+          return {
+            runID: current.id,
+            verdict: failed ? "failed" : "unverified",
+            orders,
+            unattributed: [],
+            checks: checks.map(modelCheck),
+          }
         }
 
         const failClosedOutput = async (
@@ -970,6 +1028,23 @@ export async function registerVerify(
           checks: CheckResult[] = [],
           fingerprint: string | undefined = undefined,
         ): Promise<VerifyOutput> => {
+          // Re-check before any verdict write. The mission can finalize while a
+          // baseline is being captured or a check is running.
+          if (!(await stillAuthorized(current))) {
+            emitDiagnostic(ctx, {
+              event: "verify.error",
+              runID: current.id,
+              rootSessionID,
+              durationMs: elapsed(),
+              outcome: "error",
+              errorKind: "unavailable",
+              errorCode: "mission_inactive",
+              data: { phase: "authority" },
+            })
+            const output = inactiveOutput(current, "mission is no longer active", checks)
+            emitVerdict(output, "mission_inactive", "unavailable")
+            return output
+          }
           let output: VerifyOutput
           try {
             output = await failClosed(current, reason, checks, fingerprint)
@@ -990,7 +1065,12 @@ export async function registerVerify(
           return output
         }
 
-        if (String(context.agent) !== "orca") {
+        // Verification is normally coordinator-only, decided by the live mission
+        // binding. The one exception is the upgrade path: the main session may
+        // verify a run it roots itself (a pre-refactor legacy run).
+        const authority = await resolveControl()
+        const legacyMain = authority.role === "main"
+        if (authority.role !== "coordinator" && !legacyMain) {
           emitDiagnostic(ctx, {
             event: "verify.error",
             rootSessionID,
@@ -999,7 +1079,33 @@ export async function registerVerify(
             errorKind: "validation",
             errorCode: "agent",
           })
-          throw new Error("orca_verify is only available to the Orca agent.")
+          throw controlAuthorityError("orca_verify", authority)
+        }
+        if (authority.role === "coordinator" && authority.terminal) {
+          emitDiagnostic(ctx, {
+            event: "verify.error",
+            rootSessionID,
+            durationMs: elapsed(),
+            outcome: "error",
+            errorKind: "validation",
+            errorCode: "terminal",
+          })
+          throw controlAuthorityError("orca_verify", authority)
+        }
+        if (authority.role === "coordinator") progressSessionID = context.sessionID
+        if (legacyMain) {
+          const session = await ctx.session.get({ sessionID: context.sessionID })
+          if (session?.parentID) {
+            emitDiagnostic(ctx, {
+              event: "verify.error",
+              rootSessionID,
+              durationMs: elapsed(),
+              outcome: "error",
+              errorKind: "validation",
+              errorCode: "agent",
+            })
+            throw controlAuthorityError("orca_verify", authority)
+          }
         }
 
         const input = (raw ?? {}) as VerifyInput
@@ -1046,7 +1152,11 @@ export async function registerVerify(
             errorKind: "validation",
             errorCode: "session_mismatch",
           })
-          throw new Error("Orca run belongs to another session.")
+          // A main session only owns its legacy root. A mission run belongs to
+          // its coordinator, so the main session still gets the delegate hint.
+          throw legacyMain
+            ? controlAuthorityError("orca_verify", authority)
+            : new Error("Orca run belongs to another session.")
         }
 
         emitDiagnostic(ctx, {
@@ -1167,6 +1277,25 @@ export async function registerVerify(
         }
 
         const result = resultFor(latest, perOrder, unattributed, checks)
+
+        // The checks above can take a long time. Re-check the mission binding
+        // immediately before the first verdict write, so a mission finalized or
+        // failed during the run cannot gain a new verdict.
+        if (!(await stillAuthorized(latest))) {
+          emitDiagnostic(ctx, {
+            event: "verify.error",
+            runID: latest.id,
+            rootSessionID,
+            durationMs: elapsed(),
+            outcome: "error",
+            errorKind: "unavailable",
+            errorCode: "mission_inactive",
+            data: { phase: "authority" },
+          })
+          const output = inactiveOutput(latest, "mission is no longer active", checks)
+          emitVerdict(output, "mission_inactive", "unavailable")
+          return { output }
+        }
 
         // Persist evidence once, in one revision, with the fingerprint it was computed from.
         // The write is guarded per order inside the ledger's serialized update.

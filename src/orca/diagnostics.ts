@@ -77,6 +77,12 @@ export const DIAGNOSTIC_EVENT_NAMES = [
   "rpc.request",
   "rpc.error",
   "summary.sync",
+  "mission.delegate",
+  "mission.escalate",
+  "mission.answer",
+  "mission.reconcile.start",
+  "mission.reconcile.ok",
+  "mission.reconcile.error",
 ] as const
 
 export type DiagnosticEventName = (typeof DIAGNOSTIC_EVENT_NAMES)[number]
@@ -90,6 +96,7 @@ export const DIAGNOSTIC_SUBSYSTEMS = [
   "track",
   "rpc",
   "summary",
+  "mission",
 ] as const
 
 export type DiagnosticSubsystem = (typeof DIAGNOSTIC_SUBSYSTEMS)[number]
@@ -134,7 +141,7 @@ const DATA_SPECS = {
     verdict: ["verified", "unverified", "failed"],
   },
   "verify.error": {
-    phase: ["baseline", "checks", "attribution", "fingerprint"],
+    phase: ["baseline", "checks", "attribution", "fingerprint", "authority"],
   },
   "track.report": {
     status: ["done", "blocked", "needs-agent", "needs-decision", "needs-info", "needs-review", "unknown"],
@@ -143,6 +150,12 @@ const DATA_SPECS = {
   "rpc.request": { method: ["state"] },
   "rpc.error": { method: ["state"] },
   "summary.sync": { ok: "boolean" },
+  "mission.delegate": {},
+  "mission.escalate": {},
+  "mission.answer": {},
+  "mission.reconcile.start": {},
+  "mission.reconcile.ok": { missions: "number" },
+  "mission.reconcile.error": {},
 } as const satisfies Record<DiagnosticEventName, Record<string, DataValueSpec>>
 
 const EVENT_SUBSYSTEM = {
@@ -165,6 +178,12 @@ const EVENT_SUBSYSTEM = {
   "rpc.request": "rpc",
   "rpc.error": "rpc",
   "summary.sync": "summary",
+  "mission.delegate": "mission",
+  "mission.escalate": "mission",
+  "mission.answer": "mission",
+  "mission.reconcile.start": "mission",
+  "mission.reconcile.ok": "mission",
+  "mission.reconcile.error": "mission",
 } as const satisfies Record<DiagnosticEventName, DiagnosticSubsystem>
 
 type SpecValue<Spec> = Spec extends readonly string[]

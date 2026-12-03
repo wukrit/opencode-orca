@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
+import type { MissionLookup, MissionRef } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import { STATUS_RUN_LIMIT, StorageLedger } from "../src/orca/ledger.ts"
+import { MissionStore } from "../src/orca/mission.ts"
 import {
   STATUS_CODEMODE_PATH,
   STATUS_EFFECTIVE_NAME,
@@ -8,6 +10,7 @@ import {
   STATUS_MAX_OPEN_DECISIONS,
   STATUS_MAX_ORDERS_PER_RUN,
   STATUS_MAX_QUESTION_CHARS,
+  STATUS_MISSION_LIMIT,
   registerStatus,
   validateStatusInput,
 } from "../src/orca/status.ts"
@@ -227,18 +230,51 @@ function seed(
   }
 }
 
+class FakeMissions implements MissionLookup {
+  entries: MissionRef[] = []
+  fail = false
+
+  async findByCoordinator(sessionID: string): Promise<MissionRef | undefined> {
+    if (this.fail) throw new Error("mission lookup down")
+    return this.entries.find((mission) => mission.coordinatorSessionID === sessionID)
+  }
+
+  async listByMain(mainSessionID: string): Promise<MissionRef[]> {
+    if (this.fail) throw new Error("mission lookup down")
+    return this.entries.filter((mission) => mission.mainSessionID === mainSessionID)
+  }
+}
+
+function mission(id: string, coordinatorSessionID: string, patch: Partial<MissionRef> = {}): MissionRef {
+  return {
+    id,
+    mainSessionID: "ses_root",
+    coordinatorSessionID,
+    state: "running",
+    goal: `goal ${id}`,
+    updatedAt: 1,
+    ...patch,
+  }
+}
+
 async function setup(
   storage = new MemoryStorage(),
+  missions?: MissionLookup,
 ): Promise<{ harness: ToolHarness; tool: RegisteredTool }> {
   const harness = makeHarness(storage)
-  await registerStatus(harness.ctx, harness.ledger)
+  await registerStatus(harness.ctx, harness.ledger, [], missions)
   const tool = harness.tools.get(STATUS_EFFECTIVE_NAME)
   if (!tool) throw new Error("orca_status was not registered")
   return { harness, tool }
 }
 
-async function output(tool: RegisteredTool, harness: ToolHarness, agent: unknown = "orca"): Promise<any> {
-  const result = (await tool.execute({}, execution(agent))) as any
+async function output(
+  tool: RegisteredTool,
+  harness: ToolHarness,
+  agent: unknown = "orca",
+  sessionID = "ses_root",
+): Promise<any> {
+  const result = (await tool.execute({}, execution(agent, sessionID))) as any
   return result?.output ?? result
 }
 
@@ -345,6 +381,353 @@ describe("orca_status root isolation", () => {
     expect(result.summary.partial).toBe(true)
     expect(JSON.stringify(result)).not.toContain("run_foreign")
     expect(JSON.stringify(result)).not.toContain("ses_foreign")
+  })
+})
+
+describe("orca_status mission fan-out", () => {
+  test("main shows its two missions plus legacy runs and excludes a foreign mission", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    missions.entries = [
+      mission("mission_a", "ses_coord_a", { updatedAt: 30, goal: "first goal" }),
+      mission("mission_b", "ses_coord_b", { state: "verifying", updatedAt: 20, goal: "second goal" }),
+      mission("mission_foreign", "ses_coord_foreign", {
+        mainSessionID: "ses_other_main",
+        updatedAt: 99,
+      }),
+    ]
+    seed(storage, "ses_root", [
+      makeRun("ses_root", "run_legacy", [makeOrder("L1")]),
+    ])
+    seed(storage, "ses_coord_a", [
+      makeRun("ses_coord_a", "run_a", [makeOrder("A1", { stage: "running" })]),
+      makeRun("ses_other_main", "run_foreign_body", [makeOrder("F1")]),
+    ])
+    seed(storage, "ses_coord_b", [
+      makeRun("ses_coord_b", "run_b", [makeOrder("B1", { stage: "returned" })]),
+    ])
+    seed(storage, "ses_coord_foreign", [
+      makeRun("ses_coord_foreign", "run_foreign", [makeOrder("X1")]),
+    ])
+
+    const { harness, tool } = await setup(storage, missions)
+    const before = storage.snapshot()
+    storage.resetCalls()
+    const result = await output(tool, harness)
+
+    expect(result.rootSessionID).toBe("ses_root")
+    expect(result.runs.map((run: any) => run.id)).toEqual(["run_legacy"])
+    expect(result.runs[0].legacy).toBe(true)
+    expect(result.missions.map((entry: any) => entry.id)).toEqual(["mission_a", "mission_b"])
+    expect(result.missions.map((entry: any) => entry.state)).toEqual(["running", "verifying"])
+    expect(result.missions.map((entry: any) => entry.goal)).toEqual(["first goal", "second goal"])
+    expect(result.missions.map((entry: any) => entry.coordinatorSessionID)).toEqual([
+      "ses_coord_a",
+      "ses_coord_b",
+    ])
+    expect(result.missions[0].runs.map((run: any) => run.id)).toEqual(["run_a"])
+    expect(result.missions[1].runs.map((run: any) => run.id)).toEqual(["run_b"])
+    expect(result.summary).toMatchObject({
+      missionsShown: 2,
+      missionsTotal: 2,
+      missionsTruncated: false,
+      // The foreign run body indexed under coordinator A is unreadable, and
+      // that is surfaced rather than silently dropped.
+      partial: true,
+      unreadableRuns: 1,
+    })
+    expect(result.missions[0].partial).toBe(true)
+    expect(result.bounds.maxMissions).toBe(STATUS_MISSION_LIMIT)
+    // A foreign mission and any run it owns never enter the result.
+    expect(JSON.stringify(result)).not.toContain("mission_foreign")
+    expect(JSON.stringify(result)).not.toContain("ses_coord_foreign")
+    expect(JSON.stringify(result)).not.toContain("run_foreign")
+
+    // Read-only: the fan-out opens existing bodies but never writes anything.
+    expect(storage.snapshot()).toBe(before)
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+    expect(storage.scans).toBe(0)
+    expect(harness.vcsCalls).toBe(0)
+    expect(harness.sessionListCalls).toBe(0)
+  })
+
+  test("a coordinator reads only its own mission runs, even from a child session", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    missions.entries = [
+      mission("mission_a", "ses_coord_a"),
+      mission("mission_other", "ses_coord_other", {
+        mainSessionID: "ses_other",
+      }),
+    ]
+    seed(storage, "ses_coord_a", [makeRun("ses_coord_a", "run_a", [makeOrder("A1")])])
+    seed(storage, "ses_coord_other", [
+      makeRun("ses_coord_other", "run_other", [makeOrder("O1")]),
+    ])
+
+    const { harness, tool } = await setup(storage, missions)
+    harness.session.parentID = "ses_root"
+    const result = await output(tool, harness, "orca-coordinator", "ses_coord_a")
+
+    expect(result.rootSessionID).toBe("ses_coord_a")
+    expect(result.runs.map((run: any) => run.id)).toEqual(["run_a"])
+    expect(result.runs[0].legacy).toBe(false)
+    expect(result.missions).toEqual([])
+    expect(JSON.stringify(result)).not.toContain("run_other")
+  })
+
+  test("an unbound coordinator and a failing lookup are rejected", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    const { harness, tool } = await setup(storage, missions)
+    storage.resetCalls()
+
+    await expect(
+      tool.execute({}, execution("orca-coordinator", "ses_unbound")),
+    ).rejects.toThrow("orca_status is only available to the Orca agent.")
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+
+    missions.entries = [mission("mission_a", "ses_coord_a")]
+    missions.fail = true
+    delete harness.session.parentID
+    await expect(
+      tool.execute({}, execution("orca-coordinator", "ses_coord_a")),
+    ).rejects.toThrow("orca_status is only available to the Orca agent.")
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+  })
+
+  test("bounds the mission list and reports truncation as partial", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    for (let index = 0; index < STATUS_MISSION_LIMIT + 2; index += 1) {
+      missions.entries.push(
+        mission(`mission_${index}`, `ses_coord_${index}`, { updatedAt: 1_000 + index }),
+      )
+    }
+
+    const { harness, tool } = await setup(storage, missions)
+    storage.resetCalls()
+    const result = await output(tool, harness)
+
+    expect(result.missions).toHaveLength(STATUS_MISSION_LIMIT)
+    expect(result.summary).toMatchObject({
+      missionsShown: STATUS_MISSION_LIMIT,
+      missionsTotal: STATUS_MISSION_LIMIT + 2,
+      missionsTruncated: true,
+      partial: true,
+    })
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+  })
+
+  test("a terminal mission's coordinator can still read its own status", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    missions.entries = [
+      mission("mission_done", "ses_coord_done", { state: "done", goal: "finished mission" }),
+    ]
+    seed(storage, "ses_coord_done", [
+      makeRun("ses_coord_done", "run_done", [makeOrder("D1", { stage: "verified" })]),
+    ])
+
+    const { harness, tool } = await setup(storage, missions)
+    const result = await output(tool, harness, "orca-coordinator", "ses_coord_done")
+
+    expect(result.rootSessionID).toBe("ses_coord_done")
+    expect(result.runs.map((run: any) => run.id)).toEqual(["run_done"])
+    expect(result.missions).toEqual([])
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+  })
+
+  test("renders mission decisions and the final report, counting each decision once", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    missions.entries = [
+      mission("mission_decide", "ses_coord_decide", {
+        state: "needs-decision",
+        openDecisions: [
+          {
+            id: "dec_1",
+            question: `Choose ${"x".repeat(STATUS_MAX_QUESTION_CHARS + 20)}`,
+            options: ["A", "B"],
+            recommendation: "A",
+          },
+          { id: "dec_2", question: "Second?", options: ["Yes", "No"] },
+        ],
+        final: { outcome: "unverified", summary: "f".repeat(STATUS_MAX_GOAL_CHARS + 20) },
+      }),
+    ]
+    seed(storage, "ses_root", [makeRun("ses_root", "run_legacy", [makeOrder("L1")])])
+    seed(storage, "ses_coord_decide", [
+      makeRun("ses_coord_decide", "run_mission", [
+        makeOrder("M1", { stage: "needs-input" }),
+      ]),
+    ])
+
+    const { harness, tool } = await setup(storage, missions)
+    const result = await output(tool, harness)
+
+    expect(result.missions[0].openDecisions).toHaveLength(2)
+    expect(result.missions[0].decisionsTotal).toBe(2)
+    expect(result.missions[0].openDecisions[0].question.length).toBeLessThanOrEqual(
+      STATUS_MAX_QUESTION_CHARS,
+    )
+    expect(result.missions[0].final.outcome).toBe("unverified")
+    expect(result.missions[0].final.summary.length).toBeLessThanOrEqual(STATUS_MAX_GOAL_CHARS)
+    expect(result.summary.textTruncated).toBe(true)
+    // One order need plus two mission decisions, each counted once.
+    expect(result.summary.ordersNeedingYou).toBe(1)
+    expect(result.summary.standaloneDecisions).toBe(2)
+    expect(result.summary.openDecisions).toBe(2)
+    expect(result.summary.needsYou).toBe(3)
+    expect(result.summary.partial).toBe(true)
+  })
+
+  test("uses openDecisionCount for the mission total and truncation flag", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    missions.entries = [
+      mission("mission_count", "ses_coord_count", {
+        state: "needs-decision",
+        openDecisions: [
+          { id: "dec_1", question: "First?", options: ["A", "B"] },
+          { id: "dec_2", question: "Second?", options: ["A", "B"] },
+        ],
+        openDecisionCount: 12,
+      }),
+    ]
+    seed(storage, "ses_coord_count", [
+      makeRun("ses_coord_count", "run_count", [makeOrder("C1")]),
+    ])
+
+    const { harness, tool } = await setup(storage, missions)
+    const result = await output(tool, harness)
+
+    expect(result.missions[0].openDecisions).toHaveLength(2)
+    expect(result.missions[0].decisionsTotal).toBe(12)
+    expect(result.missions[0].decisionsTruncated).toBe(true)
+    expect(result.summary.openDecisions).toBe(12)
+    expect(result.summary.standaloneDecisions).toBe(12)
+    expect(result.summary.needsYou).toBe(12)
+    expect(result.summary.decisionsTruncated).toBe(true)
+    expect(result.summary.partial).toBe(true)
+  })
+
+  test("shares one global run budget across legacy runs and every mission", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    const missionCount = STATUS_MISSION_LIMIT
+    for (let index = 0; index < missionCount; index += 1) {
+      const coordinator = `ses_coord_${index}`
+      missions.entries.push(
+        mission(`mission_${index}`, coordinator, {
+          state: index === missionCount - 1 ? "stalled" : "running",
+          goal: `mission goal ${index}`,
+          updatedAt: 100 + index,
+        }),
+      )
+      seed(
+        storage,
+        coordinator,
+        Array.from({ length: 5 }, (_, runIndex) =>
+          makeRun(coordinator, `run_${index}_${runIndex}`, [
+            makeOrder(`W${runIndex}`, { stage: "running" }),
+          ], { updatedAt: runIndex + 1 }),
+        ),
+      )
+    }
+    seed(storage, "ses_root", [
+      makeRun("ses_root", "run_legacy", [makeOrder("L1", { stage: "queued" })]),
+    ])
+
+    const { harness, tool } = await setup(storage, missions)
+    storage.resetCalls()
+    const result = await output(tool, harness)
+
+    const bodyReads = storage.gets.filter((key) => key.startsWith("orca/run/")).length
+    expect(bodyReads).toBeLessThanOrEqual(STATUS_RUN_LIMIT)
+    expect(result.missions).toHaveLength(missionCount)
+    for (const view of result.missions) {
+      expect(typeof view.state).toBe("string")
+      expect(view.goal).toStartWith("mission goal ")
+      expect(view.coordinatorSessionID).toStartWith("ses_coord_")
+    }
+    // The lowest-priority root gets no run budget, but it is still shown with
+    // its state, goal and coordinator, and the omission is flagged.
+    const skipped = result.missions.find((view: any) => view.id === `mission_${missionCount - 1}`)
+    expect(skipped.runs).toEqual([])
+    expect(skipped.runsTruncated).toBe(true)
+    expect(skipped.partial).toBe(true)
+    // The summary aggregates every run that was actually shown, not just the
+    // legacy main-rooted runs.
+    expect(result.summary.runsShown).toBe(
+      result.runs.length + result.missions.reduce((sum: number, view: any) => sum + view.runs.length, 0),
+    )
+    expect(result.summary.runsShown).toBeGreaterThan(result.runs.length)
+    expect(result.summary.running).toBeGreaterThan(0)
+    expect(result.summary.partial).toBe(true)
+    expect(result.bounds.maxRuns).toBe(STATUS_RUN_LIMIT)
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+  })
+})
+
+describe("orca_status through the real MissionStore", () => {
+  test("main and coordinator reads never write storage", async () => {
+    const storage = new MemoryStorage()
+    const missionStore = new MissionStore(storage)
+    const created = await missionStore.create({
+      mainSessionID: "ses_root",
+      coordinatorSessionID: "ses_coord_real",
+      goal: "real store mission",
+      brief: "do the work",
+    })
+    seed(storage, "ses_coord_real", [
+      makeRun("ses_coord_real", "run_real", [makeOrder("R1", { stage: "running" })]),
+    ])
+    const { harness, tool } = await setup(storage, missionStore)
+
+    storage.resetCalls()
+    const mainResult = await output(tool, harness, "orca")
+    expect(mainResult.missions.map((view: any) => view.id)).toEqual([created.id])
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+
+    storage.resetCalls()
+    const coordinatorResult = await output(tool, harness, "orca-coordinator", "ses_coord_real")
+    expect(coordinatorResult.runs.map((run: any) => run.id)).toEqual(["run_real"])
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
+  })
+
+  test("a miss on the read path is still read-only", async () => {
+    const storage = new MemoryStorage()
+    const missionStore = new MissionStore(storage)
+    await missionStore.create({
+      mainSessionID: "ses_root",
+      coordinatorSessionID: "ses_coord_miss",
+      goal: "mission found by scan",
+      brief: "do the work",
+    })
+    // Simulate an interrupted create: the record and main index exist, the
+    // coordinator index does not. Reading status must recover the binding
+    // without repairing or rewriting any index.
+    storage.values.delete(`orca/mission/coord/ses_coord_miss`)
+    seed(storage, "ses_coord_miss", [
+      makeRun("ses_coord_miss", "run_miss", [makeOrder("M1")]),
+    ])
+    const { harness, tool } = await setup(storage, missionStore)
+
+    storage.resetCalls()
+    const result = await output(tool, harness, "orca-coordinator", "ses_coord_miss")
+    expect(result.rootSessionID).toBe("ses_coord_miss")
+    expect(result.runs.map((run: any) => run.id)).toEqual(["run_miss"])
+    expect(storage.sets).toEqual([])
+    expect(storage.removes).toEqual([])
   })
 })
 
@@ -1099,7 +1482,7 @@ describe("orca_status representative before/after comparison", () => {
       beforeCalls: { gets: 7, writes: 1, total: 8 },
       afterCalls: { gets: 7, writes: 0, total: 7 },
       beforeBytes: 1_551,
-      afterBytes: 2_777,
+      afterBytes: 2_926,
     })
     expect(JSON.stringify(after)).not.toContain("SECRET")
   })

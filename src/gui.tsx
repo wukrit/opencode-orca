@@ -1,3 +1,4 @@
+// Disabled: the ./gui-experimental export was removed. Re-enable by restoring that export in package.json and running bun run build:gui.
 import { MenuItem, Panel, Plugin, Style, type PanelTab } from "@opencode/plugin/gui"
 import { RunPanel } from "./gui/panel.tsx"
 import panelCSS from "./gui/panel.css?inline"
