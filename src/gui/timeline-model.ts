@@ -69,8 +69,8 @@ export interface TimelineWait {
   endAt: number
   startY: number
   endY: number
-  /** A free row between event labels, so the caption never covers an event. */
-  labelY: number
+  /** A free row between event labels, when a full caption line fits. */
+  labelY?: number
   durationMs: number
   kind: "waiting" | "waiting-on-workers"
   inferred: true
@@ -116,6 +116,188 @@ export interface BuildTimelineOptions {
 export const MAX_WORKER_COLUMNS = 3
 /** Shorter silences still read as a wait; this version never claims precision. */
 export const DEFAULT_WAIT_THRESHOLD_MS = 15_000
+
+/**
+ * Rail geometry. The timeline must stay readable in the 260px sidebar and use
+ * the extra width of a wide panel, so every number is derived from the measured
+ * width and pinned here instead of being scattered through the stylesheet.
+ */
+export interface TimelineLayout {
+  /** Measured timeline width in CSS pixels. */
+  width: number
+  /** Distance between two rail centres. */
+  lanePitch: number
+  /** Per-lane thickness: main and coordinator also differ in form, not only colour. */
+  railWidths: Readonly<Record<TimelineLane, number>>
+  /** Rail centre x positions, left to right. */
+  mainX: number
+  coordinatorX: number
+  workersX: number
+  /** Event node diameter. */
+  nodeSize: number
+  /** The main session's wake node, slightly smaller at the 20px pitch floor. */
+  wakeNodeSize: number
+  /** One worker bar's width and the gap to its parallel neighbour. */
+  barWidth: number
+  barGap: number
+  barStep: number
+  /** Visible worker columns, including the '+N' overflow column. */
+  workerColumns: number
+  /** The workers track that the bars sit in. */
+  workerLaneWidth: number
+  workerLaneLeft: number
+  workerLaneRight: number
+  /** First x where an event label may start. */
+  labelLeft: number
+}
+
+export const LANE_PITCH_FLOOR = 20
+export const LANE_PITCH_CAP = 34
+/** Share of the measured width a lane pitch takes before it is clamped. */
+export const LANE_PITCH_RATIO = 0.07
+export const MAIN_RAIL_WIDTH = 2
+export const COORDINATOR_RAIL_WIDTH = 3
+export const WORKER_RAIL_WIDTH = 2
+export const NODE_SIZE_MIN = 14
+export const NODE_SIZE_MAX = 16
+export const WAKE_NODE_SIZE = 6
+export const BAR_WIDTH_MIN = 10
+export const BAR_WIDTH_MAX = 12
+export const BAR_GAP_MIN = 3
+export const BAR_GAP_MAX = 4
+/** Breathing room between the bars and the edges of the workers track. */
+export const WORKER_TRACK_PADDING = 3
+/** The label gutter may never take more than this share of the panel. */
+export const GUTTER_MAX_FRACTION = 0.45
+/** A caption needs a full line of clear space between two event-label rows. */
+export const WAIT_LABEL_MIN_GAP = 32
+const LABEL_GAP = 8
+
+function clampNumber(min: number, value: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
+
+/** Lane pitch: a 20px floor in the sidebar, a 34px cap on a wide panel. */
+export function lanePitch(width: number): number {
+  const usable = Number.isFinite(width) && width > 0 ? width : 260
+  return clampNumber(LANE_PITCH_FLOOR, usable * LANE_PITCH_RATIO, LANE_PITCH_CAP)
+}
+
+export function laneRailX(layout: TimelineLayout, lane: TimelineLane): number {
+  if (lane === "main") return layout.mainX
+  if (lane === "coordinator") return layout.coordinatorX
+  return layout.workersX
+}
+
+/** Geometry for the coordinator-to-main wake-up connector, in rail space. */
+export interface WakeupConnector {
+  lineLeft: number
+  lineWidth: number
+  /** The arrowhead box, pointing left at the main node. */
+  arrowLeft: number
+  arrowWidth: number
+}
+
+/**
+ * Run the wake-up connector between the two node edges, not their centres. At
+ * the 20px floor the main wake marker shrinks so the shaft stays readable, the
+ * arrow tip keeps a 1px gap from the marker, and the arrowhead stays outside
+ * both node boxes.
+ */
+export function wakeupConnector(layout: TimelineLayout): WakeupConnector {
+  const coordinatorNodeLeft = layout.coordinatorX - layout.nodeSize / 2
+  const mainNodeRight = layout.mainX + layout.wakeNodeSize / 2
+  const gap = Math.max(0, coordinatorNodeLeft - mainNodeRight)
+  const arrowLeft = mainNodeRight + Math.min(1, gap)
+  const available = Math.max(0, gap - (arrowLeft - mainNodeRight))
+  const arrowWidth = Math.min(available, Math.min(8, Math.max(6, available - 3)))
+  const lineLeft = arrowLeft + arrowWidth
+  return {
+    lineLeft,
+    lineWidth: Math.max(0, coordinatorNodeLeft - lineLeft),
+    arrowLeft,
+    arrowWidth,
+  }
+}
+
+/** Width reserved for the '+N' badge, from its digit count. */
+export function overflowBadgeWidth(count: number): number {
+  const digits = String(Math.max(0, Math.floor(count))).length
+  return 10 + digits * 7
+}
+
+/**
+ * Centre the '+N' badge over the overflow sub-column, but pull it left if
+ * needed so its right edge keeps at least 6px clear of the label gutter.
+ */
+export function overflowBadgeLeft(layout: TimelineLayout, count: number): number {
+  const center = workerBarLeft(layout, layout.workerColumns - 1) + layout.barWidth / 2
+  const half = overflowBadgeWidth(count) / 2
+  return Math.max(0, Math.min(center, layout.labelLeft - 6 - half))
+}
+
+/** The left edge of one worker bar: the first sub-column is centred on the rail. */
+export function workerBarLeft(layout: TimelineLayout, column: number): number {
+  const clamped = clampNumber(0, Math.floor(column), layout.workerColumns - 1)
+  return layout.workersX - layout.barWidth / 2 + clamped * layout.barStep
+}
+
+/**
+ * Derive every horizontal rail number from the measured width. `columns` is
+ * `TimelineModel.columns` (visible columns plus overflow); the overflow column
+ * is the only extra column ever drawn. Worker sub-columns grow to the right of
+ * the workers rail so a parallel wave can never cover the coordinator rail.
+ */
+export function timelineLayout(
+  width: number,
+  columns = 0,
+  cap = MAX_WORKER_COLUMNS,
+): TimelineLayout {
+  const usable = Number.isFinite(width) && width > 0 ? width : 260
+  const pitch = lanePitch(usable)
+  const nodeSize = clampNumber(NODE_SIZE_MIN, pitch * 0.5, NODE_SIZE_MAX)
+  const railWidths = {
+    main: MAIN_RAIL_WIDTH,
+    coordinator: COORDINATOR_RAIL_WIDTH,
+    workers: WORKER_RAIL_WIDTH,
+  } as const
+  const mainX = nodeSize / 2 + 1
+  const coordinatorX = mainX + pitch
+  const workersX = mainX + pitch * 2
+  const barWidth = clampNumber(BAR_WIDTH_MIN, pitch * 0.36, BAR_WIDTH_MAX)
+  const barGap = barWidth >= BAR_WIDTH_MAX ? BAR_GAP_MAX : BAR_GAP_MIN
+  const barStep = barWidth + barGap
+  const visibleCap = Math.max(1, Math.floor(cap))
+  const workerColumns = clampNumber(1, Math.floor(columns) || 1, visibleCap + 1)
+  const contentWidth = workerColumns * barStep - barGap
+  const workerLaneWidth = contentWidth + WORKER_TRACK_PADDING * 2
+  const workerLaneLeft = workersX - barWidth / 2 - WORKER_TRACK_PADDING
+  const workerLaneRight = workerLaneLeft + workerLaneWidth
+  const labelLeft = workerLaneRight + LABEL_GAP
+  return {
+    width: usable,
+    lanePitch: pitch,
+    railWidths,
+    mainX,
+    coordinatorX,
+    workersX,
+    nodeSize,
+    wakeNodeSize: pitch < 26 ? WAKE_NODE_SIZE : nodeSize,
+    barWidth,
+    barGap,
+    barStep,
+    workerColumns,
+    workerLaneWidth,
+    workerLaneLeft,
+    workerLaneRight,
+    labelLeft,
+  }
+}
+
+/** Share of the panel consumed by the rails and their label gutter. */
+export function gutterFraction(layout: TimelineLayout): number {
+  return layout.labelLeft / layout.width
+}
 
 /**
  * Time is compressed by clamping each gap between consecutive points. A long
@@ -632,11 +814,11 @@ export function buildTimeline(
       .filter((y, index, all) => all.indexOf(y) === index)
       .sort((left, right) => left - right)
     const preferred = (startY + endY) / 2
-    let labelY = preferred
+    let labelY: number | undefined
     let best = Number.POSITIVE_INFINITY
     for (let slot = 1; slot < occupied.length; slot += 1) {
       const gap = occupied[slot]! - occupied[slot - 1]!
-      if (gap < 18) continue
+      if (gap < WAIT_LABEL_MIN_GAP) continue
       const candidate = (occupied[slot]! + occupied[slot - 1]!) / 2
       const distance = Math.abs(candidate - preferred)
       if (distance < best) {
@@ -649,7 +831,7 @@ export function buildTimeline(
       endAt: event.at,
       startY,
       endY,
-      labelY,
+      ...(labelY !== undefined ? { labelY } : {}),
       durationMs,
       kind: workerRunning ? "waiting-on-workers" : "waiting",
       inferred: true,

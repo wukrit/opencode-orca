@@ -6,18 +6,29 @@ import type {
   TimelineUsage,
 } from "../src/gui/contract.ts"
 import {
+  GUTTER_MAX_FRACTION,
+  LANE_PITCH_CAP,
+  LANE_PITCH_FLOOR,
   MAX_WORKER_COLUMNS,
   agentRole,
   buildTimeScale,
   buildTimeline,
   canOpenWorker,
   dispatchRoles,
+  gutterFraction,
   isActiveMission,
   isWakeup,
   laneHeaders,
+  lanePitch,
+  laneRailX,
+  overflowBadgeLeft,
+  overflowBadgeWidth,
   packWorkerColumns,
   pickMission,
   pickPinnedMission,
+  timelineLayout,
+  wakeupConnector,
+  workerBarLeft,
 } from "../src/gui/timeline-model.ts"
 
 function order(id: string, stage: TimelineOrder["stage"], extra: Partial<TimelineOrder> = {}): TimelineOrder {
@@ -159,6 +170,112 @@ describe("worker column packing", () => {
   })
 })
 
+describe("timeline rails", () => {
+  test("lane pitch has a 20px sidebar floor and a 34px wide-panel cap", () => {
+    expect(lanePitch(260)).toBe(LANE_PITCH_FLOOR)
+    expect(lanePitch(320)).toBeCloseTo(22.4, 5)
+    expect(lanePitch(640)).toBe(LANE_PITCH_CAP)
+    expect(lanePitch(Number.NaN)).toBe(LANE_PITCH_FLOOR)
+    expect(LANE_PITCH_FLOOR).toBe(20)
+    expect(LANE_PITCH_CAP).toBe(34)
+  })
+
+  test("rails are separated by the pitch and nodes and bars are readable", () => {
+    for (const width of [260, 320, 640]) {
+      const layout = timelineLayout(width, 3)
+      expect(layout.coordinatorX - layout.mainX).toBeCloseTo(layout.lanePitch, 5)
+      expect(layout.workersX - layout.coordinatorX).toBeCloseTo(layout.lanePitch, 5)
+      expect(laneRailX(layout, "main")).toBe(layout.mainX)
+      expect(laneRailX(layout, "coordinator")).toBe(layout.coordinatorX)
+      expect(laneRailX(layout, "workers")).toBe(layout.workersX)
+      expect(layout.railWidths.main).toBe(2)
+      expect(layout.railWidths.coordinator).toBe(3)
+      expect(layout.railWidths.workers).toBeLessThanOrEqual(3)
+      expect(layout.nodeSize).toBeGreaterThanOrEqual(14)
+      expect(layout.nodeSize).toBeLessThanOrEqual(16)
+      expect(layout.wakeNodeSize).toBeLessThanOrEqual(layout.nodeSize)
+      expect(layout.barWidth).toBeGreaterThanOrEqual(10)
+      expect(layout.barWidth).toBeLessThanOrEqual(12)
+      expect(layout.barStep - layout.barWidth).toBeGreaterThanOrEqual(3)
+    }
+    expect(timelineLayout(640, 3).lanePitch).toBeGreaterThanOrEqual(28)
+    expect(timelineLayout(260, 3).lanePitch).toBeGreaterThanOrEqual(20)
+  })
+
+  test("the wake-up arrowhead fits between both node boxes at every width", () => {
+    for (const width of [260, 320, 640]) {
+      const layout = timelineLayout(width, 1)
+      const connector = wakeupConnector(layout)
+      const mainNode = {
+        left: layout.mainX - layout.wakeNodeSize / 2,
+        right: layout.mainX + layout.wakeNodeSize / 2,
+      }
+      const coordinatorNode = {
+        left: layout.coordinatorX - layout.nodeSize / 2,
+        right: layout.coordinatorX + layout.nodeSize / 2,
+      }
+      expect(connector.arrowWidth).toBeGreaterThanOrEqual(6)
+      expect(connector.arrowWidth).toBeLessThanOrEqual(8)
+      expect(connector.arrowLeft).toBeCloseTo(mainNode.right + 1, 5)
+      expect(connector.arrowLeft + connector.arrowWidth).toBeLessThanOrEqual(
+        coordinatorNode.left + 0.001,
+      )
+      expect(connector.lineWidth).toBeGreaterThanOrEqual(3)
+      expect(connector.lineLeft + connector.lineWidth).toBeLessThanOrEqual(
+        coordinatorNode.left + 0.001,
+      )
+    }
+  })
+
+  test("the '+N' badge stays clear of the label gutter", () => {
+    for (const width of [260, 320, 640]) {
+      const layout = timelineLayout(width, 4)
+      for (const count of [1, 12, 99]) {
+        const left = overflowBadgeLeft(layout, count)
+        const right = left + overflowBadgeWidth(count) / 2
+        expect(right).toBeLessThanOrEqual(layout.labelLeft - 6 + 0.001)
+        expect(left).toBeGreaterThan(0)
+      }
+    }
+  })
+
+  test("a single bar is centred and parallel sub-columns never overlap", () => {
+    for (const width of [260, 320, 640]) {
+      const single = timelineLayout(width, 1)
+      expect(workerBarLeft(single, 0) + single.barWidth / 2).toBeCloseTo(single.workersX, 5)
+
+      const three = timelineLayout(width, 3)
+      const bars = [0, 1, 2].map((column) => ({
+        left: workerBarLeft(three, column),
+        right: workerBarLeft(three, column) + three.barWidth,
+      }))
+      expect(bars[0]!.right).toBeLessThan(bars[1]!.left)
+      expect(bars[1]!.right).toBeLessThan(bars[2]!.left)
+      expect(bars[0]!.left).toBeGreaterThan(three.coordinatorX)
+      expect(three.workerLaneLeft).toBeGreaterThan(three.coordinatorX)
+      expect(bars[2]!.right).toBeLessThanOrEqual(three.workerLaneRight)
+      expect(three.workerLaneWidth).toBeGreaterThan(single.workerLaneWidth)
+      expect(three.workerColumns).toBe(3)
+    }
+  })
+
+  test("the workers lane widens only to the cap plus the '+N' column", () => {
+    const overflow = timelineLayout(260, 4)
+    expect(overflow.workerColumns).toBe(MAX_WORKER_COLUMNS + 1)
+    const tooMany = timelineLayout(260, 12)
+    expect(tooMany.workerColumns).toBe(MAX_WORKER_COLUMNS + 1)
+    expect(tooMany.workerLaneWidth).toBe(overflow.workerLaneWidth)
+  })
+
+  test("the rail plus label gutter stays a modest share of the panel", () => {
+    for (const width of [260, 320, 640]) {
+      const layout = timelineLayout(width, 4)
+      expect(layout.labelLeft).toBeGreaterThan(layout.workerLaneRight)
+      expect(gutterFraction(layout)).toBeLessThanOrEqual(GUTTER_MAX_FRACTION)
+    }
+  })
+})
+
 describe("roles and lane headers", () => {
   test("names the agent role and calls differing roles mixed", () => {
     expect(agentRole("orca-builder")).toBe("builder")
@@ -292,8 +409,8 @@ describe("buildTimeline", () => {
     expect(idle.waits[0]!.kind).toBe("waiting")
     expect(idle.waits[0]!.durationMs).toBe(120_000)
     expect(idle.waits[0]!.endY).toBeGreaterThan(idle.waits[0]!.startY)
-    expect(idle.waits[0]!.labelY).toBeGreaterThanOrEqual(idle.waits[0]!.startY)
-    expect(idle.waits[0]!.labelY).toBeLessThanOrEqual(idle.waits[0]!.endY)
+    expect(idle.waits[0]!.labelY!).toBeGreaterThanOrEqual(idle.waits[0]!.startY)
+    expect(idle.waits[0]!.labelY!).toBeLessThanOrEqual(idle.waits[0]!.endY)
 
     const onWorkers = buildTimeline(
       mission({
@@ -308,10 +425,39 @@ describe("buildTimeline", () => {
     )
     expect(onWorkers.waits.some((wait) => wait.kind === "waiting-on-workers")).toBe(true)
     for (const wait of onWorkers.waits) {
+      if (wait.labelY === undefined) continue
       for (const event of onWorkers.events) {
-        expect(Math.abs(event.y - wait.labelY)).toBeGreaterThanOrEqual(7)
+        // 14px event labels and 13px captions need a full line of clearance.
+        expect(Math.abs(event.y - wait.labelY)).toBeGreaterThanOrEqual(16)
       }
     }
+
+    // A real wait can still be too short to fit a caption line: keep the
+    // inference and screen-reader text, omit only the visual caption.
+    const tight = buildTimeline(
+      mission({
+        decisions: [{ id: "dec_1", question: "Ship it?", askedAt: 20_000, status: "open" }],
+      }),
+      { now: 30_000 },
+    )
+    const tightWait = tight.waits.find((wait) => wait.durationMs === 20_000)
+    expect(tightWait).toBeDefined()
+    expect(tightWait!.labelY).toBeUndefined()
+
+    // A done-style gap of about 64px and minutes of wall time has plenty of
+    // room, so its caption must survive the clearance rule.
+    const roomy = buildTimeline(
+      mission({
+        decisions: [
+          { id: "dec_1", question: "Ship it?", askedAt: 3 * 60_000, status: "open" },
+        ],
+      }),
+      { now: 4 * 60_000 },
+    )
+    const roomyWait = roomy.waits.find((wait) => wait.durationMs === 3 * 60_000)
+    expect(roomyWait).toBeDefined()
+    expect(roomyWait!.labelY).toBeDefined()
+    expect(roomyWait!.endY - roomyWait!.startY).toBeGreaterThanOrEqual(32)
   })
 
   test("equal timestamps get distinct rows allocated in the scale", () => {

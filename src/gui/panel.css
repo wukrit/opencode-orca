@@ -17,6 +17,8 @@
   --orca-warning-fg: var(--v2-state-fg-warning, #8e7231);
   --orca-danger-fg: var(--v2-state-fg-danger, #b82d35);
   --orca-info-fg: var(--v2-state-fg-info, #2c47c8);
+  --orca-link: color-mix(in srgb, var(--orca-text) 42%, transparent);
+  --orca-run-background: var(--v2-surface-surface-base, Canvas);
 
   box-sizing: border-box;
   display: flex;
@@ -262,24 +264,26 @@
   margin-inline-start: auto;
 }
 
-/* ── Lane legend ──────────────────────────────────────────────────── */
+/* ── Lane headers ─────────────────────────────────────────────────── */
 
-.orca-lanes {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  min-width: 0;
-  margin-top: 2px;
-}
-
-.orca-lane {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+.orca-lane-heads {
+  position: relative;
   width: 100%;
   min-width: 0;
+  margin-top: 4px;
+  margin-bottom: 1px;
+}
+
+.orca-lane-head {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  min-height: 22px;
+  min-width: 0;
   margin: 0;
-  padding: 1px 2px 1px 0;
+  padding: 0 3px 0 0;
   border: 0;
   border-radius: var(--radius-sm, 4px);
   background: transparent;
@@ -288,6 +292,7 @@
   font-size: 10.5px;
   line-height: 15px;
   text-align: start;
+  white-space: nowrap;
 }
 
 .orca-lane-button {
@@ -302,26 +307,31 @@
 
 .orca-lane-swatch {
   flex: 0 0 auto;
-  width: 5px;
-  height: 5px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
-  background: var(--orca-border-strong);
-}
-
-.orca-lane[data-lane="main"] .orca-lane-swatch {
-  border-radius: 1px;
-  background: var(--orca-muted);
-}
-
-.orca-lane[data-lane="coordinator"] .orca-lane-swatch {
   background: var(--orca-text);
 }
 
-.orca-lane[data-lane="workers"] .orca-lane-swatch {
-  width: 4px;
-  height: 8px;
-  border-radius: 1px;
-  background: var(--orca-info-fg);
+.orca-lane-head[data-lane="main"] .orca-lane-swatch {
+  border-radius: 2px;
+  background: var(--orca-muted);
+}
+
+.orca-lane-head[data-lane="coordinator"] .orca-lane-swatch {
+  background: var(--orca-text);
+}
+
+.orca-lane-head[data-lane="workers"] .orca-lane-swatch {
+  border-radius: 2px;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--orca-info-fg) 0,
+    var(--orca-info-fg) 2px,
+    transparent 2px,
+    transparent 3px
+  );
+  box-shadow: inset 0 0 0 1px var(--orca-info-fg);
 }
 
 .orca-lane-role {
@@ -333,8 +343,39 @@
 .orca-lane-model {
   min-width: 0;
   overflow: hidden;
+  color: var(--orca-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.orca-lane-model::before {
+  content: "·";
+  margin: 0 4px;
+  color: var(--orca-faint);
+}
+
+.orca-lane-leader {
+  position: absolute;
+  top: 18px;
+  left: 5px;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 1px;
+  background: var(--orca-border-strong);
+}
+
+.orca-lane-head[data-lane="main"] .orca-lane-leader {
+  background: var(--orca-muted);
+  opacity: 0.6;
+}
+
+.orca-lane-head[data-lane="coordinator"] .orca-lane-leader {
+  background: var(--orca-text);
+}
+
+.orca-lane-head[data-lane="workers"] .orca-lane-leader {
+  background: var(--orca-info-fg);
+  opacity: 0.55;
 }
 
 /* ── Rails and events ─────────────────────────────────────────────── */
@@ -343,37 +384,50 @@
   position: relative;
   width: 100%;
   min-width: 0;
-  margin-top: 4px;
+  margin-top: 2px;
   overflow: hidden;
+}
+
+.orca-workers-track {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 0;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--orca-muted) 8%, transparent);
+  box-shadow: inset 0 0 0 1px var(--orca-border-muted);
+  pointer-events: none;
 }
 
 .orca-rail {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 1px;
-  background: var(--orca-border-muted);
+  z-index: 0;
+  border-radius: 2px;
+  pointer-events: none;
 }
 
 .orca-rail[data-lane="main"] {
-  left: 5px;
+  background: var(--orca-muted);
+  opacity: 0.75;
 }
 
 .orca-rail[data-lane="coordinator"] {
-  left: 17px;
+  background: var(--orca-text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--orca-text) 16%, transparent);
 }
 
 .orca-rail[data-lane="workers"] {
-  left: 25px;
+  background: var(--orca-info-fg);
+  opacity: 0.65;
 }
 
 .orca-rail-hit {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 12px;
   z-index: 1;
-  width: 11px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -386,48 +440,89 @@
 
 .orca-wait {
   position: absolute;
-  left: 17px;
-  width: 1px;
-  border-left: 1px dashed var(--orca-border-strong);
-  opacity: 0.65;
+  z-index: 1;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--orca-text) 50%, var(--orca-run-background));
 }
 
 .orca-wait-label {
   position: absolute;
-  z-index: 1;
+  z-index: 2;
   padding: 0 3px;
   transform: translateY(-50%);
+  overflow: hidden;
   border-radius: 3px;
-  background: var(--orca-run-background, var(--v2-surface-surface-base, transparent));
+  background: var(--orca-run-background, Canvas);
   color: var(--orca-muted);
   font-size: 10.5px;
   font-style: italic;
   line-height: 13px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .orca-wakeup {
   position: absolute;
   top: 0;
-  left: 5px;
-  z-index: 5;
-  width: 12px;
+  z-index: 7;
   height: 2px;
   transform: translateY(-50%);
   background: var(--orca-accent);
+  pointer-events: none;
+}
+
+.orca-wakeup-arrow {
+  position: absolute;
+  top: 0;
+  z-index: 8;
+  width: 0;
+  height: 0;
+  transform: translateY(-50%);
+  border-top: 4px solid transparent;
+  border-right: 6px solid var(--orca-accent);
+  border-bottom: 4px solid transparent;
+  pointer-events: none;
+}
+
+.orca-link {
+  position: absolute;
+  top: 0;
+  z-index: 3;
+  height: 1.5px;
+  transform: translateY(-50%);
+  background: var(--orca-link);
+  pointer-events: none;
+}
+
+.orca-link::after {
+  position: absolute;
+  top: -4px;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  content: "";
+}
+
+.orca-link[data-dir="right"]::after {
+  right: 0;
+  border-left: 5px solid var(--orca-link);
+}
+
+.orca-link[data-dir="left"]::after {
+  left: 0;
+  border-right: 5px solid var(--orca-link);
 }
 
 .orca-main-node {
   position: absolute;
   top: 0;
-  left: 0;
   z-index: 6;
-  width: 11px;
-  height: 11px;
   transform: translateY(-50%);
   border: 2px solid var(--orca-accent);
-  border-radius: 2px;
-  background: var(--orca-run-background, var(--v2-surface-surface-base, transparent));
+  border-radius: 3px;
+  background: var(--orca-run-background, Canvas);
+  pointer-events: none;
 }
 
 .orca-node {
@@ -436,34 +531,25 @@
   z-index: 3;
   display: grid;
   place-items: center;
-  width: 11px;
-  height: 11px;
   transform: translateY(-50%);
-  border: 1px solid var(--orca-border-strong);
+  border: 2px solid var(--orca-border-strong);
   border-radius: 50%;
-  background: var(--orca-run-background, var(--v2-surface-surface-base, transparent));
+  background: var(--orca-run-background, Canvas);
   color: var(--orca-muted);
-  font-size: 8px;
+  font-size: 9px;
   font-weight: 600;
   line-height: 1;
+  pointer-events: none;
 }
 
 .orca-node[data-lane="main"] {
-  left: 0;
   border-radius: 2px;
   border-color: var(--orca-muted);
 }
 
-.orca-node[data-lane="coordinator"] {
-  left: 12px;
-}
-
 .orca-node[data-lane="workers"] {
-  left: 20px;
   z-index: 4;
-  width: 10px;
-  height: 10px;
-  border-radius: 1px;
+  border-radius: 2px;
 }
 
 .orca-node[data-tone="progress"],
@@ -541,7 +627,6 @@
 .orca-bar {
   position: absolute;
   z-index: 2;
-  width: 7px;
   min-height: 3px;
   margin: 0;
   padding: 0;
@@ -655,6 +740,18 @@
   box-shadow: inset 0 0 0 1px var(--orca-warning-fg);
 }
 
+/* A stale or failed worker's tone wins over its recorded stage fill. */
+.orca-bar[data-tone="attention"] {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--orca-danger-fg) 0,
+    var(--orca-danger-fg) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  box-shadow: inset 0 0 0 1px var(--orca-danger-fg);
+}
+
 .orca-bar[data-overflow="true"] {
   opacity: 0.5;
 }
@@ -662,14 +759,16 @@
 .orca-overflow {
   position: absolute;
   z-index: 4;
-  padding: 0 4px;
+  padding: 0 3px;
+  transform: translateX(-50%);
   border: 1px solid var(--orca-border-strong);
   border-radius: 3px;
-  background: var(--orca-run-background, var(--v2-surface-surface-base, transparent));
+  background: var(--orca-run-background, Canvas);
   color: var(--orca-muted);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   line-height: 16px;
+  text-align: center;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -689,7 +788,6 @@
 .orca-now-dot {
   position: absolute;
   top: -3px;
-  left: 19px;
   width: 5px;
   height: 5px;
   border-radius: 50%;

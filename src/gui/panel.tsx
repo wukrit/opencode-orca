@@ -1,4 +1,13 @@
-import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import {
+  For,
+  Index,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  type JSX,
+} from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import type { MissionTimeline } from "./contract.ts"
 import { createRunController, type RunClient } from "./controller.ts"
@@ -13,8 +22,14 @@ import {
   EVENT_ROW_GAP,
   buildTimeline,
   canOpenWorker,
+  laneRailX,
+  overflowBadgeLeft,
+  overflowBadgeWidth,
   pickMission,
   pickPinnedMission,
+  timelineLayout,
+  wakeupConnector,
+  workerBarLeft,
   type LaneHeader,
   type TimelineEvent,
   type TimelineWait,
@@ -146,9 +161,6 @@ function verdictLabel(verdict: string | undefined, plugin: PanelPlugin): string 
   }
 }
 
-const BAR_X = 25
-const BAR_STEP = 8
-
 function eventMark(event: TimelineEvent): string {
   switch (event.kind) {
     case "delegated":
@@ -223,11 +235,55 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     const nowY = liveNowY()
     return Math.max(current.timeline.height, nowY === undefined ? 0 : nowY + 18)
   })
-  const labelLeft = createMemo(() => {
+  // The rail gutter is derived from the real panel width: a 20px pitch floor in
+  // the sidebar and a 34px cap that uses the room of a wide panel.
+  const [measuredWidth, setMeasuredWidth] = createSignal(0)
+  let timelineObserver: ResizeObserver | undefined
+  // A ref callback observes the timeline whenever it mounts, not only on the
+  // first render: the panel often mounts empty and receives missions later.
+  const observeTimeline = (element: HTMLDivElement | undefined) => {
+    timelineObserver?.disconnect()
+    timelineObserver = undefined
+    if (!element) return
+    const update = () => setMeasuredWidth(element.clientWidth)
+    update()
+    timelineObserver = new ResizeObserver(update)
+    timelineObserver.observe(element)
+  }
+  onCleanup(() => timelineObserver?.disconnect())
+  const layout = createMemo(() => {
     const current = context()
-    if (!current) return 0
-    return BAR_X + current.timeline.columns * BAR_STEP + 5
+    return timelineLayout(measuredWidth() || 260, current?.timeline.columns ?? 0)
   })
+  const labelLeft = createMemo(() => layout().labelLeft)
+  /** A returned event sits on the sub-column of its own bar, not always column 0. */
+  const eventNodeCenter = (event: TimelineEvent): number => {
+    if (event.lane !== "workers") return laneRailX(layout(), event.lane)
+    const bar = event.orderID ? context()?.orders.get(event.orderID) : undefined
+    return workerBarLeft(layout(), bar?.column ?? 0) + layout().barWidth / 2
+  }
+  const eventNodeLeft = (event: TimelineEvent) => eventNodeCenter(event) - layout().nodeSize / 2
+  const eventLink = (event: TimelineEvent): { left: number; width: number; dir: "left" | "right" } | undefined => {
+    const current = layout()
+    const coordinatorLeft = current.coordinatorX - current.nodeSize / 2
+    const coordinatorRight = current.coordinatorX + current.nodeSize / 2
+    switch (event.kind) {
+      case "delegated": {
+        const start = current.mainX + current.nodeSize / 2
+        return { left: start, width: Math.max(0, coordinatorLeft - start), dir: "right" }
+      }
+      case "dispatched": {
+        const target = workerBarLeft(current, 0)
+        return { left: coordinatorRight, width: Math.max(0, target - coordinatorRight), dir: "right" }
+      }
+      case "returned": {
+        const start = eventNodeCenter(event) - current.nodeSize / 2
+        return { left: coordinatorRight, width: Math.max(0, start - coordinatorRight), dir: "left" }
+      }
+      default:
+        return undefined
+    }
+  }
 
   const openWorker = (bar: TimelineWorkerBar) => {
     if (canOpenWorker(bar)) props.onOpenSession(bar.childSessionID!)
@@ -441,40 +497,6 @@ export function MissionPanelView(props: MissionPanelContentProps) {
               </div>
               <p class="orca-goal">{mission().goal}</p>
 
-              <div class="orca-lanes" role="group" aria-label={plugin().t("lanes.aria")}>
-                <For each={timeline().headers}>
-                  {(header) => {
-                    const modelText = laneModelText(header, plugin())
-                    const label = `${plugin().t(`lane.${header.role}`)} · ${modelText}`
-                    return (
-                      <Show
-                        when={header.lane === "coordinator"}
-                        fallback={
-                          <span class="orca-lane" data-lane={header.lane} title={label}>
-                            <span class="orca-lane-swatch" aria-hidden="true" />
-                            <span class="orca-lane-role">{plugin().t(`lane.${header.role}`)}</span>
-                            <span class="orca-lane-model"> · {modelText}</span>
-                          </span>
-                        }
-                      >
-                        <button
-                          type="button"
-                          class="orca-lane orca-lane-button"
-                          data-lane={header.lane}
-                          title={`${label}\n${plugin().t("openCoordinator")}`}
-                          aria-label={`${plugin().t("openCoordinator")} · ${label}`}
-                          onClick={() => props.onOpenSession(mission().coordinatorSessionID)}
-                        >
-                          <span class="orca-lane-swatch" aria-hidden="true" />
-                          <span class="orca-lane-role">{plugin().t(`lane.${header.role}`)}</span>
-                          <span class="orca-lane-model"> · {modelText}</span>
-                        </button>
-                      </Show>
-                    )
-                  }}
-                </For>
-              </div>
-
               <Show when={timeline().bars.length > 0}>
                 <details class="orca-workers">
                   <summary>
@@ -533,18 +555,122 @@ export function MissionPanelView(props: MissionPanelContentProps) {
               </Show>
 
               <div
+                class="orca-lane-heads"
+                role="group"
+                aria-label={plugin().t("lanes.aria")}
+                style={{ height: `${timeline().headers.length * 24 + 2}px` }}
+              >
+                <Index each={timeline().headers}>
+                  {(headerItem, index) => {
+                    const header = () => headerItem()
+                    const modelText = () => laneModelText(header(), plugin())
+                    const label = () => `${plugin().t(`lane.${header().role}`)} · ${modelText()}`
+                    const headStyle = () => {
+                      const current = layout()
+                      const x = laneRailX(current, header().lane)
+                      return {
+                        top: `${index * 24}px`,
+                        left: `${x - 5}px`,
+                        "max-width": `${Math.max(48, (measuredWidth() || 260) - x + 5 - 4)}px`,
+                      }
+                    }
+                    const content = () => (
+                      <>
+                        <span class="orca-lane-swatch" data-lane={header().lane} aria-hidden="true" />
+                        <span class="orca-lane-role">{plugin().t(`lane.${header().role}`)}</span>
+                        <span class="orca-lane-model">{modelText()}</span>
+                        <span
+                          class="orca-lane-leader"
+                          aria-hidden="true"
+                          style={{
+                            height: `${(timeline().headers.length - 1 - index) * 24 + 11}px`,
+                          }}
+                        />
+                      </>
+                    )
+                    return (
+                      <Show
+                        when={header().lane === "coordinator"}
+                        fallback={
+                          <span
+                            class="orca-lane-head"
+                            data-lane={header().lane}
+                            style={headStyle()}
+                            title={label()}
+                          >
+                            {content()}
+                          </span>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="orca-lane-head orca-lane-button"
+                          data-lane={header().lane}
+                          style={headStyle()}
+                          title={`${label()}\n${plugin().t("openCoordinator")}`}
+                          aria-label={`${plugin().t("openCoordinator")} · ${label()}`}
+                          onClick={() => props.onOpenSession(mission().coordinatorSessionID)}
+                        >
+                          {content()}
+                        </button>
+                      </Show>
+                    )
+                  }}
+                </Index>
+              </div>
+
+              <div
                 class="orca-timeline"
+                ref={(element) => {
+                  observeTimeline(element)
+                }}
                 style={{ height: `${timelineHeight()}px` }}
                 role="group"
                 aria-label={plugin().t("timeline.aria")}
               >
-                <span class="orca-rail" data-lane="main" aria-hidden="true" />
-                <span class="orca-rail" data-lane="coordinator" aria-hidden="true" />
-                <span class="orca-rail" data-lane="workers" aria-hidden="true" />
+                <span
+                  class="orca-workers-track"
+                  style={{
+                    left: `${layout().workerLaneLeft}px`,
+                    width: `${layout().workerLaneWidth}px`,
+                  }}
+                  aria-hidden="true"
+                />
+                <span
+                  class="orca-rail"
+                  data-lane="workers"
+                  style={{
+                    left: `${layout().workersX - layout().railWidths.workers / 2}px`,
+                    width: `${layout().railWidths.workers}px`,
+                  }}
+                  aria-hidden="true"
+                />
+                <span
+                  class="orca-rail"
+                  data-lane="main"
+                  style={{
+                    left: `${layout().mainX - layout().railWidths.main / 2}px`,
+                    width: `${layout().railWidths.main}px`,
+                  }}
+                  aria-hidden="true"
+                />
+                <span
+                  class="orca-rail"
+                  data-lane="coordinator"
+                  style={{
+                    left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
+                    width: `${layout().railWidths.coordinator}px`,
+                  }}
+                  aria-hidden="true"
+                />
                 <button
                   type="button"
                   class="orca-rail-hit"
                   tabIndex={-1}
+                  style={{
+                    left: `${layout().coordinatorX - 10}px`,
+                    width: "20px",
+                  }}
                   aria-label={`${plugin().t("openCoordinator")} · ${plugin().t("lane.coordinator")} · ${laneModelText(
                     timeline().headers.find((header) => header.lane === "coordinator")!,
                     plugin(),
@@ -560,16 +686,24 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                       style={{
                         top: `${wait.startY}px`,
                         height: `${Math.max(4, wait.endY - wait.startY)}px`,
+                        left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
+                        width: `${layout().railWidths.coordinator}px`,
                       }}
-                      title={plugin().t("waiting.hint")}
+                      title={`${waitLabel(wait, plugin())} · ${plugin().t("waiting.hint")}`}
                       aria-hidden="true"
                     >
-                      <span
-                        class="orca-wait-label"
-                        style={{ top: `${wait.labelY - wait.startY}px`, left: `${labelLeft() - 17}px` }}
-                      >
-                        {waitLabel(wait, plugin())}
-                      </span>
+                      <Show when={wait.labelY !== undefined}>
+                        <span
+                          class="orca-wait-label"
+                          style={{
+                            top: `${wait.labelY! - wait.startY}px`,
+                            left: `${labelLeft() - layout().coordinatorX + layout().railWidths.coordinator / 2 - 3}px`,
+                            "max-width": `${Math.max(48, (measuredWidth() || 260) - labelLeft() - 4)}px`,
+                          }}
+                        >
+                          {waitLabel(wait, plugin())}
+                        </span>
+                      </Show>
                     </span>
                   )}
                 </For>
@@ -578,16 +712,58 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                   <Index each={timeline().events}>
                     {(eventItem) => {
                       const event = () => eventItem()
+                      const link = () => eventLink(event())
+                      const wake = () => wakeupConnector(layout())
                       return (
                         <li class="orca-event-row" style={{ top: `${event().y}px` }}>
                           <Show when={event().wakeup}>
-                            <span class="orca-wakeup" aria-hidden="true" />
-                            <span class="orca-main-node" aria-hidden="true" />
+                            <span
+                              class="orca-wakeup"
+                              style={{
+                                left: `${wake().lineLeft}px`,
+                                width: `${wake().lineWidth}px`,
+                              }}
+                              aria-hidden="true"
+                            />
+                            <span
+                              class="orca-wakeup-arrow"
+                              style={{
+                                left: `${wake().arrowLeft}px`,
+                                "border-right-width": `${wake().arrowWidth}px`,
+                              }}
+                              aria-hidden="true"
+                            />
+                            <span
+                              class="orca-main-node"
+                              style={{
+                                left: `${layout().mainX - layout().wakeNodeSize / 2}px`,
+                                width: `${layout().wakeNodeSize}px`,
+                                height: `${layout().wakeNodeSize}px`,
+                              }}
+                              aria-hidden="true"
+                            />
+                          </Show>
+                          <Show when={link()}>
+                            <span
+                              class="orca-link"
+                              data-kind={event().kind}
+                              data-dir={link()!.dir}
+                              style={{
+                                left: `${link()!.left}px`,
+                                width: `${link()!.width}px`,
+                              }}
+                              aria-hidden="true"
+                            />
                           </Show>
                           <span
                             class="orca-node"
                             data-lane={event().lane}
                             data-tone={eventTone(event())}
+                            style={{
+                              left: `${eventNodeLeft(event())}px`,
+                              width: `${layout().nodeSize}px`,
+                              height: `${layout().nodeSize}px`,
+                            }}
                             aria-hidden="true"
                           >
                             {eventMark(event())}
@@ -629,7 +805,8 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                         style={{
                           top: `${bar().startY}px`,
                           height: `${Math.max(3, bar().endY - bar().startY)}px`,
-                          left: `${BAR_X + bar().column * BAR_STEP}px`,
+                          left: `${workerBarLeft(layout(), bar().column)}px`,
+                          width: `${layout().barWidth}px`,
                         }}
                         disabled={!canOpenWorker(bar())}
                         title={barTitle(bar())}
@@ -642,11 +819,14 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                 <Show when={timeline().overflowCount > 0}>
                   <span
                     class="orca-overflow"
+                    role="img"
+                    aria-label={plugin().plural("workers.overflowHint", timeline().overflowCount)}
+                    title={plugin().plural("workers.overflowHint", timeline().overflowCount)}
                     style={{
-                      top: `${(timeline().overflowY ?? 0) + 12}px`,
-                      left: `${labelLeft()}px`,
+                      top: `${Math.max(0, (timeline().overflowY ?? 0) - 20)}px`,
+                      left: `${overflowBadgeLeft(layout(), timeline().overflowCount)}px`,
+                      width: `${overflowBadgeWidth(timeline().overflowCount)}px`,
                     }}
-                    aria-hidden="true"
                   >
                     +{timeline().overflowCount}
                   </span>
@@ -654,7 +834,10 @@ export function MissionPanelView(props: MissionPanelContentProps) {
 
                 <Show when={liveNowY() !== undefined}>
                   <span class="orca-now" style={{ top: `${liveNowY()}px` }} aria-hidden="true">
-                    <span class="orca-now-dot" />
+                    <span
+                      class="orca-now-dot"
+                      style={{ left: `${layout().coordinatorX - 2.5}px` }}
+                    />
                     <span class="orca-now-label">{plugin().t("now")}</span>
                   </span>
                 </Show>
