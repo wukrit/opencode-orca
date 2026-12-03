@@ -57,6 +57,24 @@ describe("runSummaryText", () => {
     expect(text).toContain("Re-read the orca skill after compaction.")
   })
 
+  test("reports a reviewed report-only order as reviewed, not unverified", () => {
+    const reviewed = makeOrder("returned", "R1")
+    reviewed.agent = "orca-reviewer"
+    reviewed.verify = {
+      verdict: "reviewed",
+      reasons: [],
+      checks: [],
+      attributed: [],
+      unattributed: [],
+      at: 1,
+    }
+
+    const text = runSummaryText(makeRun({ orders: [reviewed] }))
+
+    expect(text).toContain("Orca run run_x: 1 order (1 reviewed)")
+    expect(text).not.toContain("unverified")
+  })
+
   test("uses the singular for one order and handles zero", () => {
     expect(runSummaryText(makeRun({ orders: [makeOrder("verified")] }))).toContain(
       "Orca run run_x: 1 order (1 verified earlier)",

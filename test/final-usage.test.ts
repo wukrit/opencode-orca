@@ -7,6 +7,7 @@ import {
   formatTokens,
   formatWorkerUsage,
   readCoordinatorUsage,
+  resolveCoordinatorCost,
 } from "../src/orca/final-usage.ts"
 import type { ModelRates } from "../src/orca/pricing.ts"
 import type { Order, TokenBreakdown } from "../src/orca/types.ts"
@@ -96,6 +97,34 @@ describe("aggregateUsage and formatWorkerUsage", () => {
     )
   })
 
+  test("labels a worker figure that used a borrowed list price", () => {
+    const listPrice = new Map<string, ModelRates>([
+      [
+        "claude-agent/fable",
+        {
+          input: 8,
+          output: 40,
+          cacheRead: 0.2,
+          cacheWrite: 10,
+          listPriceFrom: "amazon-bedrock/global.anthropic.claude-fable-5-2",
+        },
+      ],
+    ])
+    const orders = [
+      order({
+        sessionModel: "claude-agent/fable#medium",
+        usage: { ...zero, input: 1_000_000, output: 500_000 },
+        cost: 0,
+      }),
+    ]
+    const totals = aggregateUsage(orders, listPrice)
+    expect(totals.costEstimated).toBe(true)
+    expect(totals.costListPrice).toBe(true)
+    expect(formatWorkerUsage(totals)).toBe(
+      "Usage (1 worker): input 1M · output 500k · cost $28.00 estimated (list price)",
+    )
+  })
+
   test("keeps a real zero distinct from unknown", () => {
     const zeroCost = line([order({ usage: zero, cost: 0 })])
     expect(zeroCost).toBe("Usage (1 worker): input 0 · output 0 · cost $0.00")
@@ -159,7 +188,89 @@ describe("formatCoordinatorUsage", () => {
       ),
     ).toContain("cost $1.00 (estimated)")
     expect(formatCoordinatorUsage(undefined, rates)).toBe("Coordinator: unknown")
-    expect(formatCoordinatorUsage({}, rates)).toBe("Coordinator: unknown")
+    expect(formatCoordinatorUsage({}, rates)).toBe(
+      "Coordinator: cost unknown (no token breakdown)",
+    )
+  })
+
+  test("prints a list price and the real coordinator example end to end", () => {
+    const listPrice = new Map<string, ModelRates>([
+      [
+        "claude-agent/fable",
+        {
+          input: 8,
+          output: 40,
+          cacheRead: 0.2,
+          cacheWrite: 10,
+          listPriceFrom: "amazon-bedrock/global.anthropic.claude-fable-5-2",
+        },
+      ],
+    ])
+    const usage: TokenBreakdown = {
+      input: 70,
+      output: 16_835,
+      reasoning: 3_134,
+      cacheRead: 1_788_558,
+      cacheWrite: 97_652,
+    }
+    const resolved = resolveCoordinatorCost(
+      {
+        model: "claude-agent/fable#medium",
+        tokens: 70 + 16_835 + 3_134 + 1_788_558 + 97_652,
+        usage,
+        cost: 0,
+      },
+      listPrice,
+    )
+    expect(resolved).toEqual({
+      model: "claude-agent/fable#medium",
+      usage,
+      cost: 2.1335516,
+      costSource: "estimated",
+      costBasis: "list-price",
+      ratesFrom: "amazon-bedrock/global.anthropic.claude-fable-5-2",
+      costReason: null,
+    })
+    expect(
+      formatCoordinatorUsage(
+        {
+          model: "claude-agent/fable#medium",
+          tokens: 70 + 16_835 + 3_134 + 1_788_558 + 97_652,
+          usage,
+          cost: 0,
+        },
+        listPrice,
+      ),
+    ).toBe(
+      "Coordinator: input 70 · output 20k · cache read 1.8M · cache write 97.7k · cost $2.13 estimated (list price)",
+    )
+  })
+
+  test("prints the reason when the coordinator figure stays unknown", () => {
+    expect(
+      formatCoordinatorUsage(
+        {
+          model: "claude-agent/fable",
+          usage: { ...zero, input: 1 },
+          cost: 0,
+        },
+        rates,
+      ),
+    ).toBe(
+      "Coordinator: input 1 · output 0 · cost unknown (no price for claude-agent/fable in the host catalog)",
+    )
+  })
+
+  test("resolveCoordinatorCost gives an unreadable session a reason and nulls", () => {
+    expect(resolveCoordinatorCost(undefined, rates)).toEqual({
+      model: null,
+      usage: null,
+      cost: null,
+      costSource: null,
+      costBasis: null,
+      ratesFrom: null,
+      costReason: "coordinator session unreadable",
+    })
   })
 })
 

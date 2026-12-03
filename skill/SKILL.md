@@ -42,8 +42,26 @@ only for a legacy run rooted at your own session, to finish it.
 
 ### Delegating
 
-Call `orca_delegate({ goal, brief, acceptance? })`. Give each mission one independent
-objective; several missions may run in parallel. Write a self-contained brief:
+Call `orca_delegate({ goal, brief, acceptance?, isolation? })`. Give each mission one
+independent objective; several missions may run in parallel. `isolation` is `shared` (the
+default) or `worktree`. With `worktree`, the plugin creates a linked worktree on branch
+`orca/<short mission id>` from main's current `HEAD` and locates the coordinator — its
+workers, baselines, and verification — there. The host-returned checkout must validate as a
+separate linked worktree of the same repository, not the base and not nested with it,
+before the branch is created; a branch collision fails, and `coordinatorParent` cannot be
+combined with worktree isolation. The mission records directory, branch,
+`baseDirectory`, and `baseHead`. The base checkout is never modified and uncommitted base
+changes are not included; the worktree path and branch appear in the coordinator's first
+prompt and in every final, stalled, or failed message. Use `worktree` when another mission
+is active in the same project or the tree is dirty. The plugin never lands work and never
+falls back to `shared`. If the brief grants commit, the protocol is verify, commit,
+`orca_verify` again, then final; a commit after verify invalidates that verdict. A verified
+final also needs the worktree on its recorded branch, `baseHead` an ancestor of HEAD, and
+every committed path inside a verified write order's scope. The final names
+`Worktree: '<dir>' (branch '<branch>').`, commits ahead, uncommitted work, and
+`git -C '<baseDirectory>' merge --ff-only '<branch>'` on its own line for main or the human
+to run. The `missionIsolation` option changes the default. Worktrees and branches are never
+auto-deleted. Write a self-contained brief:
 
 - objective and the user-visible outcome;
 - constraints and decisions already made;
@@ -108,6 +126,16 @@ count toward nor block a `verified` final; `orca_verify` reports them as unverif
 no checks. Fan-out never replaces `orca_dispatch` for anything that writes; writes still go
 through `orca_dispatch`.
 
+An `orca_dispatch` order to a plugin-trusted read-only agent (`orca-reviewer`,
+`orca-researcher`, or an Orca-registered reviewer alias) with no `files` is report-only. Once
+it returns a well-formed `done` report, `orca_verify` gives it the terminal outcome `reviewed`
+with no acceptance checks. A run is `verified` only with at least one verified order that
+declares files, every write order verified, and every report-only order reviewed; a run of
+only report-only orders is `reviewed`, never `verified`, and like a fan-out run neither
+counts toward nor blocks a `verified` final. An order with no files on an agent that is not
+trusted read-only never verifies. A report-only order that failed, needs input, is still
+running, or returned a malformed report still blocks. Everything else stays fail-closed.
+
 ### Work the reports
 
 - A worker's `needs-decision` is usually yours: decide in scope from the shared objective
@@ -124,7 +152,8 @@ through `orca_dispatch`.
   credentials, budget, or authorization. Ask once, then keep working on anything not
   blocked; do not go idle with nothing running and nothing escalated.
 - Finish with one `orca_escalate({ kind: 'final', outcome, summary, evidence? })`. Use
-  `verified` only when every run's `orca_verify` returned verified; otherwise use
+  `verified` only when at least one proof run exists, no run blocks, every write order's
+  fingerprint is current, and every non-fanout review-only run is current; otherwise use
   `unverified` or `failed`.
 - Delivery is at-least-once: a crash may repeat a message. The coordinator must still call
   final only once.
@@ -188,10 +217,29 @@ to `orca_answer` once. A coordinator's escalation uses the same shape through
 
 ## Verification
 
-- `verified` requires: every changed path is inside an order's declared files, all
-  acceptance checks pass, and nothing is unattributed.
-- `unverified` means the evidence is incomplete: no checks, ambiguous attribution, a child
-  still running, or a change outside every scope.
+- `reviewed` is the terminal outcome for a report-only order that returned a well-formed
+  report; it runs no acceptance checks.
+- `verified` requires a verified order that declares files: every write order's changed paths
+  inside its declared files, all acceptance checks passing, nothing unattributed, and every
+  report-only order reviewed. An order with no files on an agent that is not trusted
+  read-only never verifies.
+- A verified final needs at least one proof run, no blocking run, and every write order's
+  fingerprint equal to the current tree. Every non-fanout review-only run must also be
+  re-verified against the current tree, with any unattributed path it recorded inside a
+  proof run's write scope. Practical rule: re-run `orca_verify` on every run, including
+  review-only runs, after the last change. Fan-out runs stay neutral.
+- A run of only report-only orders is `reviewed`, never `verified`, and does not count
+  toward or block a `verified` final.
+- `files` entries are exact files, directory prefixes (`dir` or `dir/`), or simple globs
+  (`dir/**`, `dir/*.ts`, `dir/**/*.ts`, `*.ts`). `*` stays in one segment and `**` must be a
+  whole segment; a scope must start with a literal segment, so bare `*`, bare `**`, and a
+  leading `**/` are rejected, along with braces, `?`, `[]`, `!`, absolute paths, and `..`.
+  Dispatch overlap validation and verify attribution share the matcher; overlap is
+  conservative for globs and folds case and Unicode normalization, while attribution stays
+  exact. Unsupported stored scopes make verify fail closed.
+- `unverified` means the evidence is incomplete: no checks on a write order, ambiguous
+  attribution, a write order or report-only order still running, a failed or malformed
+  report-only report, or a change outside every scope.
 - `failed` means a check failed or a child failed.
 - Never call an unverified run done. Never claim a check ran when it did not. Direct work
   the main session ran itself is reported as what it ran, not as a verified mission.
@@ -202,6 +250,9 @@ to `orca_answer` once. A coordinator's escalation uses the same shape through
   that exact action. Approval for one action does not cover another.
 - Workers never spawn agents; they report `needs-agent` / `needs-info` to their coordinator.
 - A coordinator never edits work files and never asks the human directly.
+- Worktree isolation never modifies the base checkout or lands itself; commits on the
+  mission branch need brief-granted commit, and worktrees and branches are never
+  auto-deleted.
 - Do not leave background commands running when you report.
 - The smallest test or doc fix that keeps accepted behavior true is in scope; everything
   else is a follow-up.

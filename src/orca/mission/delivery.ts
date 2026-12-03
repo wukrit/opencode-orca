@@ -19,6 +19,7 @@ import {
   MAX_SUMMARY,
 } from "./types.ts"
 import { abortError, clip, withAbort } from "./util.ts"
+import { worktreeFinalLines, worktreeMessageLine } from "./worktree.ts"
 
 export function decisionMessage(mission: MissionRecord, decision: MissionDecision): string {
   const recommendation =
@@ -32,11 +33,13 @@ export function decisionMessage(mission: MissionRecord, decision: MissionDecisio
           .map((option, index) => `${index + 1}. ${clip(option, MAX_OPTION)}`)
           .join("\n")}`
       : ""
+  const worktree = worktreeMessageLine(mission)
   return clip(
     [
       `[orca] Decision needed — mission ${mission.id} / decision ${decision.id}`,
       `Goal: ${clip(mission.goal, MAX_GOAL)}`,
       `Decision: ${clip(decision.question, MAX_QUESTION)}${options}${recommendation}`,
+      ...(worktree !== undefined ? [worktree] : []),
       `Action: Ask the human once in plain language, then call orca_answer({ missionID: "${mission.id}", decisionID: "${decision.id}", answer }) with the chosen option's full text.`,
     ].join("\n"),
     MAX_MESSAGE,
@@ -47,6 +50,7 @@ export function finalMessage(
   mission: MissionRecord,
   final: MissionFinal,
   usageLine?: string,
+  worktreeLines: readonly string[] = [],
 ): string {
   const evidence =
     final.evidence !== undefined && final.evidence.length > 0
@@ -55,6 +59,7 @@ export function finalMessage(
           .map((line) => `- ${clip(line, MAX_EVIDENCE_ITEM)}`)
           .join("\n")}`
       : ""
+  const worktree = worktreeMessageLine(mission)
   // The action line sits before the evidence so the outer clip can only ever
   // cut evidence, never the instruction the main session must read. The usage
   // line is plugin-computed and also sits before the action for the same reason.
@@ -64,6 +69,8 @@ export function finalMessage(
       `Goal: ${clip(mission.goal, MAX_GOAL)}`,
       `Summary: ${clip(final.summary, MAX_SUMMARY)}`,
       ...(usageLine !== undefined && usageLine.trim() !== "" ? [usageLine] : []),
+      ...(worktree !== undefined ? [worktree] : []),
+      ...worktreeLines,
       "Action: Report the outcome and summary to the human.",
       ...(evidence.length > 0 ? [evidence] : []),
     ].join("\n"),
@@ -72,11 +79,13 @@ export function finalMessage(
 }
 
 export function stalledMessage(mission: MissionRecord): string {
+  const worktree = worktreeMessageLine(mission)
   return clip(
     [
       `[orca] Mission ${mission.id} stalled.`,
       `Goal: ${clip(mission.goal, MAX_GOAL)}`,
       "The coordinator went idle without own background work, an open decision, or a final report.",
+      ...(worktree !== undefined ? [worktree] : []),
       "Action: Tell the human; a follow-up can resume it.",
     ].join("\n"),
     MAX_MESSAGE,
@@ -84,6 +93,7 @@ export function stalledMessage(mission: MissionRecord): string {
 }
 
 export function failedMessage(mission: MissionRecord, notice: MissionNotice): string {
+  const worktree = worktreeMessageLine(mission)
   return clip(
     [
       `[orca] Mission ${mission.id} failed.`,
@@ -91,6 +101,7 @@ export function failedMessage(mission: MissionRecord, notice: MissionNotice): st
       notice.reason !== undefined
         ? `Reason: ${clip(notice.reason, MAX_QUESTION)}`
         : "The coordinator execution failed.",
+      ...(worktree !== undefined ? [worktree] : []),
       "Action: Tell the human; do not restart it yourself.",
     ].join("\n"),
     MAX_MESSAGE,
@@ -241,10 +252,24 @@ export async function sendFinal(
     } catch {
       usageLine = undefined
     }
+    // Worktree evidence is computed at final time, read-only. A failure to read
+    // it still delivers the final with an honest unknown instead of blocking it.
+    let worktreeLines: string[] = []
+    if (latest.isolation === "worktree" || latest.worktree !== undefined) {
+      try {
+        worktreeLines = worktreeFinalLines(latest)
+      } catch {
+        worktreeLines = [
+          "Commits ahead of base: unknown",
+          "Uncommitted work: unknown (the worktree status could not be read)",
+          "Landing (not done by Orca): main or the human must land the mission branch manually.",
+        ]
+      }
+    }
     await deliver(
       ctx,
       latest.mainSessionID,
-      finalMessage(latest, latest.final, usageLine),
+      finalMessage(latest, latest.final, usageLine, worktreeLines),
       signal,
     )
     await store.markFinalDelivered(missionIDValue)

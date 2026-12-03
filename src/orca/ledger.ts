@@ -41,6 +41,7 @@ import type {
   StorageLike,
   TokenBreakdown,
 } from "./types.ts"
+import { isReviewedOrder } from "./report-only.ts"
 import { sessionCost } from "./usage.ts"
 
 const RUN_PREFIX = "orca/run/"
@@ -140,7 +141,11 @@ function decisionID(): string {
  * decision is still waiting for an answer.
  */
 function isOpen(run: Run): boolean {
-  if (run.orders.some((order) => OPEN_STAGES.has(order.stage))) return true
+  // A reviewed report-only order keeps the `returned` done stage (it is never
+  // labelled `verified`), but it no longer owes work.
+  if (run.orders.some((order) => OPEN_STAGES.has(order.stage) && !isReviewedOrder(order))) {
+    return true
+  }
   return (run.decisions ?? []).some((decision) => decision.status === "open")
 }
 
@@ -1115,6 +1120,7 @@ function normalizeRun(run: Run): Run {
   // are dropped rather than reported as evidence.
   if (
     run.verdict !== "verified" &&
+    run.verdict !== "reviewed" &&
     run.verdict !== "unverified" &&
     run.verdict !== "failed"
   ) {

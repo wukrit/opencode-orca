@@ -30,6 +30,7 @@
 import type { OrcaContext } from "./context.ts"
 import type { Run, Stage, StorageLike } from "./types.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
+import { isReviewedOrder } from "./report-only.ts"
 
 /** The line that tells the model what to do after a compaction. */
 const TAIL = "Re-read the orca skill after compaction."
@@ -130,13 +131,19 @@ function unattributedCount(run: Run): number {
 
 function ordersText(run: Run): string {
   const counts = new Map<Stage, number>()
+  let reviewed = 0
   for (const order of run.orders) {
     counts.set(order.stage, (counts.get(order.stage) ?? 0) + 1)
+    // Reviewed report-only orders keep the `returned` done stage. Report them
+    // as reviewed, not as unverified work, without inventing a new stage.
+    if (order.stage === "returned" && isReviewedOrder(order)) reviewed += 1
   }
+  if (reviewed > 0) counts.set("returned", (counts.get("returned") ?? 0) - reviewed)
 
   const stages = STAGE_LABELS.filter(([stage]) => (counts.get(stage) ?? 0) > 0).map(
     ([stage, label]) => `${counts.get(stage)} ${label}`,
   )
+  if (reviewed > 0) stages.push(`${reviewed} reviewed`)
 
   const total = plural(run.orders.length, "order")
   return stages.length > 0 ? `${total} (${stages.join(", ")})` : total
@@ -397,7 +404,9 @@ function runPriority(run: Run): number {
   if (run.orders.some((order) => order.stage === "needs-input" || order.stage === "failed")) {
     return 1
   }
-  if (run.orders.some((order) => OPEN_STAGES.has(order.stage))) return 2
+  if (run.orders.some((order) => OPEN_STAGES.has(order.stage) && !isReviewedOrder(order))) {
+    return 2
+  }
   return 3
 }
 

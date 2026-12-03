@@ -5,6 +5,7 @@ import {
   backgroundResultState,
   flushPendingReports,
   reconcileRuns,
+  reportStatusFromNote,
   stripBackgroundWrapper,
   subagentReportPatch,
   trackSessions,
@@ -391,6 +392,13 @@ describe("applySubagentReport", () => {
 })
 
 describe("subagent reports", () => {
+  test("exposes the footer status verify needs for a well-formed done report", () => {
+    expect(reportStatusFromNote("summary: reviewed the diff\nstatus: done")).toBe("done")
+    expect(reportStatusFromNote("status: needs-review")).toBe("needs-review")
+    // No footer is not a done report; verify must not turn it into `reviewed`.
+    expect(reportStatusFromNote("looks fine to me")).toBeUndefined()
+  })
+
   test("strips a background-result wrapper", () => {
     const text = '<background-result state="done">\n  Implemented the fix.\n</background-result>'
 

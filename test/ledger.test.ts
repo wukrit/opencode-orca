@@ -1237,6 +1237,54 @@ describe("StorageLedger", () => {
   })
 })
 
+describe("StorageLedger report-only evidence", () => {
+  test("keeps a reviewed run verdict and reviewed order evidence", async () => {
+    const ledger = new StorageLedger(new MemoryStorage())
+    const run = await ledger.create(
+      input("ses_root", [
+        order("R1", {
+          files: [],
+          agent: "orca-reviewer",
+          stage: "returned",
+          reportOnly: true,
+          note: "reviewed\nstatus: done",
+        }),
+      ]),
+    )
+
+    await ledger.update(run.id, (next) => {
+      const order = next.orders[0]!
+      order.stage = "returned"
+      order.verify = {
+        verdict: "reviewed",
+        reasons: [],
+        checks: [],
+        attributed: [],
+        unattributed: [],
+        at: 1,
+      }
+      next.verdict = "reviewed"
+      next.verifiedAt = 1
+    })
+
+    const fetched = await ledger.get(run.id)
+    expect(fetched?.verdict).toBe("reviewed")
+    expect(fetched?.orders[0]!.stage).toBe("returned")
+    expect(fetched?.orders[0]!.verify?.verdict).toBe("reviewed")
+  })
+
+  test("drops a malformed run verdict but keeps reviewed", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(input("ses_root"))
+    storage.values.set(`orca/run/${run.id}`, { ...run, verdict: "not-a-verdict" })
+    expect((await ledger.get(run.id))?.verdict).toBeUndefined()
+
+    storage.values.set(`orca/run/${run.id}`, { ...run, verdict: "reviewed" })
+    expect((await ledger.get(run.id))?.verdict).toBe("reviewed")
+  })
+})
+
 describe("StorageLedger fault injection", () => {
   test("a failed create leaves no visible or orphaned run and can be retried", async () => {
     const failures: { operation: StorageOperation; prefix: string }[] = [

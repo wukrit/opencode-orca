@@ -39,16 +39,20 @@ report.
 There are eight Orca tools:
 
 - `orca_delegate` — main only; creates the coordinator session for one mission and returns
-  `{ missionID, coordinatorSessionID }` immediately.
+  `{ missionID, coordinatorSessionID, isolation, worktree? }` immediately.
+  `isolation?: "shared" | "worktree"` selects where the mission runs; see
+  [Worktree isolation](#worktree-isolation).
 - `orca_resume` — main only; `orca_resume({ missionID, note })` prompts the coordinator and
   revives a stalled mission.
 - `orca_dispatch` — coordinator only, bound to a live mission; each call spawns one parallel
   wave and creates one run. A larger ready set is split into further calls of at most
-  `maxOrders`.
+  `maxOrders`. `files` accepts exact paths, directory prefixes, and simple globs; other
+  patterns are rejected. See [Report-only orders and scope](#report-only-orders-and-scope).
 - `orca_verify` — coordinator only for mission runs, one run at a time with `runID`; the main
   agent may use it only for a legacy run rooted at its own session. Run-scoped verification
   against the baseline, with path attribution and acceptance checks, failing closed on
-  incomplete evidence.
+  incomplete evidence. Report-only orders get the terminal outcome `reviewed` instead of
+  `verified`; see [Report-only orders and scope](#report-only-orders-and-scope).
 - `orca_escalate` — coordinator only; `kind: 'decision'` with at most five options, or
   exactly one `kind: 'final'`, the tool route into the main session.
 - `orca_answer` — main only; resumes a waiting coordinator once with the human's answer.
@@ -104,9 +108,77 @@ const reports = await tools.orca.fanout({ collect: wave.runID, waitMs: 30000 })
   Children that miss the deadline stay normally tracked and report through the usual channel.
 - **Not verification evidence.** A fan-out run has no declared files or acceptance checks,
   so it is never proof for a mission's `verified` final and never blocks one. A verified
-  final still needs at least one non-fan-out run rooted at the coordinator with every order
-  verified. `orca_verify` always reports a fan-out run as unverified and never runs checks
-  for it.
+  final still needs at least one verified write run rooted at the coordinator and no blocking
+  run. `orca_verify` always reports a fan-out run as unverified and never runs checks for it.
+  Report-only `orca_dispatch` orders are different: they are `reviewed` once their report is
+  well formed, and their run is `reviewed` when it contains only such orders.
+
+## Report-only orders and scope
+
+An `orca_dispatch` order sent to a plugin-trusted read-only agent (`orca-reviewer`,
+`orca-researcher`, or an Orca-registered reviewer alias) with no `files` is **report-only**.
+Once it returns a well-formed `done` report, `orca_verify` records the terminal outcome
+`reviewed` with no acceptance checks. A run with at least one write order is `verified` when
+it has a verified order that declares files, every write order verifies, and every
+report-only order is reviewed. A run made only of report-only orders is `reviewed`, never
+`verified`, and, like a fan-out run, it neither counts toward nor blocks a `verified` final.
+A report-only order that failed, needs input, is still running, or returned a malformed
+report still blocks. Everything else stays fail-closed: an order with no files on an agent
+that is not trusted read-only never verifies, a write order without checks is still
+unverified, and a verified final needs at least one verified write run and no blocking run.
+
+A verified final also requires every non-fan-out review-only run to describe the present
+tree: its stored fingerprint must match the current tree, and any unattributed path it
+recorded must lie inside a proof run's write scope. Practical rule for coordinators: re-run
+`orca_verify` on every run, including review-only runs, after the last change before a
+verified final. Fan-out runs remain neutral.
+
+Each `files` entry is an exact file (`src/a.ts`), a directory prefix (`src` or `src/`), or a
+simple glob (`src/**`, `src/*.ts`, `src/**/*.ts`, `*.ts`). `*` matches within one path
+segment; `**` is only a whole segment. A scope must start with a literal segment, so bare
+`*`, bare `**`, and a leading `**/` are rejected. Braces, `?`, `[]`, `!`, absolute paths,
+and `..` are rejected at dispatch. Dispatch overlap validation and verification attribution
+share the matcher; overlap is conservative for globs and treats names that differ only by
+case or Unicode normalization as possibly the same file, while attribution itself stays
+exact. Unsupported patterns are rejected at dispatch with a clear error, and an
+unsupported stored scope makes verification fail closed.
+
+## Worktree isolation
+
+`orca_delegate({ goal, brief, acceptance?, isolation?: "shared" | "worktree" })` runs a
+mission in the base checkout by default (`shared`); the `missionIsolation` plugin option can
+change that default. With `worktree`, the plugin creates a linked git worktree on a new
+branch `orca/<short mission id>` from the main session's current `HEAD`, then locates the
+coordinator — and so its workers, baselines, and verification — there. The host-returned
+checkout is validated first: it must be a separate linked worktree of the same repository,
+not the base checkout, and not nested inside or around it; only then is the branch created
+inside it, and the plugin checks that the coordinator session actually opened there. Git runs
+with repository-locating `GIT_*` variables removed. A branch-name collision fails before
+creation, and `coordinatorParent` cannot be combined with worktree isolation. The mission
+records `worktree: { directory, branch, baseDirectory, baseBranch?, baseHead }`.
+
+The base checkout is never modified and uncommitted base changes are **not** included. The
+worktree path and branch appear in the coordinator's first prompt and in every final,
+stalled, or failed message. It fails closed, with no fallback to `shared`, when the project
+is not a git repo or the worktree cannot be created.
+
+Landing is never done by the plugin. If the brief grants commit, the coordinator's protocol
+is verify → commit → `orca_verify` again → final; a commit after verify invalidates that
+verdict. A verified final in a worktree mission additionally requires the worktree to be on
+the recorded branch, the recorded `baseHead` to be an ancestor of HEAD, and every committed
+path from `baseHead..HEAD` to lie inside a verified write order's scope. The final then
+states:
+
+```
+Worktree: '<directory>' (branch '<branch>').
+Commits ahead of base: <n|unknown>
+Uncommitted work: ...
+git -C '<baseDirectory>' merge --ff-only '<branch>'
+```
+
+Main or the human runs that land command. Worktrees and branches are never auto-deleted.
+Use worktree isolation when another mission is active in the same project or the tree is
+dirty.
 
 ## Status
 
@@ -131,6 +203,9 @@ What has and has not been run:
 
 Other implemented pieces:
 
+- Report-only orders verify with the terminal `reviewed` outcome, `files` scopes use one
+  exact/prefix/glob matcher shared by dispatch and verification, and `orca_delegate` supports
+  an isolated linked worktree per mission.
 - Durable ledger (`ctx.storage`) with stages, child index, root-scoped queues, startup
   reconciliation, and stale-verdict handling.
 - Session tracker for subagent reports, execution resume/failure, and pre-bind buffering.
@@ -150,6 +225,10 @@ Known limitations:
 - The Orca Run panel has been checked in a headless harness with stubbed host `ctx.ui`
   chrome, not inside the real desktop host. Its timeline also omits runs rooted at the main
   session; see [Inspection and the Orca Run panel](#inspection-and-the-orca-run-panel).
+- The Orca Run timeline and `orca.missions` RPC do not yet expose `reviewed`,
+  isolation, branch, or worktree; a review-only run reads there as unverified. The
+  projection changes in `src/orca/timeline.ts` and `src/rpc.ts` schema parity belong to
+  another in-flight mission.
 - Ignored-file mutations are outside VCS fingerprint coverage.
 - The `prune`/update race is dormant because `prune` has no production caller; fix it
   before enabling prune.
@@ -260,10 +339,12 @@ one `[orca-diag]` JSON line:
 
 `maxEvents` defaults to 1000 and clamps to the hard cap of 5000. The other implemented
 options are `maxOrders` (default 8), `defaultChecks`, `defaultAgent` (default
-`orca-general`), `reviewerAgent` (default `orca-reviewer`), and `fanoutWaitMs` (default 0,
-clamped to 120000 for `orca_fanout` collect). A dispatch with more orders than `maxOrders`
-is rejected, so a larger ready set is sent in further batches at that limit; `orca_fanout`
-uses the same option plus a hard ceiling of 16. Orca never raises or bypasses the option
+`orca-general`), `reviewerAgent` (default `orca-reviewer`), `fanoutWaitMs` (default 0,
+clamped to 120000 for `orca_fanout` collect), and `missionIsolation` (default `shared`;
+set it to `worktree` to change the delegate default). A dispatch with more orders than
+`maxOrders` is rejected, so a larger ready set is sent in further batches at that limit;
+`orca_fanout` uses the same option plus a hard ceiling of 16. Orca never raises or bypasses
+the option
 itself.
 
 Orca registers a custom `defaultAgent`/`reviewerAgent` alias only when that id does not
@@ -315,7 +396,9 @@ Ask Orca for an answer, a plan, or work. Route by deliverable:
   with a self-contained brief: objective, constraints, decisions already made, acceptance,
   and any authority you granted — commit, push, delete, install, or external send. If none
   was granted, it says so and does not infer it. One mission per independent objective;
-  several missions may run in parallel.
+  several missions may run in parallel. Pass `isolation: "worktree"` when another mission is
+  active in the same project or the checkout is dirty; see
+  [Worktree isolation](#worktree-isolation).
 
 Each dispatch call spawns one parallel wave and creates one run. The coordinator splits a
 larger ready set into further calls of at most `maxOrders`. Serialization happens only for a
@@ -435,8 +518,13 @@ questions, but no prompts, briefs, answers, option text, or check output. A `mis
 event (`{ mainSessionID, missionID }`) asks the panel to refetch; the older run-level
 `changed` event is treated as an extra trigger. Run `verdict`/`verifiedAt` and mission
 `resumedAt` are additive persisted fields, and resuming a verified order clears that run's
-verdict and verification time. Readers tolerate records written before these fields existed,
-deriving a run verdict from per-order verification when no run verdict is stored. An order's
+verdict and verification time. A run verdict may also be `reviewed`, the terminal outcome
+for report-only orders. Known limitation: the Orca Run timeline and the `orca.missions` RPC
+do not yet show `reviewed` (a review-only run shows there as unverified), nor isolation,
+branch, or worktree; those projections await changes in `src/orca/timeline.ts` and `src/rpc.ts`
+schema parity, owned by another in-flight mission. Readers tolerate records written before
+these fields existed, deriving a run verdict from per-order verification when no run verdict
+is stored. An order's
 `stale` flag is declared in the contract but this read never sets it; staleness is observable
 only on the full `state` view.
 
@@ -552,6 +640,7 @@ bun run smoke:host -- --scenario doctor
 bun run smoke:host -- --scenario mission
 bun run smoke:host -- --scenario decision
 bun run smoke:host -- --scenario worktree
+bun run smoke:host -- --scenario worktree-mission
 bun run smoke:host -- --scenario canonical --plugin-dir /path/to/frozen-plugin
 ```
 
@@ -574,6 +663,7 @@ throws before an extra prompt is sent.
 | `restart` | 2 | A decision stays open while the isolated server stops and starts on the same scratch data; it is not redelivered, the coordinator is not nudged or stalled, and prompt 2 answers it once for one final. |
 | `canonical` | 1 | One read-only orca-researcher order verifies with the non-mutating default check (`git status --porcelain`) and no unattributed changes; main receives only the final. |
 | `worktree` | 1 | A builder writes `smoke.txt` in a linked worktree; an external edit makes the stored verdict stale with its revision unchanged; a restart preserves doctor, storage, and the stale view with zero replayed deliveries or run events. |
+| `worktree-mission` | 1 | One main prompt in one main session delegates two missions with worktree isolation; each coordinator verifies its file, commits it on its own `orca/<id>` branch, verifies again, then sends one verified final. Asserts the base checkout is untouched (HEAD, branch, status, index), worktrees are outside the base, each file exists only on its own branch, and each final carries the land command. Built but not yet run on a real host. |
 
 The first order in `decision` declares `["decision-a.txt","decision-b.txt"]` while its
 worker writes only `decision-a.txt`. This is a workaround for sequential runs in one
@@ -623,6 +713,8 @@ Known limits:
 
 - `restart`, `failed`, and `worktree` were not re-run after the last assertion tightening;
   those newest checks are unit-tested only.
+- `worktree-mission` is built but has **not** been run on a real host; it is absent from the
+  recorded results above.
 - `failed` skips the dispatch-rejected assertion because exercising it needs a second
   provider prompt.
 - No scenario has been run against `64c463b` or later.
@@ -668,6 +760,7 @@ GitHub CI run and not a complete release sign-off.
 - [x] `stalled-resume`, `failed`, `restart`, `canonical`, and `worktree` passed against the
       frozen `bc9fd15` snapshot. See [Host smoke](#host-smoke) for the recorded results and
       known limits.
+- [ ] `worktree-mission` is built but has not yet been run on a real host.
 
 ### Deferred: manual desktop sign-off (blocked on desktop access)
 
@@ -708,8 +801,9 @@ model and app version.
 
 ## Follow-ups
 
-- [ ] Re-run all eight host-smoke scenarios against the current checkout (`64c463b` or
-      later), including the tightened `restart`, `failed`, and `worktree` assertions.
+- [ ] Re-run all nine host-smoke scenarios against the current checkout (`64c463b` or
+      later), including the new `worktree-mission` scenario and the tightened `restart`,
+      `failed`, and `worktree` assertions.
 - [ ] Audit `mergeDeliveryChannels` for a still-queued redelivery hidden by identical text.
 - [ ] Run the manual mobile check above when a phone is available.
 - [ ] Run the manual desktop GUI sign-off above when desktop access is available.
@@ -731,9 +825,12 @@ src/orca/types.ts        shared contracts and plugin options
 src/orca/agents.ts       main agent, hidden coordinator, roster agents, skill registration
 src/orca/authority.ts    which role may call which Orca tool
 src/orca/mission.ts      missions: delegate, escalate, answer, coordinator session
+src/orca/mission/worktree.ts  linked worktree creation and location for isolated missions
 src/orca/ledger.ts       durable StorageLedger
 src/orca/dispatch.ts     orca_dispatch + baseline/validation
+src/orca/scope.ts        files scope parsing and matching shared by dispatch and verify
 src/orca/verify.ts       orca_verify: baselines, checks, attribution, fingerprints
+src/orca/report-only.ts  report-only order detection and the reviewed outcome
 src/orca/diagnostics.ts  opt-in bounded redacted events + export
 src/orca/doctor.ts       no-model health checks
 src/orca/status.ts       read-only orca_status Code Mode tool

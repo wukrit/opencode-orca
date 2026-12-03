@@ -1320,3 +1320,101 @@ describe("registerDispatch baseline validation", () => {
     )
   })
 })
+
+describe("validateDispatch file scopes", () => {
+  test("accepts directory prefixes and simple globs as scopes", () => {
+    const { orders, errors } = dispatch([
+      { goal: "dir", prompt: "p", files: ["src"] },
+      { goal: "glob", prompt: "p", files: ["test/**"] },
+      { goal: "typed", prompt: "p", files: ["docs/*.md"] },
+      { goal: "root", prompt: "p", files: ["scripts/**/*.ts"] },
+    ])
+
+    expect(errors).toEqual([])
+    expect(orders.map((order) => order.files)).toEqual([
+      ["src"],
+      ["test/**"],
+      ["docs/*.md"],
+      ["scripts/**/*.ts"],
+    ])
+  })
+
+  test("rejects a glob that overlaps another writer's directory", () => {
+    const { orders, errors } = dispatch([
+      { goal: "a", prompt: "pa", files: ["src/**"] },
+      { goal: "b", prompt: "pb", files: ["src/gui/panel.tsx"] },
+    ])
+
+    expect(orders).toEqual([])
+    expect(errors.join("\n")).toContain("overlapping files")
+    expect(errors.join("\n")).toContain("src/**")
+  })
+
+  test("rejects a typed glob that overlaps a matching file", () => {
+    const { orders, errors } = dispatch([
+      { goal: "a", prompt: "pa", files: ["src/*.ts"] },
+      { goal: "b", prompt: "pb", files: ["src/a.ts"] },
+    ])
+
+    expect(orders).toEqual([])
+    expect(errors.join("\n")).toContain("overlapping files")
+  })
+
+  test("allows globs whose literal prefixes diverge", () => {
+    const { orders, errors } = dispatch([
+      { goal: "a", prompt: "pa", files: ["src/**"] },
+      { goal: "b", prompt: "pb", files: ["test/**"] },
+    ])
+
+    expect(errors).toEqual([])
+    expect(orders).toHaveLength(2)
+  })
+
+  test("rejects unsupported glob syntax at dispatch instead of accepting a silent non-match", () => {
+    for (const scope of [
+      "src/{a,b}.ts",
+      "src/a?.ts",
+      "src/[ab].ts",
+      "!src/a.ts",
+      "src/a**b.ts",
+      "*",
+      "**",
+      "**/*.ts",
+    ]) {
+      const { orders, errors } = dispatch([{ goal: "g", prompt: "p", files: [scope] }])
+
+      expect(orders).toEqual([])
+      expect(errors.join("\n")).toContain("is not a supported file scope")
+      expect(errors.join("\n")).toMatch(
+        /unsupported glob syntax|whole path segment|must start with a literal segment/,
+      )
+    }
+  })
+
+  test("case-only and normalization-only names overlap at dispatch", () => {
+    const upper = dispatch([
+      { goal: "a", prompt: "pa", files: ["src/A.ts"] },
+      { goal: "b", prompt: "pb", files: ["src/a.ts"] },
+    ])
+    expect(upper.orders).toEqual([])
+    expect(upper.errors.join("\n")).toContain("overlapping files")
+
+    const normalized = dispatch([
+      { goal: "a", prompt: "pa", files: ["src/Café.ts"] },
+      { goal: "b", prompt: "pb", files: ["src/Cafe\u0301.ts"] },
+    ])
+    expect(normalized.orders).toEqual([])
+    expect(normalized.errors.join("\n")).toContain("overlapping files")
+  })
+
+  test("marks only an empty-scope order on a read-only agent as report-only", () => {
+    const { orders, errors } = dispatch([
+      { goal: "review", prompt: "p", files: [], agent: "orca-reviewer" },
+      { goal: "write", prompt: "p", files: ["src/a.ts"] },
+    ])
+
+    expect(errors).toEqual([])
+    expect(orders[0]!.reportOnly).toBe(true)
+    expect(orders[1]!.reportOnly).toBeUndefined()
+  })
+})

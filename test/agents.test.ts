@@ -273,7 +273,9 @@ describe("registerAgents", () => {
       expect(instructions).toContain(
         "exactly one orca_escalate({ kind: 'final', outcome, summary })",
       )
-      expect(instructions).toContain("verified only if all runs verified")
+      expect(instructions).toContain(
+        "verified only if no run blocks and a write run verified",
+      )
       expect(instructions).toContain("No work-file edits")
       expect(instructions).toContain("shell is read-only")
       expect(instructions).toContain("changes go through workers")
@@ -755,7 +757,7 @@ describe("routing and delegation doctrine", () => {
     expect(coordinator).toContain(
       "exactly one orca_escalate({ kind: 'final', outcome, summary })",
     )
-    expect(coordinator).toContain("verified only if all runs verified")
+    expect(coordinator).toContain("verified only if no run blocks and a write run verified")
     expect(coordinator).toContain(
       "preference, scope/priority tradeoff, credential, budget, or authorization",
     )

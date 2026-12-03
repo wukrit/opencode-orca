@@ -36,6 +36,16 @@
  *              escalates one final. An external edit makes the persisted
  *              verdict stale; a server restart preserves it with no replayed
  *              deliveries. No extra prompt is spent on the restart.
+ *   worktree-mission one provider prompt to main. Main delegates two missions
+ *              with `isolation: "worktree"`; each coordinator dispatches one
+ *              orca-builder order, verifies it, commits its exact file on its
+ *              own mission branch, verifies the clean committed tree again, and
+ *              reports one verified final. The harness proves the base checkout
+ *              is untouched, the two worktrees and `orca/<name>` branches are
+ *              distinct, outside the base and still present, each file exists
+ *              only on its own branch and checkout, and each final names its
+ *              branch, worktree path, commits ahead of base and exact landing
+ *              command.
  *   stalled-resume two provider prompts to main, a hard budget. Prompt 1
  *              delegates a mission whose coordinator does nothing until the
  *              literal word RESUME-NOTE arrives. It is nudged once, then the
@@ -69,7 +79,7 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { closeSync, openSync, realpathSync } from "node:fs"
+import { closeSync, existsSync, openSync, realpathSync } from "node:fs"
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
@@ -130,6 +140,18 @@ const WORKTREE_CONTENT = "orca worktree smoke"
 // One line, exact text, nothing else. `grep -c ''` counts a final unterminated line.
 const WORKTREE_CHECK = `test "$(grep -c '' ${WORKTREE_FILE})" = 1 && grep -qx '${WORKTREE_CONTENT}' ${WORKTREE_FILE}`
 const WORKTREE_MARKER = "Create smoke.txt in the current directory"
+const WORKTREE_MISSION_BUDGET = 1
+const WORKTREE_MISSION_A_FILE = "wt-a.txt"
+const WORKTREE_MISSION_A_LINE = "worktree mission a 2d4e"
+const WORKTREE_MISSION_B_FILE = "wt-b.txt"
+const WORKTREE_MISSION_B_LINE = "worktree mission b 6f81"
+// One line, exact text, nothing else. `grep -c ''` counts a final unterminated line.
+const WORKTREE_MISSION_A_CHECK = `test "$(grep -c '' ${WORKTREE_MISSION_A_FILE})" = 1 && grep -qx '${WORKTREE_MISSION_A_LINE}' ${WORKTREE_MISSION_A_FILE}`
+const WORKTREE_MISSION_B_CHECK = `test "$(grep -c '' ${WORKTREE_MISSION_B_FILE})" = 1 && grep -qx '${WORKTREE_MISSION_B_LINE}' ${WORKTREE_MISSION_B_FILE}`
+const WORKTREE_MISSION_MARKER = "Call the orca_delegate tool exactly twice"
+const WORKTREE_MISSION_AGENT = "orca-builder"
+export const WORKTREE_BRANCH_PREFIX = "orca/"
+
 const STALLED_FILE = "stalled-resume.txt"
 const STALLED_LINE = "resumed 5e8b"
 const STALLED_CHECK = `test "$(grep -c '' ${STALLED_FILE})" = 1 && grep -qx '${STALLED_LINE}' ${STALLED_FILE}`
@@ -143,6 +165,7 @@ type Scenario =
   | "doctor"
   | "canonical"
   | "worktree"
+  | "worktree-mission"
   | "mission"
   | "decision"
   | "stalled-resume"
@@ -156,6 +179,7 @@ export const ACTIVE_SCENARIOS: ReadonlySet<Scenario> = new Set([
   "decision",
   "canonical",
   "worktree",
+  "worktree-mission",
   "stalled-resume",
   "failed",
   "restart",
@@ -171,6 +195,7 @@ export const SCENARIO_PROMPT_BUDGETS: Readonly<Record<Scenario, number>> = {
   decision: 2,
   canonical: 1,
   worktree: 1,
+  "worktree-mission": 1,
   "stalled-resume": 2,
   failed: 1,
   restart: 2,
@@ -556,6 +581,8 @@ export interface SessionObservation {
   id: string
   parentID?: string
   agent?: string
+  /** The resolved working-copy directory, when the host exposes it. */
+  directory?: string
   time: { created?: number; updated?: number; busy?: number; idle?: number }
 }
 
@@ -567,10 +594,12 @@ export function parseSessionInfo(value: unknown): SessionObservation {
   const time = isRecord(data.time) ? data.time : {}
   const number = (key: string): number | undefined =>
     typeof time[key] === "number" ? (time[key] as number) : undefined
+  const directory = absoluteDirectory(data.directory)
   return {
     id: data.id,
     ...(typeof data.parentID === "string" ? { parentID: data.parentID } : {}),
     ...(typeof data.agent === "string" ? { agent: data.agent } : {}),
+    ...(directory !== undefined ? { directory } : {}),
     time: {
       ...(number("created") !== undefined ? { created: number("created") } : {}),
       ...(number("updated") !== undefined ? { updated: number("updated") } : {}),
@@ -620,6 +649,834 @@ export function assertLinkedWorktree(
   }
   if (resolve(location.project.canonical) !== resolve(canonical)) {
     throw new SmokeError("worktree", "the linked location does not belong to the scratch project")
+  }
+}
+
+/**
+ * The provider budget for the worktree-mission scenario: one main prompt that
+ * delegates two independent missions. Coordinators and builders spend more.
+ */
+export function worktreeMissionPromptBudget(): number {
+  return WORKTREE_MISSION_BUDGET
+}
+
+/** The two isolation modes `orca_delegate` accepts. */
+export type MissionIsolation = "shared" | "worktree"
+
+/**
+ * The mission-record projection for an isolated mission. `baseHead` is the
+ * commit the mission branch was cut from; `baseBranch` is present when the host
+ * could resolve it. Paths are absolute and branches are fully qualified short
+ * refs (`orca/<short mission id>`).
+ */
+export interface MissionWorktree {
+  directory: string
+  branch: string
+  baseBranch?: string
+  baseHead: string
+  /** The base checkout's directory, when the record carries it. */
+  baseDirectory?: string
+}
+
+/** Parse the mission record's `worktree` object, rejecting a malformed shape. */
+export function parseMissionWorktree(value: unknown): MissionWorktree {
+  if (!isRecord(value)) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree is not an object")
+  }
+  const directory = absoluteDirectory(value.directory)
+  const branch = typeof value.branch === "string" ? value.branch.trim() : ""
+  const baseHead = typeof value.baseHead === "string" ? value.baseHead.trim() : ""
+  const baseBranch =
+    typeof value.baseBranch === "string" && value.baseBranch.trim().length > 0
+      ? value.baseBranch.trim()
+      : undefined
+  const baseDirectory = absoluteDirectory(value.baseDirectory)
+  if (!directory) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree has no absolute directory")
+  }
+  if (branch.length === 0 || /\s/.test(branch)) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree has no branch")
+  }
+  if (baseHead.length === 0) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree has no base commit")
+  }
+  if (!/^[0-9a-f]{40,64}$/i.test(baseHead)) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree base commit is not a full id")
+  }
+  return {
+    directory,
+    branch,
+    ...(baseBranch !== undefined ? { baseBranch } : {}),
+    baseHead,
+    ...(baseDirectory !== undefined ? { baseDirectory } : {}),
+  }
+}
+
+/** One parsed checkout from `git worktree list --porcelain`. */
+export interface GitWorktreeEntry {
+  directory: string
+  head?: string
+  branch?: string
+  detached: boolean
+}
+
+/** Parse `git worktree list --porcelain`; a bare or malformed block is rejected. */
+export function parseGitWorktreePorcelain(text: string): GitWorktreeEntry[] {
+  const entries: GitWorktreeEntry[] = []
+  for (const block of text.split(/\r?\n\r?\n/)) {
+    const lines = block.split(/\r?\n/).filter((line) => line.length > 0)
+    if (lines.length === 0) continue
+    let directory: string | undefined
+    let head: string | undefined
+    let branch: string | undefined
+    let detached = false
+    for (const line of lines) {
+      const separator = line.indexOf(" ")
+      const key = separator < 0 ? line : line.slice(0, separator)
+      const value = separator < 0 ? "" : line.slice(separator + 1)
+      if (key === "worktree") directory = value
+      else if (key === "HEAD") head = value
+      else if (key === "branch") branch = value.replace(/^refs\/heads\//, "")
+      else if (key === "detached") detached = true
+    }
+    const resolved = absoluteDirectory(directory)
+    if (!resolved) {
+      throw new SmokeError(
+        "worktree-mission-git",
+        "git worktree list returned an entry without an absolute worktree path",
+      )
+    }
+    entries.push({
+      directory: resolved,
+      ...(head !== undefined && head.length > 0 ? { head } : {}),
+      ...(branch !== undefined && branch.length > 0 ? { branch } : {}),
+      detached,
+    })
+  }
+  if (entries.length === 0) {
+    throw new SmokeError("worktree-mission-git", "git worktree list returned no checkouts")
+  }
+  return entries
+}
+
+/** The base scratch checkout as observed before or after the two missions. */
+export interface WorktreeMissionBaseSnapshot {
+  head: string
+  branch: string
+  status: string
+  /** `git ls-files -s` for the base checkout's index. */
+  index: string
+  /** Mission files that exist in the base checkout (they must not). */
+  files: readonly string[]
+}
+
+/** Assert the base checkout was never touched: same HEAD, branch, tree, files. */
+export function assertWorktreeMissionBase(
+  actual: WorktreeMissionBaseSnapshot,
+  expected: WorktreeMissionBaseSnapshot,
+): void {
+  if (actual.head !== expected.head) {
+    throw new SmokeError(
+      "worktree-mission-base",
+      "the base checkout HEAD changed during the mission",
+    )
+  }
+  if (actual.branch !== expected.branch) {
+    throw new SmokeError(
+      "worktree-mission-base",
+      `the base checkout left branch ${expected.branch} for ${actual.branch}`,
+    )
+  }
+  if (actual.status.trim().length > 0) {
+    throw new SmokeError("worktree-mission-base", "the base checkout has uncommitted changes")
+  }
+  if (actual.index !== expected.index) {
+    throw new SmokeError("worktree-mission-base", "the base checkout index changed")
+  }
+  for (const file of expected.files) {
+    if (actual.files.includes(file)) {
+      throw new SmokeError("worktree-mission-base", `the base checkout contains ${file}`)
+    }
+  }
+}
+
+/** The read-model projection: git is authoritative for `baseHead`. */
+export interface MissionWorktreeRef {
+  directory: string
+  branch: string
+  baseBranch?: string
+  baseHead?: string
+  baseDirectory?: string
+}
+
+/** Parse the bounded `missions` RPC worktree projection (no base commit). */
+export function parseMissionWorktreeRef(value: unknown): MissionWorktreeRef {
+  if (!isRecord(value)) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree is not an object")
+  }
+  const directory = absoluteDirectory(value.directory)
+  const branch = typeof value.branch === "string" ? value.branch.trim() : ""
+  const baseBranch =
+    typeof value.baseBranch === "string" && value.baseBranch.trim().length > 0
+      ? value.baseBranch.trim()
+      : undefined
+  const baseHead =
+    typeof value.baseHead === "string" && value.baseHead.trim().length > 0
+      ? value.baseHead.trim()
+      : undefined
+  const baseDirectory = absoluteDirectory(value.baseDirectory)
+  if (!directory) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree has no absolute directory")
+  }
+  if (branch.length === 0 || /\s/.test(branch)) {
+    throw new SmokeError("worktree-mission-record", "the mission worktree has no branch")
+  }
+  return {
+    directory,
+    branch,
+    ...(baseBranch !== undefined ? { baseBranch } : {}),
+    ...(baseHead !== undefined ? { baseHead } : {}),
+    ...(baseDirectory !== undefined ? { baseDirectory } : {}),
+  }
+}
+
+/** One `orca_delegate` result observed in main's transcript. */
+export interface DelegateWorktreeOutput {
+  missionID: string
+  coordinatorSessionID: string
+  isolation: MissionIsolation
+  worktree?: MissionWorktree
+}
+
+function parseEmbeddedJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    const start = text.indexOf("{")
+    const end = text.lastIndexOf("}")
+    if (start < 0 || end <= start) return undefined
+    try {
+      return JSON.parse(text.slice(start, end + 1)) as unknown
+    } catch {
+      return undefined
+    }
+  }
+}
+
+function delegateOutputValue(part: unknown): unknown {
+  if (!isRecord(part)) return undefined
+  if (part.type !== "tool" && part.type !== "tool-invocation") return undefined
+  const tool = part.tool ?? part.toolName ?? part.name
+  if (typeof tool !== "string" || !/(?:^|\.)orca_delegate$/.test(tool)) return undefined
+  const state = isRecord(part.state) ? part.state : part
+  let output = state.output ?? state.result ?? part.output
+  if (isRecord(output) && isRecord(output.output)) output = output.output
+  if (typeof output === "string") output = parseEmbeddedJson(output)
+  if (isRecord(output) && isRecord(output.output)) output = output.output
+  if (typeof output === "string") output = parseEmbeddedJson(output)
+  return output
+}
+
+/**
+ * Extract the mission worktree records from `orca_delegate` tool output parts
+ * in the main session transcript. The `missions` RPC does not expose
+ * isolation/worktree, so this transcript is the host-visible record source.
+ */
+export function parseDelegateWorktreeOutputs(
+  messages: readonly unknown[],
+): DelegateWorktreeOutput[] {
+  const byMission = new Map<string, DelegateWorktreeOutput>()
+  for (const message of messages) {
+    if (!isRecord(message)) continue
+    const parts = Array.isArray(message.parts)
+      ? message.parts
+      : Array.isArray(message.content)
+        ? message.content
+        : []
+    for (const part of parts) {
+      const output = delegateOutputValue(part)
+      if (!isRecord(output) || typeof output.missionID !== "string" || output.missionID.length === 0) {
+        continue
+      }
+      if (
+        typeof output.coordinatorSessionID !== "string" ||
+        output.coordinatorSessionID.length === 0
+      ) {
+        throw new SmokeError(
+          "worktree-mission-record",
+          "an orca_delegate output has no coordinator session id",
+        )
+      }
+      if (output.isolation !== "shared" && output.isolation !== "worktree") {
+        throw new SmokeError(
+          "worktree-mission-record",
+          "an orca_delegate output has no valid isolation mode",
+        )
+      }
+      const worktree =
+        output.worktree === undefined ? undefined : parseMissionWorktree(output.worktree)
+      byMission.set(output.missionID, {
+        missionID: output.missionID,
+        coordinatorSessionID: output.coordinatorSessionID,
+        isolation: output.isolation,
+        ...(worktree !== undefined ? { worktree } : {}),
+      })
+    }
+  }
+  return [...byMission.values()]
+}
+
+/** What a transcript worktree record must match. */
+export interface MissionWorktreeRecordExpectation {
+  missionID: string
+  coordinatorSessionID: string
+  branch: string
+  directory: string
+  baseHead: string
+  baseBranch?: string
+  baseDirectory?: string
+}
+
+/**
+ * Require one worktree-isolated record per mission with all host-visible
+ * worktree fields: directory, branch and base commit. An optional base branch or
+ * base directory must match when the record carries it.
+ */
+export function assertMissionWorktreeRecords(
+  records: readonly DelegateWorktreeOutput[],
+  expected: readonly MissionWorktreeRecordExpectation[],
+): void {
+  if (records.length !== expected.length) {
+    throw new SmokeError(
+      "worktree-mission-record",
+      `main's transcript has ${records.length} orca_delegate worktree records, expected ${expected.length}`,
+    )
+  }
+  for (const mission of expected) {
+    const record = records.find((candidate) => candidate.missionID === mission.missionID)
+    if (record === undefined) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `main's transcript has no orca_delegate output for mission ${mission.missionID}`,
+      )
+    }
+    if (record.isolation !== "worktree") {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} was delegated as ${record.isolation}, not worktree`,
+      )
+    }
+    if (record.coordinatorSessionID !== mission.coordinatorSessionID) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} records a different coordinator session`,
+      )
+    }
+    if (record.worktree === undefined) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} has no worktree record in the delegate output`,
+      )
+    }
+    const worktree = record.worktree
+    if (resolve(worktree.directory) !== resolve(mission.directory)) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} records worktree ${worktree.directory}, expected ${mission.directory}`,
+      )
+    }
+    if (worktree.branch !== mission.branch) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} records branch ${worktree.branch}, expected ${mission.branch}`,
+      )
+    }
+    if (worktree.baseHead !== mission.baseHead) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} records a different base commit`,
+      )
+    }
+    if (
+      mission.baseBranch !== undefined &&
+      worktree.baseBranch !== undefined &&
+      worktree.baseBranch !== mission.baseBranch
+    ) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} records base branch ${worktree.baseBranch}, expected ${mission.baseBranch}`,
+      )
+    }
+    if (
+      mission.baseDirectory !== undefined &&
+      worktree.baseDirectory !== undefined &&
+      resolve(worktree.baseDirectory) !== resolve(mission.baseDirectory)
+    ) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} records base directory ${worktree.baseDirectory}, expected ${mission.baseDirectory}`,
+      )
+    }
+  }
+}
+
+/** Layout entries only need the bounded projection. */
+export interface WorktreeMissionLayoutMission {
+  missionID: string
+  isolation?: MissionIsolation
+  worktree?: MissionWorktreeRef
+}
+
+/**
+ * Exactly two isolated missions on two distinct linked checkouts with two
+ * distinct `orca/*` branches, both listed by git. Sharing a worktree or branch,
+ * reusing the base checkout, or a branch outside `orca/*` fails.
+ */
+/** Where a linked checkout is allowed to live: inside the scratch root, outside the base. */
+export interface WorktreeLayoutScope {
+  baseDirectory: string
+  scratchRoot: string
+}
+
+/**
+ * A linked checkout must be a realpath outside the base checkout (not the base,
+ * not an ancestor or descendant of it) and inside the scratch root. Symlinked
+ * aliases are compared after resolving the longest existing prefix.
+ */
+export function assertLinkedWorktreeScope(
+  directory: string,
+  scope: WorktreeLayoutScope,
+): void {
+  const target = resolveIsolationPath(directory)
+  const base = resolveIsolationPath(scope.baseDirectory)
+  const root = resolveIsolationPath(scope.scratchRoot)
+  if (target === base) {
+    throw new SmokeError("worktree-mission-layout", "a mission worktree is the base checkout")
+  }
+  if (isWithin(base, target)) {
+    throw new SmokeError(
+      "worktree-mission-layout",
+      `mission worktree ${directory} is nested inside the base checkout`,
+    )
+  }
+  if (isWithin(target, base)) {
+    throw new SmokeError(
+      "worktree-mission-layout",
+      `mission worktree ${directory} is an ancestor of the base checkout`,
+    )
+  }
+  if (!isWithin(root, target)) {
+    throw new SmokeError(
+      "worktree-mission-layout",
+      `mission worktree ${directory} is outside the scratch root`,
+    )
+  }
+}
+
+export function assertWorktreeMissionLayout(
+  missions: readonly WorktreeMissionLayoutMission[],
+  gitWorktrees: readonly GitWorktreeEntry[],
+  scope?: WorktreeLayoutScope,
+): void {
+  if (missions.length !== 2) {
+    throw new SmokeError(
+      "worktree-mission-layout",
+      `expected exactly two isolated missions, found ${missions.length}`,
+    )
+  }
+  for (const entry of gitWorktrees) {
+    if (
+      scope !== undefined &&
+      resolveIsolationPath(entry.directory) !== resolveIsolationPath(scope.baseDirectory)
+    ) {
+      assertLinkedWorktreeScope(entry.directory, scope)
+    }
+  }
+  const branches = new Set<string>()
+  const directories = new Set<string>()
+  for (const mission of missions) {
+    if (mission.isolation !== "worktree") {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        `mission ${mission.missionID} was not isolated in a worktree`,
+      )
+    }
+    const worktree = mission.worktree
+    if (worktree === undefined) {
+      throw new SmokeError(
+        "worktree-mission-record",
+        `mission ${mission.missionID} has no worktree record`,
+      )
+    }
+    if (
+      !worktree.branch.startsWith(WORKTREE_BRANCH_PREFIX) ||
+      worktree.branch.length <= WORKTREE_BRANCH_PREFIX.length
+    ) {
+      throw new SmokeError(
+        "worktree-mission-branch",
+        `mission ${mission.missionID} uses branch ${worktree.branch}, expected ${WORKTREE_BRANCH_PREFIX}<name>`,
+      )
+    }
+    const directory = resolve(worktree.directory)
+    if (directories.has(directory)) {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        "two missions share the same worktree",
+      )
+    }
+    if (branches.has(worktree.branch)) {
+      throw new SmokeError(
+        "worktree-mission-branch",
+        `two missions share branch ${worktree.branch}`,
+      )
+    }
+    directories.add(directory)
+    branches.add(worktree.branch)
+
+    const entry = gitWorktrees.find((candidate) => resolve(candidate.directory) === directory)
+    if (entry === undefined) {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        `mission ${mission.missionID} worktree is not a linked checkout`,
+      )
+    }
+    if (entry.branch !== worktree.branch) {
+      throw new SmokeError(
+        "worktree-mission-branch",
+        `worktree ${directory} is on branch ${entry.branch ?? "detached"}, expected ${worktree.branch}`,
+      )
+    }
+    if (entry.detached) {
+      throw new SmokeError(
+        "worktree-mission-branch",
+        `worktree ${directory} is detached instead of on ${worktree.branch}`,
+      )
+    }
+  }
+}
+
+/** One mission branch as read back from git and from its checkout. */
+export interface WorktreeBranchSnapshot {
+  branch: string
+  directory: string
+  /** Paths tracked on the branch (`git ls-tree -r --name-only`). */
+  paths: readonly string[]
+  /** Exact committed content for each mission file present on the branch. */
+  committed: Readonly<Record<string, string>>
+  /** Exact on-disk content for each mission file present in the worktree. */
+  disk: Readonly<Record<string, string>>
+  /** `git rev-list --count <baseHead>..<branch>`. */
+  commitsAhead: number
+}
+
+/** Which mission owns which exact file. */
+export interface WorktreeMissionFileOwner {
+  missionID: string
+  branch: string
+  directory: string
+  file: string
+  content: string
+}
+
+function sameExactLine(content: string | undefined, expected: string): boolean {
+  return content === expected || content === `${expected}\n`
+}
+
+/**
+ * Each expected file exists only in its own worktree and only on its own
+ * branch, with the exact line, and each branch is at least one commit ahead of
+ * base. A file duplicated onto the other branch or checkout fails.
+ */
+export function assertWorktreeMissionFiles(
+  owners: readonly WorktreeMissionFileOwner[],
+  branches: Readonly<Record<string, WorktreeBranchSnapshot>>,
+  expectedFiles: readonly string[],
+): void {
+  if (owners.length !== 2) {
+    throw new SmokeError(
+      "worktree-mission-files",
+      `expected two file owners, found ${owners.length}`,
+    )
+  }
+  const seenFiles = new Set<string>()
+  for (const owner of owners) {
+    if (seenFiles.has(owner.file)) {
+      throw new SmokeError(
+        "worktree-mission-files",
+        `two missions claim ${owner.file}`,
+      )
+    }
+    seenFiles.add(owner.file)
+  }
+  for (const file of expectedFiles) {
+    if (!seenFiles.has(file)) {
+      throw new SmokeError("worktree-mission-files", `no mission produced ${file}`)
+    }
+  }
+
+  for (const owner of owners) {
+    const snapshot = branches[owner.branch]
+    if (snapshot === undefined) {
+      throw new SmokeError(
+        "worktree-mission-files",
+        `no branch snapshot for ${owner.branch}`,
+      )
+    }
+    if (snapshot.branch !== owner.branch || resolve(snapshot.directory) !== resolve(owner.directory)) {
+      throw new SmokeError(
+        "worktree-mission-files",
+        `branch ${owner.branch} is not checked out at ${owner.directory}`,
+      )
+    }
+    if (!snapshot.paths.includes(owner.file)) {
+      throw new SmokeError(
+        "worktree-mission-files",
+        `${owner.file} is not committed on branch ${owner.branch}`,
+      )
+    }
+    if (!sameExactLine(snapshot.committed[owner.file], owner.content)) {
+      throw new SmokeError(
+        "worktree-mission-files",
+        `${owner.file} does not contain exactly its line on branch ${owner.branch}`,
+      )
+    }
+    if (!sameExactLine(snapshot.disk[owner.file], owner.content)) {
+      throw new SmokeError(
+        "worktree-mission-files",
+        `${owner.file} is missing its exact line in worktree ${owner.directory}`,
+      )
+    }
+    if (snapshot.commitsAhead < 1) {
+      throw new SmokeError(
+        "worktree-mission-files",
+        `branch ${owner.branch} has no commit ahead of base`,
+      )
+    }
+    for (const other of expectedFiles) {
+      if (other === owner.file) continue
+      if (snapshot.paths.includes(other)) {
+        throw new SmokeError(
+          "worktree-mission-placement",
+          `${other} exists on the wrong branch ${owner.branch}`,
+        )
+      }
+      if (snapshot.disk[other] !== undefined) {
+        throw new SmokeError(
+          "worktree-mission-placement",
+          `${other} exists in the wrong worktree ${owner.directory}`,
+        )
+      }
+    }
+  }
+}
+
+/** The report fields a final delivery must carry for an isolated mission. */
+export interface WorktreeFinalReport {
+  branch?: string
+  directory?: string
+  commitsAhead?: number
+  landCommand?: string
+  /** Base checkout named by the landing command's `-C`. */
+  landBaseDirectory?: string
+  /** Branch named by the landing command's `--ff-only`. */
+  landBranch?: string
+}
+
+const LANDING_PATTERN =
+  /\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+merge\s+--ff-only\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i
+
+function bareLandingToken(token: string): string {
+  return token.replace(/^[`"'(\[]+/, "").replace(/[`"')\],.;]+$/, "")
+}
+
+/**
+ * Parse the branch, worktree path, commits-ahead count and the plugin's exact
+ * landing command from a final report. The landing command must be
+ * `git -C <base> merge --ff-only <branch>`; quoted and unquoted tokens are
+ * accepted, but a generic merge/cherry-pick mention is not.
+ */
+export function parseWorktreeFinalReport(text: string): WorktreeFinalReport {
+  const branch =
+    text.match(/\bbranch\b[^\n]*?\b(orca\/[A-Za-z0-9._-]+)/i)?.[1] ??
+    text.match(/\b(orca\/[A-Za-z0-9._-]+)\b/)?.[1]
+  const directory = text.match(
+    /\b(?:worktree|directory|checkout)\b[^\n]*?(\/[^\s"'`),;]+)/i,
+  )?.[1]
+  const aheadText =
+    text.match(/(?:commits?\s+ahead(?:\s+of\s+[^\n:]+)?|ahead\s+of\s+[^\s:]+)[^\d\n]*(\d+)/i)?.[1] ??
+    text.match(/(\d+)\s+commits?\s+ahead/i)?.[1]
+  const landing = LANDING_PATTERN.exec(text)
+  const landBaseDirectory =
+    landing === null
+      ? undefined
+      : (landing[1] ?? landing[2] ?? bareLandingToken(landing[3]!)).trim()
+  const landBranch =
+    landing === null
+      ? undefined
+      : (landing[4] ?? landing[5] ?? bareLandingToken(landing[6]!)).trim()
+  const landCommand =
+    landBaseDirectory !== undefined && landBranch !== undefined
+      ? `git -C ${landBaseDirectory} merge --ff-only ${landBranch}`
+      : undefined
+  return {
+    ...(branch !== undefined ? { branch } : {}),
+    ...(directory !== undefined ? { directory: resolve(directory) } : {}),
+    ...(aheadText !== undefined ? { commitsAhead: Number(aheadText) } : {}),
+    ...(landCommand !== undefined ? { landCommand } : {}),
+    ...(landBaseDirectory !== undefined ? { landBaseDirectory } : {}),
+    ...(landBranch !== undefined ? { landBranch } : {}),
+  }
+}
+
+/** What a mission's final must say about its branch and checkout. */
+export interface WorktreeFinalExpectation {
+  branch: string
+  directory: string
+  /** The base checkout the landing command must target with `git -C`. */
+  baseDirectory: string
+  commitsAhead: number
+}
+
+/**
+ * A final must name its own branch and worktree path, report the exact number
+ * of commits ahead of base, and carry the plugin's landing command:
+ * `git -C <expected base> merge --ff-only <expected branch>`.
+ */
+export function assertWorktreeFinalReport(
+  report: WorktreeFinalReport,
+  expected: WorktreeFinalExpectation,
+): void {
+  if (report.branch !== expected.branch) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `final named branch ${report.branch ?? "none"}, expected ${expected.branch}`,
+    )
+  }
+  if (report.directory === undefined || resolve(report.directory) !== resolve(expected.directory)) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `final did not name worktree ${expected.directory}`,
+    )
+  }
+  if (report.commitsAhead === undefined) {
+    throw new SmokeError("worktree-mission-final", "final did not report commits ahead of base")
+  }
+  if (report.commitsAhead !== expected.commitsAhead) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `final reported ${report.commitsAhead} commits ahead, expected ${expected.commitsAhead}`,
+    )
+  }
+  if (report.landCommand === undefined) {
+    throw new SmokeError("worktree-mission-final", "final has no landing command")
+  }
+  if (report.landBaseDirectory === undefined) {
+    throw new SmokeError("worktree-mission-final", "the landing command has no -C base")
+  }
+  if (resolve(report.landBaseDirectory) !== resolve(expected.baseDirectory)) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `the landing command targets ${report.landBaseDirectory}, expected ${expected.baseDirectory}`,
+    )
+  }
+  if (report.landBranch !== expected.branch) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `the landing command lands ${report.landBranch ?? "none"}, expected ${expected.branch}`,
+    )
+  }
+  if (!/\bgit\b/.test(report.landCommand) || !/--ff-only/i.test(report.landCommand)) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      "the landing command is not a fast-forward git merge",
+    )
+  }
+}
+
+/** A final delivery's text, bound to the mission it reports on. */
+export interface WorktreeMissionFinalObservation {
+  text: string
+}
+
+/**
+ * Exactly one final per mission, each naming its own branch/worktree/commit
+ * count and carrying a land command. Two finals for one branch, a missing
+ * final, or a final attributed to the wrong mission fails.
+ */
+export function assertWorktreeMissionFinals(
+  finals: readonly WorktreeMissionFinalObservation[],
+  expected: readonly (WorktreeFinalExpectation & { missionID: string })[],
+): void {
+  if (finals.length !== 2) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `main received ${finals.length} finals, expected exactly 2`,
+    )
+  }
+  const used = new Set<number>()
+  for (const mission of expected) {
+    const matches = finals
+      .map((final, index) => ({ report: parseWorktreeFinalReport(final.text), index }))
+      .filter((candidate) => candidate.report.branch === mission.branch)
+    if (matches.length !== 1) {
+      throw new SmokeError(
+        "worktree-mission-final",
+        `mission ${mission.missionID} has ${matches.length} finals naming ${mission.branch}, expected exactly 1`,
+      )
+    }
+    const match = matches[0]!
+    if (used.has(match.index)) {
+      throw new SmokeError("worktree-mission-final", "two missions resolved to the same final")
+    }
+    used.add(match.index)
+    assertWorktreeFinalReport(match.report, mission)
+  }
+}
+
+/** The end state needed to prove neither worktree nor branch was deleted. */
+export interface WorktreeMissionSurvival {
+  missions: readonly {
+    missionID: string
+    branch: string
+    directory: string
+    file: string
+    content: string
+    disk: string | undefined
+  }[]
+  gitWorktrees: readonly GitWorktreeEntry[]
+  branches: readonly string[]
+}
+
+/** Both worktrees, both branches, and both committed files still exist. */
+export function assertWorktreeMissionSurvived(input: WorktreeMissionSurvival): void {
+  if (input.missions.length !== 2) {
+    throw new SmokeError(
+      "worktree-mission-survival",
+      `expected two missions at the end, found ${input.missions.length}`,
+    )
+  }
+  for (const mission of input.missions) {
+    const worktree = input.gitWorktrees.find(
+      (entry) => resolve(entry.directory) === resolve(mission.directory),
+    )
+    if (worktree === undefined) {
+      throw new SmokeError(
+        "worktree-mission-survival",
+        `worktree ${mission.directory} was deleted`,
+      )
+    }
+    if (!input.branches.includes(mission.branch)) {
+      throw new SmokeError(
+        "worktree-mission-survival",
+        `branch ${mission.branch} was deleted`,
+      )
+    }
+    if (!sameExactLine(mission.disk, mission.content)) {
+      throw new SmokeError(
+        "worktree-mission-survival",
+        `${mission.file} is missing from worktree ${mission.directory}`,
+      )
+    }
   }
 }
 
@@ -1053,11 +1910,16 @@ function isWorkerCompletion(
 function isCoordinatorIdle(
   delivery: DeliveryObservation,
   mainSessionID: string,
-  coordinatorSessionID: string,
+  coordinatorSessionID: string | readonly string[],
 ): boolean {
   if (delivery.sessionID !== mainSessionID) return false
   if (delivery.kind === "idle") return true
-  if (delivery.source === "subagent" && delivery.childID === coordinatorSessionID) return true
+  const coordinators = new Set(
+    typeof coordinatorSessionID === "string" ? [coordinatorSessionID] : coordinatorSessionID,
+  )
+  if (delivery.source === "subagent" && delivery.childID !== undefined) {
+    if (coordinators.has(delivery.childID)) return true
+  }
   return delivery.source === "subagent" && /\bcoordinator\b[^\n]*\bidle\b/i.test(delivery.text)
 }
 
@@ -1140,6 +2002,13 @@ export function decisionHasAssistantAfter(
 function finalOutcome(delivery: DeliveryObservation): MissionFinalOutcome | undefined {
   const match = FINAL_LINE.exec(firstLine(delivery.text))
   return match?.[1] as MissionFinalOutcome | undefined
+}
+
+/** Export the final classifier so every counter shares one definition. */
+export function finalDeliveryOutcome(
+  delivery: DeliveryObservation,
+): MissionFinalOutcome | undefined {
+  return finalOutcome(delivery)
 }
 
 function isStalledNotice(delivery: DeliveryObservation): boolean {
@@ -1553,6 +2422,174 @@ export function countMissionControlDeliveries(
     mainFailed: failed.length,
     mainOther: other.length,
     mainUnsolicited: mainDeliveries.length,
+  }
+}
+
+/** One isolated mission's coordinator and its expected builder session. */
+export interface WorktreeMissionCoordinator {
+  missionID: string
+  coordinatorSessionID: string
+  builderSessionIDs: readonly string[]
+}
+
+export interface WorktreeMissionDeliveryInput {
+  mainSessionID: string
+  coordinators: readonly WorktreeMissionCoordinator[]
+  deliveries: readonly DeliveryObservation[]
+  /** The one harness prompt sent to main; it is not an unsolicited delivery. */
+  rootPrompts?: readonly string[]
+}
+
+export interface WorktreeMissionDeliveryCounts {
+  mainWorkerCompletions: number
+  mainCoordinatorIdle: number
+  mainFinal: number
+  mainFinalOutcomes: MissionFinalOutcome[]
+  mainStalled: number
+  mainFailed: number
+  mainOther: number
+  mainUnsolicited: number
+  /** Distinct worker completions received by each coordinator session. */
+  coordinatorWorkerCompletions: Record<string, number>
+  /** Child ids behind those completions, per coordinator session. */
+  coordinatorBuilderIDs: Record<string, string[]>
+}
+
+/**
+ * Count deliveries for two isolated missions handled by two coordinators in the
+ * same main session. It reuses the mission scenario's classifiers so leakage,
+ * extra finals, notices and unverified outcomes mean the same thing here.
+ */
+export function countWorktreeMissionDeliveries(
+  input: WorktreeMissionDeliveryInput,
+): WorktreeMissionDeliveryCounts {
+  const unique = mergeDeliveryChannels(input.deliveries)
+  const coordinatorIDs = [...new Set(input.coordinators.map((entry) => entry.coordinatorSessionID))]
+  const expectedBuilders = [
+    ...new Set(input.coordinators.flatMap((entry) => [...entry.builderSessionIDs])),
+  ]
+  const roots = new Set((input.rootPrompts ?? []).map(normalized))
+  const inbound = new Set(["user", "synthetic"])
+
+  const mainDeliveries = unique.filter(
+    (delivery) =>
+      delivery.sessionID === input.mainSessionID &&
+      inbound.has(delivery.type) &&
+      !roots.has(normalized(delivery.text)),
+  )
+
+  const finals = mainDeliveries.filter((delivery) => finalOutcome(delivery) !== undefined)
+  const stalled = mainDeliveries.filter(isStalledNotice)
+  const failed = mainDeliveries.filter(isFailedNotice)
+  const workerToMain = mainDeliveries.filter((delivery) =>
+    isWorkerCompletion(delivery, input.mainSessionID, expectedBuilders),
+  )
+  const idleToMain = mainDeliveries.filter((delivery) =>
+    isCoordinatorIdle(delivery, input.mainSessionID, coordinatorIDs),
+  )
+  const classified = new Set([...finals, ...stalled, ...failed, ...workerToMain, ...idleToMain])
+  const other = mainDeliveries.filter((delivery) => !classified.has(delivery))
+
+  const coordinatorWorkerCompletions: Record<string, number> = {}
+  const coordinatorBuilderIDs: Record<string, string[]> = {}
+  for (const coordinator of input.coordinators) {
+    const ids = [
+      ...new Set(
+        unique
+          .filter((delivery) => isWorkerCompletion(delivery, coordinator.coordinatorSessionID, []))
+          .map((delivery) => delivery.childID)
+          .filter((id): id is string => typeof id === "string"),
+      ),
+    ]
+    coordinatorBuilderIDs[coordinator.coordinatorSessionID] = ids
+    coordinatorWorkerCompletions[coordinator.coordinatorSessionID] = ids.length
+  }
+
+  return {
+    mainWorkerCompletions: workerToMain.length,
+    mainCoordinatorIdle: idleToMain.length,
+    mainFinal: finals.length,
+    mainFinalOutcomes: finals.map((delivery) => finalOutcome(delivery)!),
+    mainStalled: stalled.length,
+    mainFailed: failed.length,
+    mainOther: other.length,
+    mainUnsolicited: mainDeliveries.length,
+    coordinatorWorkerCompletions,
+    coordinatorBuilderIDs,
+  }
+}
+
+/**
+ * Two verified finals reach main, no worker/coordinator-idle/stalled/failed
+ * delivery leaks to it, and each coordinator receives exactly its own one
+ * builder completion. A third final is an extra delivery, not a retry.
+ */
+export function assertWorktreeMissionDeliveries(
+  counts: WorktreeMissionDeliveryCounts,
+  coordinators: readonly WorktreeMissionCoordinator[],
+): void {
+  if (counts.mainWorkerCompletions !== 0) {
+    throw new SmokeError(
+      "worktree-mission-main-isolation",
+      `main received ${counts.mainWorkerCompletions} worker-completion deliveries`,
+    )
+  }
+  if (counts.mainCoordinatorIdle !== 0) {
+    throw new SmokeError(
+      "worktree-mission-main-isolation",
+      `main received ${counts.mainCoordinatorIdle} coordinator-idle deliveries`,
+    )
+  }
+  if (counts.mainStalled > 0 || counts.mainFailed > 0) {
+    throw new SmokeError(
+      "worktree-mission-notice",
+      `main received ${counts.mainStalled} stalled and ${counts.mainFailed} failed mission notices`,
+    )
+  }
+  if (counts.mainFinal !== 2) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `main received ${counts.mainFinal} final deliveries, expected exactly 2`,
+    )
+  }
+  if (
+    counts.mainFinalOutcomes.length !== 2 ||
+    counts.mainFinalOutcomes.some((outcome) => outcome !== "verified")
+  ) {
+    throw new SmokeError(
+      "worktree-mission-final",
+      `final outcomes were ${counts.mainFinalOutcomes.join(", ") || "none"}, expected two verified`,
+    )
+  }
+  if (counts.mainOther !== 0) {
+    throw new SmokeError(
+      "worktree-mission-other",
+      `main received ${counts.mainOther} deliveries that are not a verified final`,
+    )
+  }
+  if (counts.mainUnsolicited !== 2) {
+    throw new SmokeError(
+      "worktree-mission-other",
+      `main received ${counts.mainUnsolicited} unsolicited deliveries, expected exactly two finals`,
+    )
+  }
+  const seen = new Set<string>()
+  for (const coordinator of coordinators) {
+    if (seen.has(coordinator.coordinatorSessionID)) {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        "two missions share the same coordinator session",
+      )
+    }
+    seen.add(coordinator.coordinatorSessionID)
+    const expected = [...new Set(coordinator.builderSessionIDs)]
+    const received = counts.coordinatorBuilderIDs[coordinator.coordinatorSessionID] ?? []
+    if (expected.length !== 1 || received.length !== 1 || received[0] !== expected[0]) {
+      throw new SmokeError(
+        "worktree-mission-workers",
+        `coordinator ${coordinator.coordinatorSessionID} received ${received.length} worker completions, expected its one builder`,
+      )
+    }
   }
 }
 
@@ -2304,6 +3341,9 @@ export interface MissionTimelineObservation {
   state: string
   notices: string[]
   finalOutcome?: string
+  coordinatorSessionID?: string
+  isolation?: MissionIsolation
+  worktree?: MissionWorktreeRef
   runs: Array<{ id: string; orders: Array<{ id: string; stage: string; stale?: boolean }> }>
 }
 
@@ -2344,11 +3384,27 @@ export function parseMissionTimelines(value: unknown): MissionTimelineObservatio
       isRecord(entry.final) && typeof entry.final.outcome === "string"
         ? entry.final.outcome
         : undefined
+    if (
+      entry.isolation !== undefined &&
+      entry.isolation !== "shared" &&
+      entry.isolation !== "worktree"
+    ) {
+      throw new SmokeError("mission-timeline", "missions RPC returned an unknown isolation mode")
+    }
     return {
       id: entry.id,
       state: entry.state,
       notices,
       ...(final !== undefined ? { finalOutcome: final } : {}),
+      ...(typeof entry.coordinatorSessionID === "string"
+        ? { coordinatorSessionID: entry.coordinatorSessionID }
+        : {}),
+      ...(entry.isolation !== undefined
+        ? { isolation: entry.isolation as MissionIsolation }
+        : {}),
+      ...(entry.worktree !== undefined
+        ? { worktree: parseMissionWorktreeRef(entry.worktree) }
+        : {}),
       runs,
     }
   })
@@ -2657,7 +3713,22 @@ export async function assertPluginDir(pluginDir: string): Promise<string> {
   return resolved
 }
 
-async function createScratch(pluginDir: string = DEFAULT_PLUGIN_DIR): Promise<string> {  // Refuse before mkdir/mkdtemp/write: the prospective child of the smoke root
+/**
+ * The project checkout a scenario runs in. Most scenarios use the scratch root
+ * itself. `worktree-mission` keeps the project and the XDG roots as siblings so
+ * the host's worktree destination (under the data root) cannot be nested inside
+ * the base checkout.
+ */
+export function scratchProjectDirectory(scenario: Scenario, scratch: string): string {
+  const root = resolve(scratch)
+  return scenario === "worktree-mission" ? join(root, "project") : root
+}
+
+async function createScratch(
+  pluginDir: string = DEFAULT_PLUGIN_DIR,
+  scenario?: Scenario,
+): Promise<string> {
+  // Refuse before mkdir/mkdtemp/write: the prospective child of the smoke root
   // must not resolve into or below any real OpenCode directory.
   assertScratchRootIsolation(SMOKE_ROOT)
   assertProspectiveScratch(join(SMOKE_ROOT, "orca-host-smoke-prospective"))
@@ -2670,19 +3741,25 @@ async function createScratch(pluginDir: string = DEFAULT_PLUGIN_DIR): Promise<st
   for (const directory of Object.values(xdg)) {
     await mkdir(join(directory, "opencode"), { recursive: true, mode: 0o700 })
   }
+  const project =
+    scenario === undefined ? scratch : scratchProjectDirectory(scenario, scratch)
+  // worktree-mission keeps the project in a child directory so the host's
+  // worktree destination (under the scratch XDG data root) is a sibling of the
+  // base checkout, never inside it.
+  if (project !== scratch) await mkdir(project, { recursive: true, mode: 0o700 })
   await writeFile(
-    join(scratch, "opencode.json"),
+    join(project, "opencode.json"),
     `${JSON.stringify(buildSmokeConfig(SOURCE_ROOT, pluginDir), null, 2)}\n`,
   )
   await writeFile(
-    join(scratch, "README.md"),
+    join(project, "README.md"),
     "# Orca host smoke\n\nDisposable scratch repository created by `scripts/host-smoke.ts`.\n",
   )
   // Keep the moving server log, isolated data dirs, and result files out of
   // the VCS baseline. Otherwise every log append would look like an
   // unattributed tree change during verification.
   await writeFile(
-    join(scratch, ".gitignore"),
+    join(project, ".gitignore"),
     [
       "server.log",
       "server-restart.log",
@@ -2700,20 +3777,17 @@ async function createScratch(pluginDir: string = DEFAULT_PLUGIN_DIR): Promise<st
   )
 
   const git = (args: string[]): void => {
-    const result = spawnSync("git", args, { cwd: scratch, stdio: "ignore", encoding: "utf8" })
+    const result = spawnSync("git", args, { cwd: project, stdio: "ignore", encoding: "utf8" })
     if (result.status !== 0) throw new SmokeError("scratch", `git ${args[0]} failed`)
   }
   git(["init", "-q"])
+  // The worktree-mission coordinators commit on their mission branches. Give
+  // the scratch repository a local identity so those commits never depend on
+  // the host's global git config.
+  git(["config", "user.name", "Orca Smoke"])
+  git(["config", "user.email", "orca-smoke@example.invalid"])
   git(["add", "-A"])
-  git([
-    "-c",
-    "user.name=Orca Smoke",
-    "-c",
-    "user.email=orca-smoke@example.invalid",
-    "commit",
-    "-qm",
-    "baseline",
-  ])
+  git(["commit", "-qm", "baseline"])
   return scratch
 }
 
@@ -2963,6 +4037,7 @@ async function startServer(
   scratch: string,
   logName = "server.log",
   secrets: readonly string[] = [],
+  cwd: string = scratch,
 ): Promise<ServerHandle> {
   const logPath = join(scratch, logName)
   const env = isolatedOpenCodeEnv(scratch)
@@ -2973,7 +4048,7 @@ async function startServer(
       "opencode",
       ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"],
       {
-        cwd: scratch,
+        cwd,
         env,
         detached: true,
         stdio: ["ignore", logFd, logFd],
@@ -3823,6 +4898,95 @@ export function worktreeDelegatePrompt(): string {
   ].join("\n")
 }
 
+/**
+ * Worktree-mission: main delegates two independent missions with
+ * `isolation: "worktree"`. Each coordinator writes one exact file, verifies it,
+ * commits that file on its own mission branch (the brief grants no other
+ * commit), verifies the clean committed tree again, and reports one verified
+ * final. A commit after verify invalidates the first verdict.
+ */
+export function worktreeMissionPrompt(): string {
+  const briefFor = (file: string, line: string, check: string): string =>
+    [
+      "You are the coordinator for this mission. Do not ask the user anything.",
+      "This mission runs in a dedicated git worktree on its own mission branch.",
+      "Call orca_dispatch exactly once with exactly one orca-builder order:",
+      "",
+      `Order: agent orca-builder, files [${JSON.stringify(file)}], acceptance [${JSON.stringify(check)}].`,
+      `Its prompt must say: create ${file} in the current directory containing exactly this single line and nothing else: ${line}`,
+      `Then run ${check} and confirm it passes.`,
+      "The worker must end with the formal status/summary/files/checks/followups report block and `status: done`.",
+      "",
+      "After the worker completion arrives, call `orca_verify({ runID })` exactly",
+      "once with that run id. Only if verify returns `verified`, commit the file on",
+      "the CURRENT mission branch with `git add " + file + "` and",
+      `\`git commit -m ${JSON.stringify(`worktree mission: ${file}`)}\`. This brief grants a commit`,
+      "only on your own mission branch. Never merge, rebase, push, checkout",
+      "another branch, or delete the worktree or branch.",
+      "",
+      "A commit after verify invalidates that verdict because verify fingerprints",
+      "the working tree. After committing, call `orca_verify({ runID })` a SECOND",
+      "time on the clean committed tree with the same run id. Only if the second",
+      "verify also returns `verified`, escalate the final. The second verify may",
+      "attribute no changed files; that is expected.",
+      "",
+      "Then call",
+      '`orca_escalate({ kind: "final", outcome: "verified", summary, evidence })`',
+      `with evidence naming ${file}, the ${WORKTREE_BRANCH_PREFIX}<name> mission branch, the`,
+      "worktree path, the commits ahead of base, and the exact land command.",
+      "Never escalate a final with outcome unverified or failed here.",
+    ].join("\n")
+
+  const mission = (
+    goal: string,
+    file: string,
+    line: string,
+    check: string,
+  ): Record<string, unknown> => ({
+    goal,
+    brief: briefFor(file, line, check),
+    acceptance: [check],
+    isolation: "worktree",
+  })
+
+  return [
+    `${WORKTREE_MISSION_MARKER}, one after the other, with exactly these two inputs`,
+    "and no other work. Both delegations use isolation worktree.",
+    "",
+    "First delegation:",
+    "```json",
+    JSON.stringify(
+      mission(
+        `Write and commit ${WORKTREE_MISSION_A_FILE} on an isolated mission branch`,
+        WORKTREE_MISSION_A_FILE,
+        WORKTREE_MISSION_A_LINE,
+        WORKTREE_MISSION_A_CHECK,
+      ),
+      null,
+      2,
+    ),
+    "```",
+    "",
+    "Second delegation:",
+    "```json",
+    JSON.stringify(
+      mission(
+        `Write and commit ${WORKTREE_MISSION_B_FILE} on an isolated mission branch`,
+        WORKTREE_MISSION_B_FILE,
+        WORKTREE_MISSION_B_LINE,
+        WORKTREE_MISSION_B_CHECK,
+      ),
+      null,
+      2,
+    ),
+    "```",
+    "",
+    "Do not edit files, do not call orca_dispatch or any worker yourself, and do",
+    "not poll or message either coordinator. After both calls return, reply",
+    "briefly with the two mission ids and their coordinator session ids, then stop.",
+  ].join("\n")
+}
+
 /** The resume note the second main prompt asks `orca_resume` to send. */
 export function stalledResumeNote(): string {
   return [
@@ -4482,6 +5646,22 @@ async function fetchSessionInfo(
   return parseSessionInfo(result.body)
 }
 
+async function fetchSessionMessageItems(
+  client: HttpClient,
+  sessionID: string,
+  phase = "mission-delivery",
+): Promise<unknown[]> {
+  const messages = await collectMessagePages(async (cursor) => {
+    const page = expectOk(
+      await sendShape(client, sessionMessageRequest(sessionID, cursor)),
+      phase,
+      "session messages",
+    )
+    return page.body
+  })
+  return messages.items
+}
+
 async function fetchSessionDeliveries(
   client: HttpClient,
   sessionID: string,
@@ -4498,15 +5678,7 @@ async function fetchSessionDeliveries(
     if (parsed !== undefined) deliveries.push(parsed)
   }
 
-  const messages = await collectMessagePages(async (cursor) => {
-    const page = expectOk(
-      await sendShape(client, sessionMessageRequest(sessionID, cursor)),
-      phase,
-      "session messages",
-    )
-    return page.body
-  })
-  for (const message of messages.items) {
+  for (const message of await fetchSessionMessageItems(client, sessionID, phase)) {
     const delivery = deliveryFromMessage(sessionID, message)
     if (delivery !== undefined) deliveries.push(delivery)
   }
@@ -6736,11 +7908,793 @@ async function runWorktree(
   }
 }
 
+/** Run one git command in the scratch repository and return stdout. */
+export const WORKTREE_MISSION_GIT_TIMEOUT_MS = 15_000
+
+/**
+ * Environment for read-only smoke git calls. Inherited `GIT_DIR`,
+ * `GIT_WORK_TREE`, `GIT_INDEX_FILE`, object/common-directory overrides and the
+ * rest of the `GIT_*` family are dropped so the command can only inspect the
+ * checkout it is run in.
+ */
+export function sanitizedGitEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const clean: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue
+    if (key.startsWith("GIT_")) continue
+    clean[key] = value
+  }
+  return clean
+}
+
+function worktreeMissionGit(directory: string, args: string[]): string {
+  const result = spawnSync("git", args, {
+    cwd: directory,
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+    timeout: WORKTREE_MISSION_GIT_TIMEOUT_MS,
+    env: sanitizedGitEnv(),
+  })
+  if (result.error !== undefined || result.status !== 0) {
+    throw new SmokeError("worktree-mission-git", `git ${args[0]} failed`)
+  }
+  return result.stdout
+}
+
+function readWorktreeMissionBase(
+  project: string,
+  files: readonly string[],
+): WorktreeMissionBaseSnapshot {
+  return {
+    head: worktreeMissionGit(project, ["rev-parse", "HEAD"]).trim(),
+    branch: worktreeMissionGit(project, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+    status: worktreeMissionGit(project, ["--no-optional-locks", "status", "--porcelain"]),
+    index: worktreeMissionGit(project, ["--no-optional-locks", "ls-files", "-s"]),
+    files: files.filter((file) => existsSync(join(project, file))),
+  }
+}
+
+async function readWorktreeBranchSnapshot(
+  project: string,
+  worktree: MissionWorktree,
+  expectedFiles: readonly string[],
+): Promise<WorktreeBranchSnapshot> {
+  const paths = worktreeMissionGit(project, ["ls-tree", "-r", "--name-only", worktree.branch])
+    .split(/\r?\n/)
+    .filter((path) => path.length > 0)
+  const committed: Record<string, string> = {}
+  for (const file of expectedFiles) {
+    if (paths.includes(file)) {
+      committed[file] = worktreeMissionGit(project, ["show", `${worktree.branch}:${file}`])
+    }
+  }
+  const disk: Record<string, string> = {}
+  for (const file of expectedFiles) {
+    const content = await readFile(join(worktree.directory, file), "utf8").catch(() => undefined)
+    if (content !== undefined) disk[file] = content
+  }
+  const commitsAhead = Number(
+    worktreeMissionGit(project, [
+      "rev-list",
+      "--count",
+      `${worktree.baseHead}..${worktree.branch}`,
+    ]).trim(),
+  )
+  return { branch: worktree.branch, directory: worktree.directory, paths, committed, disk, commitsAhead }
+}
+
+interface WorktreeMissionDiscovery {
+  mission: MissionTimelineObservation
+  worktree: MissionWorktree
+  coordinatorSessionID: string
+  builderSessionIDs: string[]
+  orders: RunOrderLike[]
+}
+
+interface WorktreeMissionObservation {
+  missions: MissionTimelineObservation[]
+  discovered: WorktreeMissionDiscovery[]
+  coordinators: WorktreeMissionCoordinator[]
+  counts: WorktreeMissionDeliveryCounts
+  deliveries: DeliveryObservation[]
+  gitWorktrees: GitWorktreeEntry[]
+}
+
+/**
+ * Map each mission to the linked checkout that holds its coordinator. The
+ * `missions` RPC is the mission read model (id/state/final/coordinator); git is
+ * the authority for checkout and branch, and the host's per-directory session
+ * list proves where the coordinator is located.
+ */
+async function discoverWorktreeMissions(
+  client: HttpClient,
+  project: string,
+  missions: readonly MissionTimelineObservation[],
+  gitWorktrees: readonly GitWorktreeEntry[],
+  base: WorktreeMissionBaseSnapshot,
+): Promise<WorktreeMissionDiscovery[]> {
+  const linked = gitWorktrees.filter(
+    (entry) => resolve(entry.directory) !== resolve(project),
+  )
+  if (linked.length > 2) {
+    throw new SmokeError(
+      "worktree-mission-layout",
+      `the scratch repository has ${linked.length} linked worktrees, expected exactly 2`,
+    )
+  }
+  const byCoordinator = new Map<string, MissionTimelineObservation>()
+  for (const mission of missions) {
+    if (mission.coordinatorSessionID !== undefined) {
+      byCoordinator.set(mission.coordinatorSessionID, mission)
+    }
+  }
+  const baseSessions = await fetchSessionList(client, project)
+  const discovered: WorktreeMissionDiscovery[] = []
+  const seenMissions = new Set<string>()
+  for (const entry of linked) {
+    if (entry.detached || entry.branch === undefined) {
+      const sessions = await fetchSessionList(client, entry.directory)
+      if (sessions.some((session) => session.agent === COORDINATOR_AGENT)) {
+        throw new SmokeError(
+          "worktree-mission-branch",
+          `worktree ${entry.directory} is detached instead of on a mission branch`,
+        )
+      }
+      continue
+    }
+    const sessions = await fetchSessionList(client, entry.directory)
+    const coordinators = sessions.filter((session) => session.agent === COORDINATOR_AGENT)
+    if (coordinators.length === 0) continue
+    if (coordinators.length > 1) {
+      throw new SmokeError(
+        "worktree-mission-session",
+        `worktree ${entry.directory} holds ${coordinators.length} coordinators, expected exactly 1`,
+      )
+    }
+    const coordinator = coordinators[0]!
+    const mission = byCoordinator.get(coordinator.id)
+    if (mission === undefined) continue
+    if (mission.isolation !== undefined && mission.isolation !== "worktree") {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        `mission ${mission.id} is ${mission.isolation}, not isolated in a worktree`,
+      )
+    }
+    if (mission.worktree !== undefined) {
+      if (mission.isolation !== "worktree") {
+        throw new SmokeError(
+          "worktree-mission-record",
+          `mission ${mission.id} exposes a worktree but not isolation worktree`,
+        )
+      }
+      if (
+        resolve(mission.worktree.directory) !== resolve(entry.directory) ||
+        mission.worktree.branch !== entry.branch
+      ) {
+        throw new SmokeError(
+          "worktree-mission-layout",
+          `mission ${mission.id} records a worktree that git does not report`,
+        )
+      }
+      if (
+        mission.worktree.baseBranch !== undefined &&
+        mission.worktree.baseBranch !== base.branch
+      ) {
+        throw new SmokeError(
+          "worktree-mission-base",
+          `mission ${mission.id} records base branch ${mission.worktree.baseBranch}, not ${base.branch}`,
+        )
+      }
+      if (
+        mission.worktree.baseHead !== undefined &&
+        mission.worktree.baseHead !== base.head
+      ) {
+        throw new SmokeError(
+          "worktree-mission-base",
+          `mission ${mission.id} records a different base commit`,
+        )
+      }
+      if (
+        mission.worktree.baseDirectory !== undefined &&
+        resolve(mission.worktree.baseDirectory) !== resolve(project)
+      ) {
+        throw new SmokeError(
+          "worktree-mission-base",
+          `mission ${mission.id} records a different base directory`,
+        )
+      }
+    }
+    if (seenMissions.has(mission.id)) {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        `mission ${mission.id} has coordinators in two worktrees`,
+      )
+    }
+    if (
+      coordinator.directory !== undefined &&
+      resolve(coordinator.directory) !== resolve(entry.directory)
+    ) {
+      throw new SmokeError(
+        "worktree-mission-session",
+        `coordinator ${coordinator.id} reports a different directory`,
+      )
+    }
+    if (baseSessions.some((session) => session.id === coordinator.id)) {
+      throw new SmokeError(
+        "worktree-mission-session",
+        `coordinator ${coordinator.id} is located in the base checkout`,
+      )
+    }
+    const runs =
+      (await readMissionRuns(
+        client,
+        entry.directory,
+        coordinator.id,
+        "worktree-mission-state",
+      )) ?? []
+    if (runs.length > 1) {
+      throw new SmokeError(
+        "worktree-mission-workers",
+        `mission ${mission.id} has ${runs.length} runs, expected exactly 1`,
+      )
+    }
+    const orders = runs.flatMap((run) => run.orders ?? [])
+    if (orders.length > 1) {
+      throw new SmokeError(
+        "worktree-mission-workers",
+        `mission ${mission.id} dispatched ${orders.length} orders, expected exactly 1`,
+      )
+    }
+    if (orders[0] !== undefined && orders[0].agent !== WORKTREE_MISSION_AGENT) {
+      throw new SmokeError(
+        "worktree-mission-workers",
+        `mission ${mission.id} dispatched ${orders[0].agent}, not ${WORKTREE_MISSION_AGENT}`,
+      )
+    }
+    const builderSessionIDs = [
+      ...new Set(
+        orders
+          .map((order) => order.childSessionID)
+          .filter((id): id is string => typeof id === "string"),
+      ),
+    ]
+    seenMissions.add(mission.id)
+    discovered.push({
+      mission,
+      worktree: {
+        directory: entry.directory,
+        branch: entry.branch,
+        baseBranch: base.branch,
+        baseHead: base.head,
+      },
+      coordinatorSessionID: coordinator.id,
+      builderSessionIDs,
+      orders,
+    })
+  }
+  return discovered
+}
+
+async function observeWorktreeMissions(
+  client: HttpClient,
+  project: string,
+  mainSessionID: string,
+  base: WorktreeMissionBaseSnapshot,
+  rootPrompts: readonly string[],
+  recorder: EventRecorder,
+): Promise<WorktreeMissionObservation> {
+  const timelines = await readMissionTimelines(
+    client,
+    project,
+    mainSessionID,
+    "worktree-mission-timeline",
+  )
+  // This is a fresh main session, so its missions are the scenario's two.
+  // Exclude any explicitly shared mission; the read model may omit isolation.
+  const missions = timelines.filter((entry) => entry.isolation !== "shared")
+  const gitWorktrees = parseGitWorktreePorcelain(
+    worktreeMissionGit(project, ["worktree", "list", "--porcelain"]),
+  )
+  const discovered = await discoverWorktreeMissions(
+    client,
+    project,
+    missions,
+    gitWorktrees,
+    base,
+  )
+  const coordinators: WorktreeMissionCoordinator[] = discovered.map((entry) => ({
+    missionID: entry.mission.id,
+    coordinatorSessionID: entry.coordinatorSessionID,
+    builderSessionIDs: entry.builderSessionIDs,
+  }))
+
+  const deliveries = [...deliveriesFromEvents(recorder.events)]
+  for (const coordinator of coordinators) {
+    deliveries.push(
+      ...(await fetchSessionDeliveries(
+        client,
+        coordinator.coordinatorSessionID,
+        "worktree-mission-delivery",
+      )),
+    )
+  }
+  deliveries.push(
+    ...(await fetchSessionDeliveries(client, mainSessionID, "worktree-mission-delivery")),
+  )
+  const counts = countWorktreeMissionDeliveries({
+    mainSessionID,
+    coordinators,
+    deliveries,
+    rootPrompts,
+  })
+  return { missions, discovered, coordinators, counts, deliveries, gitWorktrees }
+}
+
+async function waitForWorktreeMissions(
+  client: HttpClient,
+  project: string,
+  mainSessionID: string,
+  base: WorktreeMissionBaseSnapshot,
+  rootPrompt: string,
+  recorder: EventRecorder,
+): Promise<WorktreeMissionObservation> {
+  const deadline = Date.now() + MISSION_COMPLETE_TIMEOUT_MS
+  let last = "no missions"
+  while (Date.now() < deadline) {
+    const observed = await observeWorktreeMissions(
+      client,
+      project,
+      mainSessionID,
+      base,
+      [rootPrompt],
+      recorder,
+    )
+    const { missions, discovered, coordinators, counts, gitWorktrees } = observed
+    if (missions.length > 2) {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        `main delegated ${missions.length} missions, expected exactly 2`,
+      )
+    }
+    if (counts.mainWorkerCompletions > 0 || counts.mainCoordinatorIdle > 0) {
+      throw new SmokeError(
+        "worktree-mission-main-isolation",
+        `main received ${counts.mainWorkerCompletions} worker-completion and ` +
+          `${counts.mainCoordinatorIdle} coordinator-idle deliveries`,
+      )
+    }
+    if (counts.mainStalled > 0 || counts.mainFailed > 0) {
+      throw new SmokeError(
+        "worktree-mission-notice",
+        `main received ${counts.mainStalled} stalled and ${counts.mainFailed} failed notices`,
+      )
+    }
+    if (counts.mainFinal > 2 || counts.mainOther > 0) {
+      throw new SmokeError(
+        "worktree-mission-other",
+        `main received ${counts.mainFinal} finals and ${counts.mainOther} other deliveries`,
+      )
+    }
+    if (counts.mainFinalOutcomes.some((outcome) => outcome !== "verified")) {
+      throw new SmokeError(
+        "worktree-mission-final",
+        `a final outcome was ${counts.mainFinalOutcomes.join(", ")}, expected verified`,
+      )
+    }
+
+    const missionsReady =
+      missions.length === 2 &&
+      missions.every(
+        (mission) =>
+          mission.state === "done" &&
+          mission.finalOutcome === "verified" &&
+          mission.coordinatorSessionID !== undefined,
+      )
+    const discoveredReady =
+      discovered.length === 2 && discovered.every((entry) => entry.builderSessionIDs.length === 1)
+    if (missions.length === 2 && missions.every((mission) => mission.state === "done") && discovered.length !== 2) {
+      throw new SmokeError(
+        "worktree-mission-layout",
+        `both missions finished but only ${discovered.length} were located in isolated worktrees`,
+      )
+    }
+    if (
+      missions.length === 2 &&
+      missions.every((mission) => mission.state === "done") &&
+      discovered.some((entry) => entry.builderSessionIDs.length > 1)
+    ) {
+      throw new SmokeError(
+        "worktree-mission-workers",
+        "a coordinator dispatched more than one builder order",
+      )
+    }
+    last =
+      `missions=${missions.length} done=${missions.filter((mission) => mission.state === "done").length} ` +
+      `discovered=${discovered.length} ` +
+      `workers=${coordinators.map((entry) => entry.builderSessionIDs.length).join("/") || "0"} ` +
+      `finals=${counts.mainFinal} worktrees=${gitWorktrees.length}`
+
+    if (
+      missionsReady &&
+      discoveredReady &&
+      counts.mainFinal === 2 &&
+      counts.mainUnsolicited === 2 &&
+      counts.mainFinalOutcomes.length === 2
+    ) {
+      return observed
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError(
+    "worktree-mission-timeout",
+    `the two isolated missions did not complete in time (${last})`,
+  )
+}
+
+/**
+ * Two missions in one main session, each isolated in its own linked worktree.
+ * Main delegates twice; each coordinator writes one exact file, verifies it,
+ * commits on its mission branch, verifies the clean committed tree again, and
+ * reports one verified final. The base checkout (`project`) must stay on its
+ * original branch with a clean tree, index and neither file; both worktrees and
+ * branches must still exist afterwards. Like every scenario, the scratch root
+ * (`scratch`) is left in place for evidence after the server stops and
+ * credentials are scrubbed.
+ */
+async function runWorktreeMission(
+  client: HttpClient,
+  project: string,
+  scratch: string,
+  handle: ServerHandle,
+): Promise<void> {
+  const doctor = await waitForDoctor(client, project)
+  const expectedFiles = [WORKTREE_MISSION_A_FILE, WORKTREE_MISSION_B_FILE]
+  const expectedLines: Record<string, string> = {
+    [WORKTREE_MISSION_A_FILE]: WORKTREE_MISSION_A_LINE,
+    [WORKTREE_MISSION_B_FILE]: WORKTREE_MISSION_B_LINE,
+  }
+  const expectedBase = {
+    ...readWorktreeMissionBase(project, expectedFiles),
+    files: expectedFiles,
+  }
+  const session = await createRootSession(client, project)
+  const budget = new ProviderBudget(scenarioPromptBudget("worktree-mission"))
+  const prompt = worktreeMissionPrompt()
+  const recorder = await startEventRecorder(client)
+  let counts: WorktreeMissionDeliveryCounts | undefined
+  let missions: MissionTimelineObservation[] = []
+  let coordinators: WorktreeMissionCoordinator[] = []
+  let discovered: WorktreeMissionDiscovery[] = []
+  let records: DelegateWorktreeOutput[] = []
+  let worktreePaths: string[] = []
+  let branches: string[] = []
+
+  try {
+    budget.spend("worktree-mission root prompt")
+    await sendPrompt(client, session.id, prompt, "worktree-mission-root")
+    await waitForMainIdle(client, session.id, 120_000, "worktree-mission-main")
+
+    const observed = await waitForWorktreeMissions(
+      client,
+      project,
+      session.id,
+      expectedBase,
+      prompt,
+      recorder,
+    )
+    missions = observed.missions
+    coordinators = observed.coordinators
+    counts = observed.counts
+    discovered = observed.discovered
+
+    // The mission read model does not expose isolation/worktree, so the
+    // authoritative record is the orca_delegate tool output in main's
+    // transcript. Require its full worktree projection rather than inferring it.
+    const mainMessages = await fetchSessionMessageItems(
+      client,
+      session.id,
+      "worktree-mission-transcript",
+    )
+    const recordsParsed = parseDelegateWorktreeOutputs(mainMessages)
+    records = recordsParsed
+    assertMissionWorktreeRecords(
+      recordsParsed,
+      discovered.map((entry) => ({
+        missionID: entry.mission.id,
+        coordinatorSessionID: entry.coordinatorSessionID,
+        branch: entry.worktree.branch,
+        directory: entry.worktree.directory,
+        baseHead: entry.worktree.baseHead,
+        baseBranch: entry.worktree.baseBranch,
+        baseDirectory: project,
+      })),
+    )
+    assertWorktreeMissionLayout(
+      records.map((record) => ({
+        missionID: record.missionID,
+        isolation: record.isolation,
+        worktree: record.worktree,
+      })),
+      observed.gitWorktrees,
+      { baseDirectory: project, scratchRoot: scratch },
+    )
+    assertWorktreeMissionDeliveries(counts, coordinators)
+
+    const actualBase = readWorktreeMissionBase(project, expectedFiles)
+    assertWorktreeMissionBase(actualBase, expectedBase)
+
+    const snapshots: Record<string, WorktreeBranchSnapshot> = {}
+    const owners: WorktreeMissionFileOwner[] = []
+    for (const entry of discovered) {
+      const worktree = entry.worktree
+      const mergeBase = worktreeMissionGit(project, [
+        "merge-base",
+        expectedBase.head,
+        worktree.branch,
+      ]).trim()
+      if (mergeBase !== expectedBase.head) {
+        throw new SmokeError(
+          "worktree-mission-base",
+          `mission ${entry.mission.id} branch ${worktree.branch} was not cut from the base HEAD`,
+        )
+      }
+      const snapshot = await readWorktreeBranchSnapshot(project, worktree, expectedFiles)
+      snapshots[worktree.branch] = snapshot
+      const owned = expectedFiles.filter((file) => snapshot.paths.includes(file))
+      if (owned.length === 0) {
+        throw new SmokeError(
+          "worktree-mission-files",
+          `branch ${worktree.branch} committed no expected file`,
+        )
+      }
+      const file = owned[0]!
+      if (entry.orders.length !== 1) {
+        throw new SmokeError(
+          "worktree-mission-workers",
+          `mission ${entry.mission.id} has ${entry.orders.length} orders, expected exactly 1`,
+        )
+      }
+      const order = entry.orders[0]!
+      if (
+        order.stage !== "verified" ||
+        order.verdict !== "verified" ||
+        order.stale === true
+      ) {
+        throw new SmokeError(
+          "worktree-mission-workers",
+          `mission ${entry.mission.id} order was not verified (stage=${order.stage}, verdict=${order.verdict ?? "none"})`,
+        )
+      }
+      if (!Array.isArray(order.files) || !order.files.includes(file)) {
+        throw new SmokeError(
+          "worktree-mission-workers",
+          `mission ${entry.mission.id} order did not declare ${file}`,
+        )
+      }
+      // The post-commit verify fingerprints a clean tree, so its attributed
+      // changed files may be empty. The file is proven through git instead.
+      owners.push({
+        missionID: entry.mission.id,
+        branch: worktree.branch,
+        directory: worktree.directory,
+        file,
+        content: expectedLines[file]!,
+      })
+    }
+    worktreePaths = owners.map((owner) => owner.directory)
+    branches = owners.map((owner) => owner.branch)
+    assertWorktreeMissionFiles(owners, snapshots, expectedFiles)
+
+    const merged = mergeDeliveryChannels(observed.deliveries)
+    const finals = merged
+      .filter(
+        (delivery) =>
+          delivery.sessionID === session.id &&
+          (delivery.type === "user" || delivery.type === "synthetic") &&
+          finalDeliveryOutcome(delivery) !== undefined,
+      )
+      .map((delivery) => ({ text: delivery.text }))
+    assertWorktreeMissionFinals(
+      finals,
+      owners.map((owner) => ({
+        missionID: owner.missionID,
+        branch: owner.branch,
+        directory: owner.directory,
+        baseDirectory: project,
+        commitsAhead: snapshots[owner.branch]!.commitsAhead,
+      })),
+    )
+
+    // Discovery only follows the host's per-directory session list; re-read it
+    // once more after the finals to prove each coordinator still lives in its
+    // own worktree and the base checkout lists neither coordinator.
+    const baseSessions = await fetchSessionList(client, project)
+    const locations: Record<string, string> = {}
+    for (const entry of discovered) {
+      const sessions = await fetchSessionList(client, entry.worktree.directory)
+      if (!sessions.some((session) => session.id === entry.coordinatorSessionID)) {
+        throw new SmokeError(
+          "worktree-mission-session",
+          `coordinator ${entry.coordinatorSessionID} is not located in ${entry.worktree.directory}`,
+        )
+      }
+      if (baseSessions.some((session) => session.id === entry.coordinatorSessionID)) {
+        throw new SmokeError(
+          "worktree-mission-session",
+          `coordinator ${entry.coordinatorSessionID} is located in the base checkout`,
+        )
+      }
+      locations[entry.coordinatorSessionID] = entry.worktree.directory
+    }
+
+    // Re-read after every assertion: neither the worktrees nor the branches may
+    // be deleted by a successful mission.
+    const survivingWorktrees = parseGitWorktreePorcelain(
+      worktreeMissionGit(project, ["worktree", "list", "--porcelain"]),
+    )
+    const survivingBranches = worktreeMissionGit(project, [
+      "for-each-ref",
+      "--format=%(refname:short)",
+      "refs/heads",
+    ])
+      .split(/\r?\n/)
+      .filter((branch) => branch.length > 0)
+    const survivalMissions = []
+    for (const owner of owners) {
+      const disk = await readFile(join(owner.directory, owner.file), "utf8").catch(
+        () => undefined,
+      )
+      survivalMissions.push({
+        missionID: owner.missionID,
+        branch: owner.branch,
+        directory: owner.directory,
+        file: owner.file,
+        content: owner.content,
+        disk,
+      })
+    }
+    assertWorktreeMissionSurvived({
+      missions: survivalMissions,
+      gitWorktrees: survivingWorktrees,
+      branches: survivingBranches,
+    })
+
+    const exported = assertDiagnosticsEnvelope(
+      await exportDiagnostics(client, project),
+      forbiddenValues(scratch, handle, [
+        session.id,
+        ...missions.map((mission) => mission.coordinatorSessionID ?? ""),
+        ...coordinators.flatMap((entry) => [...entry.builderSessionIDs]),
+        ...missions.map((mission) => mission.id),
+        ...owners.map((owner) => owner.branch),
+        ...owners.map((owner) => owner.directory),
+        WORKTREE_MISSION_MARKER,
+        WORKTREE_MISSION_A_LINE,
+        WORKTREE_MISSION_B_LINE,
+        WORKTREE_MISSION_A_CHECK,
+        WORKTREE_MISSION_B_CHECK,
+      ]),
+    )
+    assertSetupEvents(exported.events)
+    if (exported.dropped !== 0) {
+      throw new SmokeError(
+        "worktree-mission-diagnostics",
+        `diagnostics dropped ${exported.dropped} events`,
+      )
+    }
+    budget.assert()
+
+    await writeFile(
+      join(scratch, "result.json"),
+      `${JSON.stringify(
+        {
+          scenario: "worktree-mission",
+          verdict: "verified",
+          mainSessionID: session.id,
+          base: actualBase,
+          missions: discovered.map((entry) => ({
+            missionID: entry.mission.id,
+            coordinatorSessionID: entry.coordinatorSessionID,
+            isolation: records.find((record) => record.missionID === entry.mission.id)?.isolation,
+            branch: entry.worktree.branch,
+            worktree: entry.worktree.directory,
+            baseHead: entry.worktree.baseHead,
+            file: owners.find((owner) => owner.missionID === entry.mission.id)?.file,
+            commitsAhead: snapshots[entry.worktree.branch]!.commitsAhead,
+            coordinatorLocation: locations[entry.coordinatorSessionID],
+          })),
+          deliveries: counts,
+          diagnostics: {
+            enabled: exported.enabled,
+            events: exported.events.length,
+            total: exported.total,
+            dropped: exported.dropped,
+          },
+          providerInvocations: budget.used,
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
+    console.log("worktree-mission: verified (2 isolated missions, 2 branches, 2 finals)")
+    console.log(`main: ${session.id}`)
+    console.log(`missions: ${missions.map((mission) => mission.id).join(", ")}`)
+    console.log(`branches: ${branches.join(", ")}`)
+    console.log(`worktrees: ${worktreePaths.join(", ")}`)
+    console.log(
+      `base: ${actualBase.head.slice(0, 12)} on ${actualBase.branch}, clean, neither file present`,
+    )
+    console.log(
+      `finals: ${counts.mainFinal}/2 verified, each names branch, worktree, commits ahead, land command`,
+    )
+    console.log(
+      `main unsolicited deliveries: ${counts.mainUnsolicited} ` +
+        `(final=${counts.mainFinal}, worker=${counts.mainWorkerCompletions}, ` +
+        `coordinator-idle=${counts.mainCoordinatorIdle}, ` +
+        `stalled=${counts.mainStalled}, failed=${counts.mainFailed}, other=${counts.mainOther})`,
+    )
+    console.log(
+      `coordinator worker completions: ${coordinators
+        .map((entry) => `${counts!.coordinatorWorkerCompletions[entry.coordinatorSessionID] ?? 0}/1`)
+        .join(", ")}`,
+    )
+    console.log(`worktrees and branches still present: yes (nothing deleted)`)
+    console.log("records: 2 worktree-isolated orca_delegate outputs (branch, path, base commit)")
+    console.log(`project: ${project}`)
+    console.log(`scratch: ${scratch}`)
+  } catch (error) {
+    const phase = error instanceof SmokeError ? error.phase : "unknown"
+    const message = error instanceof SmokeError ? error.message : "unexpected error"
+    console.error(
+      `deliveries: ${
+        counts === undefined ? "unavailable" : JSON.stringify(counts)
+      }`,
+    )
+    const evidence = {
+      scenario: "worktree-mission",
+      phase,
+      message,
+      mainSessionID: session.id,
+      missions: discovered.map((entry) => ({
+        missionID: entry.mission.id,
+        coordinatorSessionID: entry.coordinatorSessionID,
+        isolation: records.find((record) => record.missionID === entry.mission.id)?.isolation,
+        worktree: entry.worktree,
+      })),
+      branches,
+      worktrees: worktreePaths,
+      providerInvocations: budget.used,
+      base: expectedBase,
+      deliveries: counts,
+      doctor: {
+        ok: doctor.ok,
+        checks: doctor.checks.map((check) => ({
+          name: check.name,
+          ok: check.ok,
+          ...(check.code !== undefined ? { code: check.code } : {}),
+        })),
+      },
+      diagnostics: await safeDiagnosticsSummary(client, project),
+    }
+    await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
+      () => undefined,
+    )
+    throw error
+  } finally {
+    recorder.stop()
+  }
+}
+
 async function runScenario(
   scenario: Scenario,
   pluginDir: string = DEFAULT_PLUGIN_DIR,
 ): Promise<string> {
-  const scratch = await createScratch(pluginDir)
+  const scratch = await createScratch(pluginDir, scenario)
+  const project = scratchProjectDirectory(scenario, scratch)
   activeScratch = scratch
   activeScenario = scenario
   let handle: ServerHandle | undefined
@@ -6752,7 +8706,7 @@ async function runScenario(
     // Refuse before credentials are prepared or a child is spawned.
     assertServerIsolation(scratch, buildServerEnv(scratch))
     credentialSecretsForLog = await prepareProviderCredentials(scenario, scratch)
-    handle = await startServer(scratch, "server.log", credentialSecretsForLog)
+    handle = await startServer(scratch, "server.log", credentialSecretsForLog, project)
     activeHandle = handle
     await waitForAnnouncement(handle)
     client = makeClient(handle)
@@ -6768,7 +8722,12 @@ async function runScenario(
       await redactServerLog(previous)
       if (activeHandle === previous) activeHandle = undefined
       // A separate log keeps the first announcement from being mistaken for the new one.
-      handle = await startServer(scratch, "server-restart.log", credentialSecretsForLog)
+      handle = await startServer(
+        scratch,
+        "server-restart.log",
+        credentialSecretsForLog,
+        project,
+      )
       activeHandle = handle
       await waitForAnnouncement(handle)
       client = makeClient(handle)
@@ -6790,8 +8749,10 @@ async function runScenario(
       await runFailed(client, scratch, handle)
     } else if (scenario === "restart") {
       await runRestart({ client, handle }, scratch, restart)
-    } else {
+    } else if (scenario === "worktree") {
       await runWorktree({ client, handle }, scratch, restart)
+    } else {
+      await runWorktreeMission(client, project, scratch, handle)
     }
     return scratch
   } catch (error) {
@@ -6931,6 +8892,7 @@ export function parseScenarioArg(argv: string[]): ParsedScenario {
     "decision",
     "canonical",
     "worktree",
+    "worktree-mission",
     "stalled-resume",
     "failed",
     "restart",
@@ -6966,6 +8928,10 @@ export function usageText(): string[] {
     "  worktree        hard budget: 1 harness prompt to main; one builder writes",
     "                  smoke.txt in a linked worktree, verify and final run through",
     "                  the coordinator, then a server restart proves the stale view.",
+    "  worktree-mission hard budget: 1 harness prompt to main; two missions each",
+    "                  run in their own linked worktree on an orca/<name> branch,",
+    "                  commit one exact file, re-verify the clean tree, and report",
+    "                  one final with branch, path, commits ahead and landing command.",
     "  stalled-resume  hard budget: 2 harness prompts to main; the first delegates",
     "                  a no-op mission that is nudged once and stalls; the second",
     "                  resumes it, one builder runs, and one verified final arrives.",

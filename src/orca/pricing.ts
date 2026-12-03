@@ -28,6 +28,13 @@ export interface ModelRates {
   output?: number
   cacheRead?: number
   cacheWrite?: number
+  /**
+   * The catalog key these rates were borrowed from, set only when the model has
+   * no price under its own provider and a list price for the same model exists
+   * under another provider (for example a subscription provider whose models
+   * report `cost: []`). Absent for a model's own catalog price.
+   */
+  listPriceFrom?: string
 }
 
 /**
@@ -54,6 +61,21 @@ export interface CostOrder {
 export interface ResolvedCost {
   cost: number | null
   source: "host" | "estimated" | null
+  /** `list-price` when the estimate used rates borrowed from another provider. */
+  basis?: "list-price"
+  /** The catalog key the borrowed rates came from, when `basis` is list-price. */
+  ratesFrom?: string
+  /** Why the figure is unknown; set only when `cost` is null. */
+  reason?: string
+}
+
+/**
+ * The human label that belongs after a dollar figure (or before the reason).
+ * One formatter keeps the final line, status and any other surface in step.
+ */
+export function costLabel(resolved: Pick<ResolvedCost, "source" | "basis">): string {
+  if (resolved.source !== "estimated") return ""
+  return resolved.basis === "list-price" ? "estimated (list price)" : "estimated"
 }
 
 /** One catalog read may take this long before it is abandoned. */
@@ -259,26 +281,186 @@ function modelID(value: Record<string, unknown>): string | undefined {
   return undefined
 }
 
+/** The vendor tokens stripped from a catalog id before it is compared. */
+const VENDOR_WORDS: ReadonlySet<string> = new Set([
+  "amazon",
+  "anthropic",
+  "bedrock",
+  "claude",
+  "cohere",
+  "deepseek",
+  "google",
+  "meta",
+  "microsoft",
+  "mistral",
+  "moonshot",
+  "openai",
+  "qwen",
+  "xai",
+])
+
+/** Parenthesised catalog region tags that do not distinguish a model. */
+const REGION_TAG_RE = /\(\s*(?:global|us|eu|uk|jp|au|ca|in|br|sg|kr|cn|apac|emea|americas|europe|asia)\s*\)/gi
+
+/** A short leading region segment, only when a vendor segment follows it. */
+const REGION_PREFIX_RE = new RegExp(
+  `^(?:global|[a-z]{2,3})\\.(?=(?:${[...VENDOR_WORDS].join("|")})\\.)`,
+)
+
+/** A dotted vendor prefix (`anthropic.`, `openai.`, ...). */
+const VENDOR_DOT_PREFIX_RE = new RegExp(`^(?:${[...VENDOR_WORDS].join("|")})\\.`)
+
+/** A slash vendor prefix (`anthropic/`, `openai/`, ...). */
+const VENDOR_SLASH_PREFIX_RE = new RegExp(`^(?:${[...VENDOR_WORDS].join("|")})/`)
+
+/** A trailing `-vN` or `-vN:M` version suffix. */
+const VERSION_SUFFIX_RE = /-v\d+(?::\d+)?$/
+
+/**
+ * Normalise a model id for cross-provider matching: lowercase, strip a leading
+ * region segment, strip a vendor prefix, and strip a trailing version suffix.
+ * Applied to both the unpriced model and every priced candidate, so the same
+ * model listed as `global.anthropic.claude-haiku-4-5-20251001-v1:0` and
+ * `claude-haiku-4-5-20251001` compares equal.
+ */
+export function normalizeModelID(value: string): string {
+  let id = value.trim().toLowerCase()
+  id = id.replace(REGION_PREFIX_RE, "")
+  id = id.replace(VENDOR_DOT_PREFIX_RE, "")
+  id = id.replace(VENDOR_SLASH_PREFIX_RE, "")
+  id = id.replace(VERSION_SUFFIX_RE, "")
+  return id
+}
+
+/**
+ * Normalise a display name: lowercase, drop parenthesised region tags, and
+ * collapse whitespace. "Claude Fable 5.2 (Global)" becomes "claude fable 5.2".
+ */
+export function normalizeModelName(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(REGION_TAG_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+/**
+ * Every key under which a normalised name may match. A leading vendor word is
+ * optional, so "fable 5.2" also matches "claude fable 5.2" but a name's own
+ * distinguishing words are never dropped.
+ */
+function nameKeys(normalized: string): string[] {
+  const keys = [normalized]
+  const space = normalized.indexOf(" ")
+  if (space > 0) {
+    const first = normalized.slice(0, space)
+    if (VENDOR_WORDS.has(first)) keys.push(normalized.slice(space + 1))
+  }
+  return keys
+}
+
+/** The rate used to order fallback candidates; a missing input rate sorts last. */
+function baseInput(rates: ModelRates): number {
+  return isRate(rates.input) ? rates.input : Number.POSITIVE_INFINITY
+}
+
+interface CatalogModel {
+  key: string
+  id: string
+  name?: string
+  rates?: ModelRates
+}
+
+/** One own-priced model available as a list-price source. */
+interface PricedModel {
+  key: string
+  idKey: string
+  nameKeys: string[]
+  rates: ModelRates
+}
+
 /**
  * Index a `model.list` result by `provider/model`. Malformed models and missing
  * or malformed cost arrays are skipped. Within a cost entry every individually
  * valid rate is kept; a missing or malformed rate stays absent and is never
  * filled with zero. An entry is skipped only when it has no usable rate at all.
+ *
+ * A subscription provider (`claude-agent`, `openai`) reports `cost: []` for
+ * every model. When a model has no usable price under its own provider, this
+ * also looks for the same model's list price under another provider in the same
+ * catalog and stores it under the unpriced model's own key with
+ * `listPriceFrom` set to the source key. Matching is by normalised id, then by
+ * normalised display name with an optional vendor word; never by family or a
+ * prefix. The lowest base input rate wins, with ties broken by catalog key.
  */
 export function ratesFromCatalog(listOutput: unknown): Map<string, ModelRates> {
-  const rates = new Map<string, ModelRates>()
+  const models = new Map<string, CatalogModel>()
+
   for (const item of catalogData(listOutput)) {
     if (!isObject(item)) continue
     const providerID = item.providerID
     if (typeof providerID !== "string" || providerID.trim() === "") continue
     const id = modelID(item)
     if (!id) continue
+    const key = `${providerID.trim()}/${id}`
+    const name =
+      typeof item.name === "string" && item.name.trim() !== ""
+        ? item.name.trim()
+        : undefined
     const chosen = chooseCostEntry(costEntries(item.cost))
-    if (!chosen) continue
-    const modelRates = ratesFromCost(chosen)
-    if (!modelRates) continue
-    rates.set(`${providerID.trim()}/${id}`, modelRates)
+    const modelRates = chosen ? ratesFromCost(chosen) : undefined
+    // Later catalog entries win, matching the previous single-pass behaviour.
+    models.set(key, {
+      key,
+      id,
+      ...(name !== undefined ? { name } : {}),
+      ...(modelRates !== undefined ? { rates: modelRates } : {}),
+    })
   }
+
+  const rates = new Map<string, ModelRates>()
+  const priced: PricedModel[] = []
+  for (const model of models.values()) {
+    if (!model.rates) continue
+    rates.set(model.key, model.rates)
+    priced.push({
+      key: model.key,
+      idKey: normalizeModelID(model.id),
+      nameKeys: model.name !== undefined ? nameKeys(normalizeModelName(model.name)) : [],
+      rates: model.rates,
+    })
+  }
+
+  // Sort once so the lowest list rate is the deterministic first match, and the
+  // remaining order (ties, then key) never depends on catalog order.
+  priced.sort(
+    (left, right) =>
+      baseInput(left.rates) - baseInput(right.rates) || left.key.localeCompare(right.key),
+  )
+
+  const byID = new Map<string, PricedModel>()
+  const byName = new Map<string, PricedModel>()
+  for (const candidate of priced) {
+    if (!byID.has(candidate.idKey)) byID.set(candidate.idKey, candidate)
+    for (const nameKey of candidate.nameKeys) {
+      if (!byName.has(nameKey)) byName.set(nameKey, candidate)
+    }
+  }
+
+  for (const model of models.values()) {
+    if (rates.has(model.key)) continue
+    const idMatch = byID.get(normalizeModelID(model.id))
+    let candidate = idMatch
+    if (!candidate && model.name !== undefined) {
+      for (const nameKey of nameKeys(normalizeModelName(model.name))) {
+        candidate = byName.get(nameKey)
+        if (candidate) break
+      }
+    }
+    if (!candidate) continue
+    rates.set(model.key, { ...candidate.rates, listPriceFrom: candidate.key })
+  }
+
   return rates
 }
 
@@ -373,8 +555,10 @@ function totalTokens(usage: Breakdown): number {
  * - A stored `tokens` total larger than the breakdown means the breakdown is
  *   incomplete or legacy data; it is neither a zero nor safe to estimate.
  * - Otherwise a known breakdown with a catalog rate for the session model is
- *   estimated locally and labelled as such.
- * - Everything unknown stays `null`; it is never presented as a real `0`.
+ *   estimated locally and labelled as such. Rates borrowed from another
+ *   provider's list price carry `basis: "list-price"` and their source key.
+ * - Everything unknown stays `null` with a short `reason`; it is never
+ *   presented as a real `0`.
  */
 export function resolveCost(
   order: CostOrder,
@@ -406,24 +590,71 @@ export function resolveCost(
     }
   }
 
-  if (incomplete) return { cost: null, source: null }
-
-  if (usage !== undefined) {
-    const sessionModel = order.sessionModel
-    const model =
-      typeof sessionModel === "string" && sessionModel.trim() !== ""
-        ? baseModel(sessionModel)
-        : undefined
-    const modelRates = model !== undefined ? rates.get(model) : undefined
-    if (modelRates) {
-      const estimated = estimateCost(usage, modelRates)
-      if (estimated !== undefined) {
-        return { cost: estimated, source: "estimated" }
-      }
+  if (incomplete) {
+    return {
+      cost: null,
+      source: null,
+      reason: "incomplete breakdown (stored total larger than breakdown)",
     }
   }
 
-  return { cost: null, source: null }
+  if (usage === undefined) {
+    // A legacy total-only record, or a session with no usage at all, has no
+    // breakdown to price. The figure is unknown, never a fabricated zero.
+    if (tokens !== undefined && tokens > 0) {
+      return { cost: null, source: null, reason: "no token breakdown (total-only/legacy)" }
+    }
+    return { cost: null, source: null, reason: "no token breakdown" }
+  }
+
+  const sessionModel = order.sessionModel
+  const model =
+    typeof sessionModel === "string" && sessionModel.trim() !== ""
+      ? baseModel(sessionModel)
+      : undefined
+  if (model === undefined) {
+    return { cost: null, source: null, reason: "no model recorded for the session" }
+  }
+
+  if (rates.size === 0) {
+    return { cost: null, source: null, reason: "host catalog unavailable" }
+  }
+
+  const modelRates = rates.get(model)
+  if (!modelRates) {
+    return {
+      cost: null,
+      source: null,
+      reason: `no price for ${model} in the host catalog`,
+    }
+  }
+
+  const estimated = estimateCost(usage, modelRates)
+  if (estimated === undefined) {
+    const missing = missingRateName(usage, modelRates)
+    return {
+      cost: null,
+      source: null,
+      reason: `no ${missing ?? "usable"} rate for ${model}`,
+    }
+  }
+
+  return {
+    cost: estimated,
+    source: "estimated",
+    ...(modelRates.listPriceFrom !== undefined
+      ? { basis: "list-price" as const, ratesFrom: modelRates.listPriceFrom }
+      : {}),
+  }
+}
+
+/** The first rate a breakdown needs that the catalog entry does not provide. */
+function missingRateName(usage: Breakdown, rates: ModelRates): string | undefined {
+  if (usage.input > 0 && !isRate(rates.input)) return "input"
+  if ((usage.output > 0 || usage.reasoning > 0) && !isRate(rates.output)) return "output"
+  if (usage.cacheRead > 0 && !isRate(rates.cacheRead)) return "cache-read"
+  if (usage.cacheWrite > 0 && !isRate(rates.cacheWrite)) return "cache-write"
+  return undefined
 }
 
 /** Compact USD display: `$0.42`, `$12.30`, `<$0.01`, or `$0.00` for exact zero. */

@@ -80,13 +80,14 @@ function verifiedLedger(verified: boolean, fingerprint?: string) {
         orders: [
           verified
             ? {
+                files: ["src/a.ts"],
                 stage: "verified",
                 verify: {
                   verdict: "verified",
                   ...(fingerprint !== undefined ? { fingerprint } : {}),
                 },
               }
-            : { stage: "returned" },
+            : { files: ["src/a.ts"], stage: "returned" },
         ],
       },
     ],
@@ -1794,6 +1795,24 @@ describe("terminal invariants", () => {
   })
 })
 
+describe("orca_delegate isolation default", () => {
+  test("defaults to shared isolation and records it additively", async () => {
+    const harness = createHarness()
+    const runtime = await setup(harness)
+    try {
+      const delegated = await delegate(harness, runtime)
+      expect(delegated.output.isolation).toBe("shared")
+      expect(delegated.output.worktree).toBeUndefined()
+      const mission = await runtime.missions.get(delegated.output.missionID)
+      expect(mission?.isolation).toBe("shared")
+      expect(mission?.worktree).toBeUndefined()
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+})
+
 describe("verified finals", () => {
   test("rejects verified when no run is rooted at the coordinator", async () => {
     const harness = createHarness()
@@ -1837,8 +1856,8 @@ describe("verified finals", () => {
 
   test("rejects verified when a verdict or fingerprint is missing", async () => {
     for (const order of [
-      { stage: "verified" },
-      { stage: "verified", verify: { verdict: "verified" } },
+      { files: ["src/a.ts"], stage: "verified" },
+      { files: ["src/a.ts"], stage: "verified", verify: { verdict: "verified" } },
     ]) {
       const harness = createHarness()
       const ledger = {
@@ -1961,6 +1980,7 @@ describe("verified finals", () => {
           rootSessionID: root,
           orders: [
             {
+              files: ["src/a.ts"],
               stage: "verified",
               verify: { verdict: "verified", fingerprint },
             },
@@ -1988,6 +2008,296 @@ describe("verified finals", () => {
     } finally {
       await runtime.stop()
       await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("accepts verified with a reviewed report-only run alongside a proof write run", async () => {
+    const harness = createHarness()
+    const fingerprint = await currentTreeFingerprint(harness.ctx)
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_write",
+          rootSessionID: root,
+          orders: [
+            {
+              files: ["src/a.ts"],
+              stage: "verified",
+              verify: { verdict: "verified", fingerprint },
+            },
+          ],
+        },
+        {
+          id: "run_reports",
+          rootSessionID: root,
+          orders: [
+            {
+              files: [],
+              stage: "returned",
+              verify: { verdict: "reviewed", fingerprint },
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const final = await escalate(harness, delegated.output.coordinatorSessionID, {
+        kind: "final",
+        outcome: "verified",
+        summary: "Proven by writes, reports reviewed.",
+      })
+      expect(final.output.delivered).toBe(true)
+      expect(mainPrompts(harness)[0]!.text).toContain("finished: verified")
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("rejects verified when only reviewed report-only runs exist", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_reports",
+          rootSessionID: root,
+          orders: [
+            { files: [], stage: "returned", verify: { verdict: "reviewed" } },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      await expect(
+        escalate(harness, delegated.output.coordinatorSessionID, {
+          kind: "final",
+          outcome: "verified",
+          summary: "Reviews are not proof.",
+        }),
+      ).rejects.toThrow(/orca_verify/)
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("rejects verified when a report-only order in a proof run is not reviewed", async () => {
+    const harness = createHarness()
+    const fingerprint = await currentTreeFingerprint(harness.ctx)
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_mixed",
+          rootSessionID: root,
+          orders: [
+            {
+              files: ["src/a.ts"],
+              stage: "verified",
+              verify: { verdict: "verified", fingerprint },
+            },
+            { files: [], stage: "returned", verify: { verdict: "unverified" } },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      await expect(
+        escalate(harness, delegated.output.coordinatorSessionID, {
+          kind: "final",
+          outcome: "verified",
+          summary: "One report was not reviewed.",
+        }),
+      ).rejects.toThrow(/orca_verify/)
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("rejects verified when a blocking report-only run is rooted at the coordinator", async () => {
+    const harness = createHarness()
+    const fingerprint = await currentTreeFingerprint(harness.ctx)
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_write",
+          rootSessionID: root,
+          orders: [
+            {
+              files: ["src/a.ts"],
+              stage: "verified",
+              verify: { verdict: "verified", fingerprint },
+            },
+          ],
+        },
+        {
+          id: "run_report_failed",
+          rootSessionID: root,
+          orders: [{ files: [], stage: "failed" }],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      await expect(
+        escalate(harness, delegated.output.coordinatorSessionID, {
+          kind: "final",
+          outcome: "verified",
+          summary: "A blocking report exists.",
+        }),
+      ).rejects.toThrow(/orca_verify/)
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("accepts a reviewed run whose evidence is current and inside a write scope", async () => {
+    const harness = createHarness()
+    const fingerprint = await currentTreeFingerprint(harness.ctx)
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_write",
+          rootSessionID: root,
+          orders: [
+            {
+              files: ["src/a.ts"],
+              stage: "verified",
+              verify: { verdict: "verified", fingerprint },
+            },
+          ],
+        },
+        {
+          id: "run_review",
+          rootSessionID: root,
+          orders: [
+            {
+              files: [],
+              stage: "returned",
+              verify: {
+                verdict: "reviewed",
+                fingerprint,
+                unattributed: ["src/a.ts"],
+              },
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const final = await escalate(harness, delegated.output.coordinatorSessionID, {
+        kind: "final",
+        outcome: "verified",
+        summary: "Review evidence is current.",
+      })
+      expect(final.output.delivered).toBe(true)
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("rejects a reviewed run whose unattributed path no write order covers", async () => {
+    const harness = createHarness()
+    const fingerprint = await currentTreeFingerprint(harness.ctx)
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_write",
+          rootSessionID: root,
+          orders: [
+            {
+              files: ["src/a.ts"],
+              stage: "verified",
+              verify: { verdict: "verified", fingerprint },
+            },
+          ],
+        },
+        {
+          id: "run_review",
+          rootSessionID: root,
+          orders: [
+            {
+              files: [],
+              stage: "returned",
+              verify: {
+                verdict: "reviewed",
+                fingerprint,
+                unattributed: ["stray.txt"],
+              },
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      await expect(
+        escalate(harness, delegated.output.coordinatorSessionID, {
+          kind: "final",
+          outcome: "verified",
+          summary: "Review evidence contains a stray path.",
+        }),
+      ).rejects.toThrow(/stray\.txt/)
+      expect(mainPrompts(harness)).toHaveLength(0)
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("rejects a reviewed run with a stale or missing evidence fingerprint", async () => {
+    for (const verify of [
+      { verdict: "reviewed", unattributed: [] },
+      { verdict: "reviewed", fingerprint: "old_tree", unattributed: [] },
+    ]) {
+      const harness = createHarness()
+      const fingerprint = await currentTreeFingerprint(harness.ctx)
+      const ledger = {
+        list: async (root: string) => [
+          {
+            id: "run_write",
+            rootSessionID: root,
+            orders: [
+              {
+                files: ["src/a.ts"],
+                stage: "verified",
+                verify: { verdict: "verified", fingerprint },
+              },
+            ],
+          },
+          {
+            id: "run_review",
+            rootSessionID: root,
+            orders: [{ files: [], stage: "returned", verify }],
+          },
+        ],
+      }
+      const runtime = await setup(harness, undefined, { ledger })
+      try {
+        const delegated = await delegate(harness, runtime)
+        await expect(
+          escalate(harness, delegated.output.coordinatorSessionID, {
+            kind: "final",
+            outcome: "verified",
+            summary: "Review evidence is stale.",
+          }),
+        ).rejects.toThrow(/run_review|orca_verify/)
+      } finally {
+        await runtime.stop()
+        await disposeRegistrations(runtime.registrations)
+      }
     }
   })
 

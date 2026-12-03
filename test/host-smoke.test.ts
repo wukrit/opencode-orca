@@ -37,6 +37,15 @@ import {
   assertStalledResumeComplete,
   assertStalledWindow,
   assertWorktreeVerified,
+  assertWorktreeFinalReport,
+  assertMissionWorktreeRecords,
+  assertLinkedWorktreeScope,
+  assertWorktreeMissionBase,
+  assertWorktreeMissionDeliveries,
+  assertWorktreeMissionFiles,
+  assertWorktreeMissionFinals,
+  assertWorktreeMissionLayout,
+  assertWorktreeMissionSurvived,
   buildServerEnv,
   buildSmokeConfig,
   canonicalPrompt,
@@ -47,6 +56,7 @@ import {
   countEvents,
   countMissionControlDeliveries,
   countMissionDeliveries,
+  countWorktreeMissionDeliveries,
   credentialSecrets,
   decisionAnswerPrompt,
   decisionHasAssistantAfter,
@@ -74,7 +84,12 @@ import {
   parseMissionTimelines,
   parseDecisionAnswer,
   parseDecisionReplayDump,
+  parseDelegateWorktreeOutputs,
+  parseGitWorktreePorcelain,
+  parseMissionWorktree,
+  parseMissionWorktreeRef,
   parseScenarioArg,
+  parseWorktreeFinalReport,
   parseServerAnnouncement,
   parseSessionInfo,
   parseSessionList,
@@ -86,9 +101,11 @@ import {
   resumeMissionID,
   rpcErrorLabel,
   rpcOutput,
+  sanitizedGitEnv,
   SCENARIO_PROMPT_BUDGETS,
   scenarioPromptBudget,
   scratchXdgPaths,
+  scratchProjectDirectory,
   scrubCredentialDatabase,
   sessionGetRequest,
   sessionInboxRequest,
@@ -104,9 +121,17 @@ import {
   worktreeCreateRequest,
   worktreeDelegatePrompt,
   worktreeListRequest,
+  worktreeMissionPrompt,
+  worktreeMissionPromptBudget,
+  WORKTREE_BRANCH_PREFIX,
   type DeliveryObservation,
   type DiagnosticEvent,
   type IsolationPaths,
+  type MissionWorktree,
+  type WorktreeBranchSnapshot,
+  type WorktreeMissionBaseSnapshot,
+  type WorktreeMissionCoordinator,
+  type WorktreeMissionLayoutMission,
 } from "../scripts/host-smoke.ts"
 import { DOCTOR_CHECK_NAMES } from "../src/orca/doctor.ts"
 
@@ -516,9 +541,14 @@ describe("host smoke mission helpers", () => {
     expect(() => parseScenarioArg(["--wat"])).toThrow(/unknown argument/)
     expect(ACTIVE_SCENARIOS.has("canonical")).toBe(true)
     expect(ACTIVE_SCENARIOS.has("worktree")).toBe(true)
+    expect(ACTIVE_SCENARIOS.has("worktree-mission")).toBe(true)
     expect(ACTIVE_SCENARIOS.has("stalled-resume")).toBe(true)
     expect(ACTIVE_SCENARIOS.has("failed")).toBe(true)
     expect(ACTIVE_SCENARIOS.has("restart")).toBe(true)
+    expect(parseScenarioArg(["--scenario", "worktree-mission"])).toEqual({
+      scenario: "worktree-mission",
+      help: false,
+    })
   })
 
   test("enforces a hard provider budget before every prompt", () => {
@@ -2330,12 +2360,14 @@ describe("host smoke lifecycle helpers", () => {
       decision: 2,
       canonical: 1,
       worktree: 1,
+      "worktree-mission": 1,
       "stalled-resume": 2,
       failed: 1,
       restart: 2,
     } as const
     expect(SCENARIO_PROMPT_BUDGETS).toEqual(expected)
     const usage = usageText().join("\n")
+    expect(usage).toContain("worktree-mission")
     for (const [scenario, budget] of Object.entries(expected)) {
       expect(scenarioPromptBudget(scenario as keyof typeof expected)).toBe(budget)
       const noun = budget === 1 ? "prompt" : "prompts"
@@ -2428,6 +2460,17 @@ describe("host smoke lifecycle helpers", () => {
     expect(resumePrompt).toContain(MISSION)
     expect(resumePrompt).toContain("RESUME-NOTE")
     expect(failedPrompt()).toContain("sleep 180")
+    const worktreeMission = worktreeMissionPrompt()
+    expect(worktreeMission).toContain("Call the orca_delegate tool exactly twice")
+    expect(worktreeMission).toContain('"isolation": "worktree"')
+    expect(worktreeMission).toContain("wt-a.txt")
+    expect(worktreeMission).toContain("wt-b.txt")
+    expect(worktreeMission).toContain("git commit")
+    expect(worktreeMission).toContain("land command")
+    expect(worktreeMission).toContain("SECOND")
+    expect(worktreeMission.split("orca_verify").length - 1).toBe(4)
+    expect(worktreeMissionPromptBudget()).toBe(SCENARIO_PROMPT_BUDGETS["worktree-mission"])
+    expect(WORKTREE_BRANCH_PREFIX).toBe("orca/")
   })
 
   test("replays stalled-resume, failed, and restart dumps offline", () => {
@@ -2495,6 +2538,899 @@ describe("host smoke lifecycle helpers", () => {
     ).toThrow(/needs missionID/)
   })
 
+})
+
+describe("host smoke worktree mission helpers", () => {
+  const BASE_HEAD = "a".repeat(40)
+  const BASE_BRANCH = "main"
+  const BRANCH_A = "orca/mis_aaaa"
+  const BRANCH_B = "orca/mis_bbbb"
+  const ROOT = "/var/tmp/opencode"
+  const BASE_DIR = "/var/tmp/opencode/scratch"
+  const DIR_A = "/var/tmp/opencode/scratch-worktrees/mis_a"
+  const DIR_B = "/var/tmp/opencode/scratch-worktrees/mis_b"
+  const FILE_A = "wt-a.txt"
+  const FILE_B = "wt-b.txt"
+  const LINE_A = "worktree mission a 2d4e"
+  const LINE_B = "worktree mission b 6f81"
+
+  function worktree(branch: string, directory: string): MissionWorktree {
+    return { directory, branch, baseBranch: BASE_BRANCH, baseHead: BASE_HEAD }
+  }
+
+  const layoutMissions: WorktreeMissionLayoutMission[] = [
+    {
+      missionID: "mis_aaaa",
+      isolation: "worktree",
+      worktree: worktree(BRANCH_A, DIR_A),
+    },
+    {
+      missionID: "mis_bbbb",
+      isolation: "worktree",
+      worktree: worktree(BRANCH_B, DIR_B),
+    },
+  ]
+
+  const gitWorktrees = [
+    {
+      directory: BASE_DIR,
+      head: BASE_HEAD,
+      branch: BASE_BRANCH,
+      detached: false,
+    },
+    { directory: DIR_A, head: "b".repeat(40), branch: BRANCH_A, detached: false },
+    { directory: DIR_B, head: "c".repeat(40), branch: BRANCH_B, detached: false },
+  ]
+
+  const scope = { baseDirectory: BASE_DIR, scratchRoot: ROOT }
+
+  function base(
+    overrides: Partial<WorktreeMissionBaseSnapshot> = {},
+  ): WorktreeMissionBaseSnapshot {
+    return {
+      head: BASE_HEAD,
+      branch: BASE_BRANCH,
+      status: "",
+      index: "100644 abc123 0\tREADME.md\n",
+      files: [],
+      ...overrides,
+    }
+  }
+
+  function snapshot(
+    branch: string,
+    directory: string,
+    file: string,
+    content: string,
+    overrides: Partial<WorktreeBranchSnapshot> = {},
+  ): WorktreeBranchSnapshot {
+    return {
+      branch,
+      directory,
+      paths: [file],
+      committed: { [file]: `${content}\n` },
+      disk: { [file]: `${content}\n` },
+      commitsAhead: 1,
+      ...overrides,
+    }
+  }
+
+  const owners = [
+    {
+      missionID: "mis_aaaa",
+      branch: BRANCH_A,
+      directory: DIR_A,
+      file: FILE_A,
+      content: LINE_A,
+    },
+    {
+      missionID: "mis_bbbb",
+      branch: BRANCH_B,
+      directory: DIR_B,
+      file: FILE_B,
+      content: LINE_B,
+    },
+  ]
+
+  function finalText(
+    missionID: string,
+    branch: string,
+    directory: string,
+    ahead = 1,
+    land = `git -C ${BASE_DIR} merge --ff-only ${branch}`,
+  ): string {
+    return [
+      `[orca] Mission ${missionID} finished: verified`,
+      "Goal: isolated mission",
+      "Summary: committed the exact file",
+      `Branch: ${branch}`,
+      `Worktree: ${directory}`,
+      `Commits ahead of ${BASE_BRANCH}: ${ahead}`,
+      `Landing (not done by Orca): main or the human must run \`${land}\`.`,
+      "Evidence:",
+      `- ${branch}`,
+    ].join("\n")
+  }
+
+  test("keeps the worktree-mission project and XDG roots as siblings", () => {
+    const root = "/var/tmp/opencode/scratch"
+    expect(scratchProjectDirectory("worktree-mission", root)).toBe(join(root, "project"))
+    expect(scratchProjectDirectory("doctor", root)).toBe(root)
+    const data = scratchXdgPaths(root).data
+    expect(data.startsWith(`${join(root, "project")}/`)).toBe(false)
+    expect(data.startsWith(`${root}/`)).toBe(true)
+  })
+
+  test("parses git worktrees and isolated mission records", () => {
+    const porcelain = [
+      "worktree /var/tmp/opencode/scratch",
+      `HEAD ${BASE_HEAD}`,
+      "branch refs/heads/main",
+      "",
+      "worktree /var/tmp/opencode/scratch-worktrees/mis_a",
+      `HEAD ${"b".repeat(40)}`,
+      `branch refs/heads/${BRANCH_A}`,
+      "",
+      "worktree /var/tmp/opencode/detached",
+      `HEAD ${"c".repeat(40)}`,
+      "detached",
+      "",
+    ].join("\n")
+    const parsed = parseGitWorktreePorcelain(porcelain)
+    expect(parsed).toHaveLength(3)
+    expect(parsed[1]).toEqual({
+      directory: DIR_A,
+      head: "b".repeat(40),
+      branch: BRANCH_A,
+      detached: false,
+    })
+    expect(parsed[2]!.detached).toBe(true)
+    expect(parsed[2]!.branch).toBeUndefined()
+    expect(() => parseGitWorktreePorcelain("")).toThrow(/no checkouts/)
+    expect(() => parseGitWorktreePorcelain("worktree relative/path\n")).toThrow(/absolute/)
+
+    expect(parseMissionWorktree(worktree(BRANCH_A, DIR_A))).toEqual({
+      directory: DIR_A,
+      branch: BRANCH_A,
+      baseBranch: BASE_BRANCH,
+      baseHead: BASE_HEAD,
+    })
+    expect(
+      parseMissionWorktreeRef({ directory: DIR_A, branch: BRANCH_A, baseBranch: BASE_BRANCH }),
+    ).toEqual({ directory: DIR_A, branch: BRANCH_A, baseBranch: BASE_BRANCH })
+    expect(() =>
+      parseMissionWorktree({ directory: "relative", branch: BRANCH_A, baseHead: BASE_HEAD }),
+    ).toThrow(/absolute directory/)
+    expect(() =>
+      parseMissionWorktree({ directory: DIR_A, branch: "orca/a b", baseHead: BASE_HEAD }),
+    ).toThrow(/no branch/)
+    expect(() => parseMissionWorktree({ directory: DIR_A, branch: BRANCH_A })).toThrow(
+      /no base commit/,
+    )
+
+    const timelines = parseMissionTimelines({
+      output: {
+        missions: [
+          {
+            id: "mis_aaaa",
+            state: "done",
+            notices: [],
+            coordinatorSessionID: "ses_coord",
+            isolation: "worktree",
+            worktree: worktree(BRANCH_A, DIR_A),
+            final: { outcome: "verified" },
+            runs: [],
+          },
+        ],
+      },
+    })
+    expect(timelines[0]).toMatchObject({
+      id: "mis_aaaa",
+      coordinatorSessionID: "ses_coord",
+      isolation: "worktree",
+      worktree: { directory: DIR_A, branch: BRANCH_A, baseBranch: BASE_BRANCH },
+      finalOutcome: "verified",
+    })
+    expect(() =>
+      parseMissionTimelines({
+        output: { missions: [{ id: "mis_x", state: "done", isolation: "bogus" }] },
+      }),
+    ).toThrow(/unknown isolation/)
+  })
+
+  test("requires two distinct isolated worktrees on orca branches", () => {
+    expect(() => assertWorktreeMissionLayout(layoutMissions, gitWorktrees)).not.toThrow()
+    expect(() =>
+      assertWorktreeMissionLayout(layoutMissions, gitWorktrees, scope),
+    ).not.toThrow()
+
+    expect(() => assertLinkedWorktreeScope(DIR_A, scope)).not.toThrow()
+    expect(() => assertLinkedWorktreeScope(BASE_DIR, scope)).toThrow(/is the base checkout/)
+    expect(() =>
+      assertLinkedWorktreeScope(`${BASE_DIR}/nested`, scope),
+    ).toThrow(/nested inside the base checkout/)
+    expect(() => assertLinkedWorktreeScope(ROOT, scope)).toThrow(/ancestor of the base checkout/)
+    expect(() =>
+      assertLinkedWorktreeScope("/var/tmp/elsewhere/wt", scope),
+    ).toThrow(/outside the scratch root/)
+    expect(() =>
+      assertWorktreeMissionLayout(
+        layoutMissions,
+        [
+          ...gitWorktrees,
+          {
+            directory: `${BASE_DIR}/nested`,
+            head: "d".repeat(40),
+            branch: "orca/mis_nest",
+            detached: false,
+          },
+        ],
+        scope,
+      ),
+    ).toThrow(/nested inside the base checkout/)
+    expect(() =>
+      assertWorktreeMissionLayout(
+        layoutMissions,
+        [
+          ...gitWorktrees,
+          {
+            directory: "/var/tmp/elsewhere/wt",
+            head: "d".repeat(40),
+            branch: "orca/mis_out",
+            detached: false,
+          },
+        ],
+        scope,
+      ),
+    ).toThrow(/outside the scratch root/)
+
+    const sharedWorktree: WorktreeMissionLayoutMission[] = [
+      layoutMissions[0]!,
+      {
+        ...layoutMissions[1]!,
+        worktree: { ...layoutMissions[1]!.worktree!, directory: DIR_A },
+      },
+    ]
+    expect(() => assertWorktreeMissionLayout(sharedWorktree, gitWorktrees)).toThrow(
+      /share the same worktree/,
+    )
+
+    const wrongPrefix: WorktreeMissionLayoutMission[] = [
+      layoutMissions[0]!,
+      {
+        ...layoutMissions[1]!,
+        worktree: { ...layoutMissions[1]!.worktree!, branch: "feature/mis_bbbb" },
+      },
+    ]
+    expect(() => assertWorktreeMissionLayout(wrongPrefix, gitWorktrees)).toThrow(/expected orca\//)
+
+    const sharedBranch: WorktreeMissionLayoutMission[] = [
+      layoutMissions[0]!,
+      {
+        ...layoutMissions[1]!,
+        worktree: { ...layoutMissions[1]!.worktree!, branch: BRANCH_A },
+      },
+    ]
+    expect(() => assertWorktreeMissionLayout(sharedBranch, gitWorktrees)).toThrow(/share branch/)
+
+    const notIsolated: WorktreeMissionLayoutMission[] = [
+      layoutMissions[0]!,
+      { ...layoutMissions[1]!, isolation: "shared" },
+    ]
+    expect(() => assertWorktreeMissionLayout(notIsolated, gitWorktrees)).toThrow(/not isolated/)
+    expect(() => assertWorktreeMissionLayout([layoutMissions[0]!], gitWorktrees)).toThrow(
+      /two isolated missions/,
+    )
+  })
+
+  test("proves the base checkout was never modified", () => {
+    expect(() => assertWorktreeMissionBase(base(), base())).not.toThrow()
+    expect(() =>
+      assertWorktreeMissionBase(base({ head: "d".repeat(40) }), base()),
+    ).toThrow(/HEAD changed/)
+    expect(() =>
+      assertWorktreeMissionBase(base({ branch: "feature" }), base()),
+    ).toThrow(/left branch main/)
+    expect(() =>
+      assertWorktreeMissionBase(base({ status: " M README.md\n" }), base()),
+    ).toThrow(/uncommitted changes/)
+    expect(() =>
+      assertWorktreeMissionBase(base({ index: "100644 def456 0\tREADME.md\n" }), base()),
+    ).toThrow(/index changed/)
+    expect(() =>
+      assertWorktreeMissionBase(base({ files: [FILE_A] }), base({ files: [FILE_A, FILE_B] })),
+    ).toThrow(/contains wt-a.txt/)
+  })
+
+  test("places each committed file only on its own branch and worktree", () => {
+    const branches = {
+      [BRANCH_A]: snapshot(BRANCH_A, DIR_A, FILE_A, LINE_A),
+      [BRANCH_B]: snapshot(BRANCH_B, DIR_B, FILE_B, LINE_B),
+    }
+    expect(() => assertWorktreeMissionFiles(owners, branches, [FILE_A, FILE_B])).not.toThrow()
+
+    const wrongBranch = {
+      ...branches,
+      [BRANCH_A]: snapshot(BRANCH_A, DIR_A, FILE_A, LINE_A, {
+        paths: [FILE_A, FILE_B],
+        committed: { [FILE_A]: `${LINE_A}\n`, [FILE_B]: `${LINE_B}\n` },
+      }),
+    }
+    expect(() =>
+      assertWorktreeMissionFiles(owners, wrongBranch, [FILE_A, FILE_B]),
+    ).toThrow(/wrong branch/)
+
+    const wrongWorktree = {
+      ...branches,
+      [BRANCH_A]: snapshot(BRANCH_A, DIR_A, FILE_A, LINE_A, {
+        disk: { [FILE_A]: `${LINE_A}\n`, [FILE_B]: `${LINE_B}\n` },
+      }),
+    }
+    expect(() =>
+      assertWorktreeMissionFiles(owners, wrongWorktree, [FILE_A, FILE_B]),
+    ).toThrow(/wrong worktree/)
+
+    const wrongContent = {
+      ...branches,
+      [BRANCH_A]: snapshot(BRANCH_A, DIR_A, FILE_A, `${LINE_A} edited`),
+    }
+    expect(() =>
+      assertWorktreeMissionFiles(owners, wrongContent, [FILE_A, FILE_B]),
+    ).toThrow(/does not contain exactly/)
+
+    const uncommitted = {
+      ...branches,
+      [BRANCH_A]: snapshot(BRANCH_A, DIR_A, FILE_A, LINE_A, { paths: [] }),
+    }
+    expect(() =>
+      assertWorktreeMissionFiles(owners, uncommitted, [FILE_A, FILE_B]),
+    ).toThrow(/not committed on branch/)
+
+    const noCommits = {
+      ...branches,
+      [BRANCH_B]: snapshot(BRANCH_B, DIR_B, FILE_B, LINE_B, { commitsAhead: 0 }),
+    }
+    expect(() =>
+      assertWorktreeMissionFiles(owners, noCommits, [FILE_A, FILE_B]),
+    ).toThrow(/no commit ahead/)
+  })
+
+  test("requires branch, path, commits ahead and the exact landing command in each final", () => {
+    const finals = [
+      { text: finalText("mis_aaaa", BRANCH_A, DIR_A) },
+      { text: finalText("mis_bbbb", BRANCH_B, DIR_B, 2) },
+    ]
+    const expected = [
+      {
+        missionID: "mis_aaaa",
+        branch: BRANCH_A,
+        directory: DIR_A,
+        baseDirectory: BASE_DIR,
+        commitsAhead: 1,
+      },
+      {
+        missionID: "mis_bbbb",
+        branch: BRANCH_B,
+        directory: DIR_B,
+        baseDirectory: BASE_DIR,
+        commitsAhead: 2,
+      },
+    ]
+    expect(() => assertWorktreeMissionFinals(finals, expected)).not.toThrow()
+    expect(parseWorktreeFinalReport(finals[0]!.text)).toEqual({
+      branch: BRANCH_A,
+      directory: DIR_A,
+      commitsAhead: 1,
+      landCommand: `git -C ${BASE_DIR} merge --ff-only ${BRANCH_A}`,
+      landBaseDirectory: BASE_DIR,
+      landBranch: BRANCH_A,
+    })
+
+    const missingLand = [
+      { text: finalText("mis_aaaa", BRANCH_A, DIR_A).replace(/^Landing .*\n/m, "") },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(missingLand, expected)).toThrow(
+      /no landing command/,
+    )
+
+    const genericMerge = [
+      {
+        text: finalText(
+          "mis_aaaa",
+          BRANCH_A,
+          DIR_A,
+          1,
+          `git merge --ff-only ${BRANCH_A}`,
+        ),
+      },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(genericMerge, expected)).toThrow(
+      /no landing command/,
+    )
+
+    const noFastForward = [
+      {
+        text: finalText(
+          "mis_aaaa",
+          BRANCH_A,
+          DIR_A,
+          1,
+          `git -C ${BASE_DIR} merge ${BRANCH_A}`,
+        ),
+      },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(noFastForward, expected)).toThrow(
+      /no landing command/,
+    )
+
+    const wrongBase = [
+      {
+        text: finalText(
+          "mis_aaaa",
+          BRANCH_A,
+          DIR_A,
+          1,
+          `git -C /var/tmp/opencode/other merge --ff-only ${BRANCH_A}`,
+        ),
+      },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(wrongBase, expected)).toThrow(
+      /landing command targets .* expected/,
+    )
+
+    const wrongLandBranch = [
+      {
+        text: finalText(
+          "mis_aaaa",
+          BRANCH_A,
+          DIR_A,
+          1,
+          `git -C ${BASE_DIR} merge --ff-only orca/mis_other`,
+        ),
+      },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(wrongLandBranch, expected)).toThrow(
+      /landing command lands .* expected/,
+    )
+
+    const missingPath = [
+      { text: finalText("mis_aaaa", BRANCH_A, DIR_A).replace(/^Worktree:.*\n/m, "") },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(missingPath, expected)).toThrow(/did not name worktree/)
+
+    const missingAhead = [
+      { text: finalText("mis_aaaa", BRANCH_A, DIR_A).replace(/^Commits ahead.*\n/m, "") },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(missingAhead, expected)).toThrow(
+      /did not report commits ahead/,
+    )
+
+    const wrongAhead = [
+      { text: finalText("mis_aaaa", BRANCH_A, DIR_A, 3) },
+      finals[1]!,
+    ]
+    expect(() => assertWorktreeMissionFinals(wrongAhead, expected)).toThrow(
+      /reported 3 commits ahead/,
+    )
+
+    const duplicateBranch = [
+      { text: finalText("mis_aaaa", BRANCH_A, DIR_A) },
+      { text: finalText("mis_aaaa", BRANCH_A, DIR_A) },
+    ]
+    expect(() => assertWorktreeMissionFinals(duplicateBranch, expected)).toThrow(
+      /2 finals naming/,
+    )
+    expect(() =>
+      assertWorktreeMissionFinals([...finals, { text: finalText("mis_cccc", "orca/mis_cccc", "/var/tmp/opencode/scratch-worktrees/mis_c") }], expected),
+    ).toThrow(/3 finals, expected exactly 2/)
+
+    expect(() =>
+      assertWorktreeFinalReport(
+        parseWorktreeFinalReport(finals[0]!.text),
+        {
+          branch: BRANCH_A,
+          directory: DIR_A,
+          baseDirectory: BASE_DIR,
+          commitsAhead: 1,
+        },
+      ),
+    ).not.toThrow()
+  })
+
+  test("counts two verified finals and rejects leakage or extra deliveries", () => {
+    const MAIN = "ses_main"
+    const C1 = "ses_coord_a"
+    const C2 = "ses_coord_b"
+    const B1 = "ses_build_a"
+    const B2 = "ses_build_b"
+    const ROOT = "Call the orca_delegate tool exactly twice, now."
+    const coordinators: WorktreeMissionCoordinator[] = [
+      { missionID: "mis_aaaa", coordinatorSessionID: C1, builderSessionIDs: [B1] },
+      { missionID: "mis_bbbb", coordinatorSessionID: C2, builderSessionIDs: [B2] },
+    ]
+
+    const observation = (
+      overrides: Partial<DeliveryObservation>,
+    ): DeliveryObservation => ({
+      sessionID: MAIN,
+      type: "synthetic",
+      text: "",
+      channel: "message",
+      ...overrides,
+    })
+    const workerAt = (coordinator: string, childID: string): DeliveryObservation =>
+      observation({
+        sessionID: coordinator,
+        source: "subagent",
+        childID,
+        text: `status: done\nfiles: ${childID}`,
+      })
+    const finalAt = (missionID: string, outcome = "verified"): DeliveryObservation =>
+      observation({
+        sessionID: MAIN,
+        type: "user",
+        text: `[orca] Mission ${missionID} finished: ${outcome}\nSummary: done`,
+      })
+    const input = {
+      mainSessionID: MAIN,
+      coordinators,
+      rootPrompts: [ROOT],
+    }
+
+    const passing = countWorktreeMissionDeliveries({
+      ...input,
+      deliveries: [
+        observation({ sessionID: MAIN, type: "user", text: ROOT }),
+        workerAt(C1, B1),
+        workerAt(C2, B2),
+        finalAt("mis_aaaa"),
+        finalAt("mis_bbbb"),
+      ],
+    })
+    expect(passing.mainFinal).toBe(2)
+    expect(passing.mainFinalOutcomes).toEqual(["verified", "verified"])
+    expect(passing.mainUnsolicited).toBe(2)
+    expect(() => assertWorktreeMissionDeliveries(passing, coordinators)).not.toThrow()
+
+    const withoutRootText = countWorktreeMissionDeliveries({
+      ...input,
+      deliveries: [
+        workerAt(C1, B1),
+        workerAt(C2, B2),
+        finalAt("mis_aaaa"),
+        finalAt("mis_bbbb"),
+      ],
+    })
+    expect(withoutRootText.mainUnsolicited).toBe(2)
+
+    const extraFinal = countWorktreeMissionDeliveries({
+      ...input,
+      deliveries: [
+        workerAt(C1, B1),
+        workerAt(C2, B2),
+        finalAt("mis_aaaa"),
+        finalAt("mis_bbbb"),
+        finalAt("mis_cccc"),
+      ],
+    })
+    expect(() => assertWorktreeMissionDeliveries(extraFinal, coordinators)).toThrow(
+      /3 final deliveries/,
+    )
+
+    const leakedWorker = countWorktreeMissionDeliveries({
+      ...input,
+      deliveries: [
+        workerAt(C1, B1),
+        workerAt(C2, B2),
+        finalAt("mis_aaaa"),
+        finalAt("mis_bbbb"),
+        observation({ sessionID: MAIN, source: "subagent", childID: B1, text: "worker done" }),
+      ],
+    })
+    expect(() => assertWorktreeMissionDeliveries(leakedWorker, coordinators)).toThrow(
+      /1 worker-completion/,
+    )
+
+    const unverified = countWorktreeMissionDeliveries({
+      ...input,
+      deliveries: [
+        workerAt(C1, B1),
+        workerAt(C2, B2),
+        finalAt("mis_aaaa"),
+        finalAt("mis_bbbb", "unverified"),
+      ],
+    })
+    expect(() => assertWorktreeMissionDeliveries(unverified, coordinators)).toThrow(
+      /expected two verified/,
+    )
+
+    const wrongCoordinator = countWorktreeMissionDeliveries({
+      ...input,
+      deliveries: [
+        workerAt(C1, B1),
+        workerAt(C1, B2),
+        workerAt(C2, B1),
+        finalAt("mis_aaaa"),
+        finalAt("mis_bbbb"),
+      ],
+    })
+    expect(() => assertWorktreeMissionDeliveries(wrongCoordinator, coordinators)).toThrow(
+      /received 2 worker completions, expected its one builder/,
+    )
+  })
+
+  test("parses the plugin's worktree final lines", () => {
+    const text = [
+      "[orca] Mission mis_aaaa finished: verified",
+      "Summary: committed the exact file",
+      `Worktree: ${DIR_A} (branch ${BRANCH_A}).`,
+      "Commits ahead of base: 1",
+      "Uncommitted work: none",
+      `Landing (not done by Orca): main or the human must run \`git -C '${BASE_DIR}' merge --ff-only '${BRANCH_A}'\`.`,
+    ].join("\n")
+    expect(parseWorktreeFinalReport(text)).toEqual({
+      branch: BRANCH_A,
+      directory: DIR_A,
+      commitsAhead: 1,
+      landCommand: `git -C ${BASE_DIR} merge --ff-only ${BRANCH_A}`,
+      landBaseDirectory: BASE_DIR,
+      landBranch: BRANCH_A,
+    })
+    expect(() =>
+      assertWorktreeFinalReport(parseWorktreeFinalReport(text), {
+        branch: BRANCH_A,
+        directory: DIR_A,
+        baseDirectory: BASE_DIR,
+        commitsAhead: 1,
+      }),
+    ).not.toThrow()
+
+    const unquoted = text.replace(
+      `git -C '${BASE_DIR}' merge --ff-only '${BRANCH_A}'`,
+      `git -C ${BASE_DIR} merge --ff-only ${BRANCH_A}`,
+    )
+    expect(parseWorktreeFinalReport(unquoted).landCommand).toBe(
+      `git -C ${BASE_DIR} merge --ff-only ${BRANCH_A}`,
+    )
+  })
+
+  test("reads the mission worktree record from delegate tool output parts", () => {
+    const records = [
+      {
+        missionID: "mis_aaaa",
+        coordinatorSessionID: "ses_coord_a",
+        isolation: "worktree",
+        worktree: {
+          directory: DIR_A,
+          branch: BRANCH_A,
+          baseBranch: BASE_BRANCH,
+          baseHead: BASE_HEAD,
+          baseDirectory: BASE_DIR,
+          baseNotice: "none",
+        },
+      },
+      {
+        missionID: "mis_bbbb",
+        coordinatorSessionID: "ses_coord_b",
+        isolation: "worktree",
+        worktree: {
+          directory: DIR_B,
+          branch: BRANCH_B,
+          baseBranch: BASE_BRANCH,
+          baseHead: BASE_HEAD,
+        },
+      },
+    ]
+    const messages = [
+      {
+        type: "assistant",
+        parts: [
+          {
+            type: "tool",
+            tool: "orca_delegate",
+            state: {
+              status: "completed",
+              output: JSON.stringify({ output: records[0] }),
+            },
+          },
+        ],
+      },
+      {
+        type: "assistant",
+        parts: [
+          {
+            type: "tool",
+            tool: "tools.orca_delegate",
+            state: { status: "completed", output: { output: records[1] } },
+          },
+        ],
+      },
+    ]
+    const parsed = parseDelegateWorktreeOutputs(messages)
+    expect(parsed).toHaveLength(2)
+    expect(parsed.map((record) => record.missionID)).toEqual(["mis_aaaa", "mis_bbbb"])
+    expect(() =>
+      assertMissionWorktreeRecords(parsed, [
+        {
+          missionID: "mis_aaaa",
+          coordinatorSessionID: "ses_coord_a",
+          branch: BRANCH_A,
+          directory: DIR_A,
+          baseHead: BASE_HEAD,
+          baseBranch: BASE_BRANCH,
+          baseDirectory: BASE_DIR,
+        },
+        {
+          missionID: "mis_bbbb",
+          coordinatorSessionID: "ses_coord_b",
+          branch: BRANCH_B,
+          directory: DIR_B,
+          baseHead: BASE_HEAD,
+          baseBranch: BASE_BRANCH,
+          baseDirectory: BASE_DIR,
+        },
+      ]),
+    ).not.toThrow()
+
+    expect(() => parseDelegateWorktreeOutputs([])).not.toThrow()
+    expect(() =>
+      assertMissionWorktreeRecords([], [
+        {
+          missionID: "mis_aaaa",
+          coordinatorSessionID: "ses_coord_a",
+          branch: BRANCH_A,
+          directory: DIR_A,
+          baseHead: BASE_HEAD,
+        },
+      ]),
+    ).toThrow(/0 orca_delegate worktree records/)
+
+    const shared = parseDelegateWorktreeOutputs([
+      {
+        type: "assistant",
+        parts: [
+          {
+            type: "tool",
+            tool: "orca_delegate",
+            state: { output: { ...records[0], isolation: "shared" } },
+          },
+        ],
+      },
+    ])
+    expect(() =>
+      assertMissionWorktreeRecords(shared, [
+        {
+          missionID: "mis_aaaa",
+          coordinatorSessionID: "ses_coord_a",
+          branch: BRANCH_A,
+          directory: DIR_A,
+          baseHead: BASE_HEAD,
+        },
+      ]),
+    ).toThrow(/delegated as shared/)
+
+    const noWorktree = parseDelegateWorktreeOutputs([
+      {
+        type: "assistant",
+        parts: [
+          {
+            type: "tool",
+            tool: "orca_delegate",
+            state: {
+              output: {
+                missionID: "mis_aaaa",
+                coordinatorSessionID: "ses_coord_a",
+                isolation: "worktree",
+              },
+            },
+          },
+        ],
+      },
+    ])
+    expect(() =>
+      assertMissionWorktreeRecords(noWorktree, [
+        {
+          missionID: "mis_aaaa",
+          coordinatorSessionID: "ses_coord_a",
+          branch: BRANCH_A,
+          directory: DIR_A,
+          baseHead: BASE_HEAD,
+        },
+      ]),
+    ).toThrow(/no worktree record/)
+
+    const wrongBaseHead = parseDelegateWorktreeOutputs([
+      {
+        type: "assistant",
+        parts: [
+          {
+            type: "tool",
+            tool: "orca_delegate",
+            state: {
+              output: {
+                ...records[0],
+                worktree: { ...records[0]!.worktree!, baseHead: "e".repeat(40) },
+              },
+            },
+          },
+        ],
+      },
+    ])
+    expect(() =>
+      assertMissionWorktreeRecords(wrongBaseHead, [
+        {
+          missionID: "mis_aaaa",
+          coordinatorSessionID: "ses_coord_a",
+          branch: BRANCH_A,
+          directory: DIR_A,
+          baseHead: BASE_HEAD,
+        },
+      ]),
+    ).toThrow(/different base commit/)
+
+    expect(
+      sanitizedGitEnv({
+        PATH: "/usr/bin",
+        HOME: "/home/smoke",
+        GIT_DIR: "/tmp/foreign",
+        GIT_WORK_TREE: "/tmp/foreign",
+        GIT_INDEX_FILE: "/tmp/index",
+        GIT_OBJECT_DIRECTORY: "/tmp/objects",
+        GIT_COMMON_DIR: "/tmp/common",
+      }),
+    ).toEqual({ PATH: "/usr/bin", HOME: "/home/smoke" })
+  })
+
+  test("proves both worktrees and branches survived the mission", () => {
+    const survival = {
+      missions: [
+        {
+          missionID: "mis_aaaa",
+          branch: BRANCH_A,
+          directory: DIR_A,
+          file: FILE_A,
+          content: LINE_A,
+          disk: `${LINE_A}\n`,
+        },
+        {
+          missionID: "mis_bbbb",
+          branch: BRANCH_B,
+          directory: DIR_B,
+          file: FILE_B,
+          content: LINE_B,
+          disk: `${LINE_B}\n`,
+        },
+      ],
+      gitWorktrees,
+      branches: [BASE_BRANCH, BRANCH_A, BRANCH_B],
+    }
+    expect(() => assertWorktreeMissionSurvived(survival)).not.toThrow()
+    expect(() =>
+      assertWorktreeMissionSurvived({
+        ...survival,
+        gitWorktrees: gitWorktrees.filter((entry) => entry.directory !== DIR_B),
+      }),
+    ).toThrow(/was deleted/)
+    expect(() =>
+      assertWorktreeMissionSurvived({
+        ...survival,
+        branches: [BASE_BRANCH, BRANCH_A],
+      }),
+    ).toThrow(/branch orca\/mis_bbbb was deleted/)
+    expect(() =>
+      assertWorktreeMissionSurvived({
+        ...survival,
+        missions: [{ ...survival.missions[0]!, disk: undefined }, survival.missions[1]!],
+      }),
+    ).toThrow(/is missing from worktree/)
+  })
 })
 
 describe("host smoke credential cleanup sidecars", () => {

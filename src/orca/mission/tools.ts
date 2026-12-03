@@ -1,7 +1,10 @@
+import { resolve } from "node:path"
+
 import type { OrcaContext, OrcaRegistration } from "../context.ts"
 import { emitDiagnostic } from "../diagnostics.ts"
+import { runFinalStanding, reviewRunEvidence, writeOrders } from "../report-only.ts"
+import { pathMatchesScope } from "../scope.ts"
 import type { LedgerStore } from "../types.ts"
-import { currentTreeFingerprint } from "../verify.ts"
 import { deliver, sendAnswer, sendDecision, sendFinal, sendNotice, NUDGE_MESSAGE } from "./delivery.ts"
 import {
   failMission,
@@ -9,7 +12,7 @@ import {
   reconcileMissions,
 } from "./lifecycle.ts"
 import type { MissionStore } from "./store-mutations.ts"
-import type { MissionRecord } from "./types.ts"
+import type { MissionIsolation, MissionRecord, MissionWorktree } from "./types.ts"
 import {
   MAX_GOAL,
   MAX_OPTIONS_IN_REF,
@@ -19,9 +22,19 @@ import {
   STOP_TIMEOUT_MS,
 } from "./types.ts"
 import { clip, missionID, nonEmpty, stringList } from "./util.ts"
+import {
+  checkWorktreeProof,
+  createMissionWorktree,
+  isWorktreeIsolation,
+  missionTreeFingerprint,
+  missionWorktreeProblem,
+  worktreeMessageLine,
+  type BaseCheckout,
+  type GitRunner,
+} from "./worktree.ts"
 
 const DELEGATE_DESCRIPTION =
-  "Delegate a whole mission to a dedicated Orca coordinator that plans, dispatches workers, verifies and fixes. Returns the mission and coordinator session ids; the main session wakes only for a decision, a stalled or failed notice, or the final report."
+  "Delegate a whole mission to a dedicated Orca coordinator that plans, dispatches workers, verifies and fixes. isolation: shared (default) runs in the calling checkout; worktree creates a linked git worktree on a new orca/<short mission id> branch from the main session's HEAD and locates the coordinator there. Returns the mission and coordinator session ids, plus isolation and (for worktree) the worktree path and branch; the main session wakes only for a decision, a stalled or failed notice, or the final report."
 
 const ESCALATE_DESCRIPTION =
   "Coordinator-only: ask the human one decision, or report the mission's final result. Delivery is at-least-once, but stable mission and decision ids make a duplicate recognizable."
@@ -35,6 +48,12 @@ const delegateInput = {
     goal: { type: "string", minLength: 1 },
     brief: { type: "string", minLength: 1 },
     acceptance: { type: "array", items: { type: "string" } },
+    isolation: {
+      type: "string",
+      enum: ["shared", "worktree"],
+      description:
+        "shared (default) runs in the calling checkout; worktree creates a linked git worktree on a new orca/<short mission id> branch from the main session's HEAD and locates the coordinator there.",
+    },
   },
   required: ["goal", "brief"],
   additionalProperties: false,
@@ -45,8 +64,27 @@ const delegateOutput = {
   properties: {
     missionID: { type: "string" },
     coordinatorSessionID: { type: "string" },
+    isolation: { type: "string", enum: ["shared", "worktree"] },
+    worktree: {
+      type: "object",
+      properties: {
+        directory: { type: "string" },
+        branch: { type: "string" },
+        baseDirectory: { type: "string" },
+        baseBranch: { type: "string" },
+        baseHead: { type: "string" },
+        baseDirty: {
+          type: "boolean",
+          description:
+            "Read-only snapshot at delegate time; uncommitted base changes are not included in the worktree.",
+        },
+        baseNotice: { type: "string" },
+      },
+      required: ["directory", "branch", "baseHead", "baseNotice"],
+      additionalProperties: false,
+    },
   },
-  required: ["missionID", "coordinatorSessionID"],
+  required: ["missionID", "coordinatorSessionID", "isolation"],
   additionalProperties: false,
 } as const
 
@@ -126,9 +164,28 @@ export interface MissionRuntimeOptions {
   ledger?: Pick<LedgerStore, "list">
   /** Experimental: create the coordinator as a native child of the main session. */
   coordinatorParent?: boolean
+  /** Plugin default for `orca_delegate({ isolation })`; `shared` when unset. */
+  missionIsolation?: MissionIsolation
+  /** Test seam for the local git commands used by worktree isolation. */
+  git?: GitRunner
 }
 
-function firstPrompt(goal: string, brief: string, acceptance: string[]): string {
+function dirtyBaseLine(dirty: boolean | undefined): string {
+  if (dirty === true) {
+    return "The base checkout has uncommitted changes; they are not included in this worktree."
+  }
+  if (dirty === false) {
+    return "The base checkout had no uncommitted changes when this worktree was created."
+  }
+  return "Uncommitted changes in the base checkout, if any, are not included in this worktree."
+}
+
+function firstPrompt(
+  goal: string,
+  brief: string,
+  acceptance: string[],
+  worktree?: { worktree: MissionWorktree; base: BaseCheckout },
+): string {
   return [
     `Goal: ${goal}`,
     "",
@@ -136,15 +193,69 @@ function firstPrompt(goal: string, brief: string, acceptance: string[]): string 
     ...(acceptance.length > 0
       ? ["", "Acceptance:", ...acceptance.map((entry) => `- ${entry}`)]
       : []),
+    ...(worktree !== undefined
+      ? [
+          "",
+          "Worktree isolation:",
+          `- Work directory: ${worktree.worktree.directory}`,
+          `- Branch: ${worktree.worktree.branch}`,
+          `- Base: ${worktree.base.baseBranch !== undefined ? `${worktree.base.baseBranch} @ ` : ""}${worktree.base.baseHead}`,
+          `- ${dirtyBaseLine(worktree.base.dirty)}`,
+          "Work only inside this worktree; the base checkout must never be modified; you may commit on the mission branch only if the brief grants commit; never merge, fast-forward or push into the base branch; never delete the worktree or branch.",
+          "If you commit or otherwise change the tree, run orca_verify on every run (including review-only runs) again AFTER the last commit/change, before sending a verified final.",
+        ]
+      : []),
   ].join("\n")
 }
 
-function verifiedFinalError(runIDs: string[]): string {
+function withWorktreePath(error: unknown, worktree: MissionWorktree): Error {
+  const reason = error instanceof Error ? error.message : String(error)
+  return new Error(
+    `${reason} The mission worktree remains at ${worktree.directory} on branch ${worktree.branch}; nothing was deleted.`,
+  )
+}
+
+const REVERIFY_AFTER_COMMIT =
+  "If you committed or changed the tree, run orca_verify on every run again AFTER the last commit/change, before sending a verified final."
+
+function verifiedFinalError(runIDs: string[], worktree = false): string {
   const runs = runIDs.length > 0 ? runIDs.join(", ") : "none"
   return [
-    "A verified final needs at least one write run rooted at this coordinator session and every",
-    'order in every such run must be in stage "verified" (read-only fan-out runs are not evidence).',
+    "A verified final needs at least one proof run rooted at this coordinator: every write order",
+    'must be in stage "verified", every report-only order must be "reviewed", no rooted run may be',
+    "blocking, and every write order's stored fingerprint must still match the current tree",
+    "(read-only fan-out and review-only runs are neutral).",
+    ...(worktree ? [REVERIFY_AFTER_COMMIT] : []),
     `Run orca_verify({ runID }) for each run (${runs}) or report outcome "unverified".`,
+  ].join(" ")
+}
+
+function worktreeVerifiedFinalError(runIDs: string[], reasons: string[]): string {
+  return [
+    "A verified final for a worktree mission needs the worktree proof to be current:",
+    reasons.join("; ") + ".",
+    REVERIFY_AFTER_COMMIT,
+    `Re-check the worktree runs (${runIDs.length > 0 ? runIDs.join(", ") : "none"}) or report outcome "unverified".`,
+  ].join(" ")
+}
+
+function reviewEvidenceError(
+  runIDs: string[],
+  staleFingerprint: boolean,
+  outside: string[],
+): string {
+  const runs = runIDs.length > 0 ? runIDs.join(", ") : "none"
+  return [
+    `Review-run evidence is not current for run(s) ${runs}:`,
+    ...(staleFingerprint
+      ? ["a review run has no current stored fingerprint matching the present tree."]
+      : []),
+    ...(outside.length > 0
+      ? [
+          `Review paths covered by no verified write order: ${outside.join(", ")}.`,
+        ]
+      : []),
+    "Re-run orca_verify on the review run(s) after the last change, or report outcome \"unverified\".",
   ].join(" ")
 }
 
@@ -178,6 +289,7 @@ export async function registerMissions(
           goal?: unknown
           brief?: unknown
           acceptance?: unknown
+          isolation?: unknown
         }
         try {
           if (agentOf(context) !== "orca") {
@@ -197,7 +309,38 @@ export async function registerMissions(
             throw new Error("orca_delegate needs a non-empty goal and brief.")
           }
           const acceptance = stringList(input.acceptance)
+          const requestedIsolation = input.isolation
+          if (requestedIsolation !== undefined && !isWorktreeIsolation(requestedIsolation)) {
+            throw new Error('orca_delegate isolation must be "shared" or "worktree".')
+          }
+          const configuredIsolation: MissionIsolation = isWorktreeIsolation(options.missionIsolation)
+            ? options.missionIsolation
+            : "shared"
+          const isolation: MissionIsolation = isWorktreeIsolation(requestedIsolation)
+            ? requestedIsolation
+            : configuredIsolation
           const missionIDValue = missionID()
+
+          if (isolation === "worktree" && coordinatorParent) {
+            throw new Error(
+              "coordinatorParent cannot be combined with worktree isolation: a parentID session ignores the worktree location. Use shared isolation or disable coordinatorParent.",
+            )
+          }
+
+          let worktree: MissionWorktree | undefined
+          let worktreeBase: BaseCheckout | undefined
+          if (isolation === "worktree") {
+            // Fail closed: no coordinator and no mission record exist yet, so a
+            // failed worktree never leaves an orphaned session behind. A
+            // worktree the host did create is retained and reported.
+            const createdWorktree = await createMissionWorktree(
+              ctx,
+              { missionID: missionIDValue, mainSession: current },
+              { ...(options.git !== undefined ? { git: options.git } : {}) },
+            )
+            worktree = createdWorktree.worktree
+            worktreeBase = createdWorktree.base
+          }
 
           // An independent session by default: native children auto-report their
           // idle to the parent every round, which is what this layer absorbs.
@@ -211,8 +354,51 @@ export async function registerMissions(
           if (coordinatorParent && current !== undefined) {
             createInput.parentID = context.sessionID
           }
-          const created = await ctx.session.create(createInput as any)
+          // Children inherit the coordinator's location, so dispatch baselines
+          // and verification all operate inside the mission worktree.
+          if (worktree !== undefined) {
+            createInput.location = { directory: worktree.directory }
+          }
+          let created: { id: unknown }
+          try {
+            created = await ctx.session.create(createInput as any)
+          } catch (error) {
+            throw worktree !== undefined ? withWorktreePath(error, worktree) : error
+          }
           const coordinatorSessionID = String(created.id)
+          if (worktree !== undefined) {
+            // The coordinator must actually be located in the mission
+            // worktree; its children, baselines and verification depend on it.
+            let located = (created as { location?: { directory?: unknown } }).location?.directory
+            if (typeof located !== "string" || located.length === 0) {
+              try {
+                const readBack = await ctx.session.get({ sessionID: coordinatorSessionID })
+                located = (readBack as { location?: { directory?: unknown } } | undefined)
+                  ?.location?.directory
+              } catch {
+                located = undefined
+              }
+            }
+            if (typeof located !== "string" || resolve(located) !== resolve(worktree.directory)) {
+              let removalNote = ""
+              try {
+                await ctx.session.remove({ sessionID: coordinatorSessionID })
+              } catch (removeError) {
+                const reason = removeError instanceof Error ? removeError.message : String(removeError)
+                removalNote = ` The coordinator session ${coordinatorSessionID} could not be removed: ${reason}.`
+                console.warn(
+                  `[orca] failed to remove unlocated coordinator session ${coordinatorSessionID}`,
+                  removeError,
+                )
+              }
+              throw withWorktreePath(
+                new Error(
+                  `The coordinator session ${coordinatorSessionID} could not be located in the mission worktree.${removalNote}`,
+                ),
+                worktree,
+              )
+            }
+          }
           let mission: MissionRecord
           try {
             mission = await store.create({
@@ -222,16 +408,26 @@ export async function registerMissions(
               goal,
               brief,
               acceptance,
+              isolation,
+              ...(worktree !== undefined ? { worktree } : {}),
             })
           } catch (error) {
             // The coordinator was created but never recorded; it has no mission
             // and must not be left running as an orphan.
+            let removalNote = ""
             try {
               await ctx.session.remove({ sessionID: coordinatorSessionID })
             } catch (removeError) {
-              console.warn("[orca] failed to remove an orphan coordinator session", removeError)
+              const reason = removeError instanceof Error ? removeError.message : String(removeError)
+              removalNote = ` The orphan coordinator session ${coordinatorSessionID} could not be removed: ${reason}.`
+              console.warn(
+                `[orca] failed to remove orphan coordinator session ${coordinatorSessionID}`,
+                removeError,
+              )
             }
-            throw error
+            const wrapped = worktree !== undefined ? withWorktreePath(error, worktree) : error
+            if (removalNote.length === 0) throw wrapped
+            throw new Error(`${wrapped instanceof Error ? wrapped.message : String(wrapped)}${removalNote}`)
           }
 
           // Do not await the coordinator's first execution: delegation is a
@@ -241,7 +437,14 @@ export async function registerMissions(
             .then(() =>
               ctx.session.prompt({
                 sessionID: coordinatorSessionID,
-                text: firstPrompt(goal, brief, acceptance),
+                text: firstPrompt(
+                  goal,
+                  brief,
+                  acceptance,
+                  worktree !== undefined && worktreeBase !== undefined
+                    ? { worktree, base: worktreeBase }
+                    : undefined,
+                ),
                 delivery: "queue",
               }),
             )
@@ -268,6 +471,20 @@ export async function registerMissions(
             output: {
               missionID: mission.id,
               coordinatorSessionID,
+              isolation,
+              ...(worktree !== undefined
+                ? {
+                    worktree: {
+                      ...worktree,
+                      ...(worktreeBase?.dirty !== undefined
+                        ? { baseDirty: worktreeBase.dirty }
+                        : {}),
+                      ...(worktreeBase !== undefined
+                        ? { baseNotice: dirtyBaseLine(worktreeBase.dirty) }
+                        : {}),
+                    },
+                  }
+                : {}),
             },
           }
         } catch (error) {
@@ -380,24 +597,37 @@ export async function registerMissions(
               }
             }
             if (outcome === "verified") {
-              // A verified final is proof, not a claim: every order in every
-              // run this coordinator rooted must carry a verified verdict and
-              // a stored fingerprint that still matches the working tree.
+              // A verified final is proof, not a claim: over every run this
+              // coordinator rooted, none may be blocking and at least one must
+              // be proof. Neutral fan-out/review-only runs neither count nor
+              // block. Every write order of every proof run must still match
+              // the current mission tree; report-only orders need no fingerprint.
+              const worktreeMission = existing.isolation === "worktree"
+              const worktreeProblem = missionWorktreeProblem(existing)
+              if (worktreeProblem !== undefined) {
+                throw new Error(worktreeVerifiedFinalError([], [worktreeProblem]))
+              }
               if (!ledger) {
-                throw new Error(verifiedFinalError([]))
+                throw new Error(verifiedFinalError([], worktreeMission))
               }
-              // Read-only fan-out runs have no declared files or acceptance
-              // checks, so they are never evidence for a verified final and
-              // never block one. Only write runs rooted here count.
               const rooted = (await ledger.list(existing.coordinatorSessionID)).filter(
-                (run) => run.rootSessionID === existing.coordinatorSessionID && run.fanout !== true,
+                (run) => run.rootSessionID === existing.coordinatorSessionID,
               )
-              const bounded = rooted.slice(0, MAX_VERIFIED_RUNS)
-              const runIDs = bounded.map((run) => run.id)
-              if (rooted.length === 0 || rooted.length > MAX_VERIFIED_RUNS) {
-                throw new Error(verifiedFinalError(runIDs))
+              const runIDs = rooted.map((run) => run.id)
+              if (rooted.length === 0) {
+                throw new Error(verifiedFinalError(runIDs, worktreeMission))
               }
-              const orders = bounded.flatMap((run) => run.orders)
+              const standings = rooted.map((run) => ({ run, standing: runFinalStanding(run) }))
+              if (standings.some((entry) => entry.standing === "blocking")) {
+                throw new Error(verifiedFinalError(runIDs, worktreeMission))
+              }
+              const proofRuns = standings
+                .filter((entry) => entry.standing === "proof")
+                .map((entry) => entry.run)
+              if (proofRuns.length === 0 || proofRuns.length > MAX_VERIFIED_RUNS) {
+                throw new Error(verifiedFinalError(runIDs, worktreeMission))
+              }
+              const orders = proofRuns.flatMap((run) => writeOrders(run))
               const allVerified =
                 orders.length > 0 &&
                 orders.every(
@@ -407,15 +637,71 @@ export async function registerMissions(
                     typeof order.verify.fingerprint === "string" &&
                     order.verify.fingerprint.length > 0,
                 )
-              if (!allVerified) throw new Error(verifiedFinalError(runIDs))
+              if (!allVerified) throw new Error(verifiedFinalError(runIDs, worktreeMission))
               // Fail closed when the tree cannot be read: a proof we cannot
-              // check against the present tree is not current proof.
-              const current = await currentTreeFingerprint(ctx)
-              if (current === undefined) throw new Error(verifiedFinalError(runIDs))
-              if (
-                !orders.every((order) => order.verify?.fingerprint === current)
-              ) {
-                throw new Error(verifiedFinalError(runIDs))
+              // check against the present tree is not current proof. A worktree
+              // mission compares against its own checkout, not the base tree.
+              const current = await missionTreeFingerprint(ctx, existing)
+              if (current === undefined) {
+                throw new Error(verifiedFinalError(runIDs, worktreeMission))
+              }
+              if (!orders.every((order) => order.verify?.fingerprint === current)) {
+                throw new Error(verifiedFinalError(runIDs, worktreeMission))
+              }
+              if (worktreeMission) {
+                const worktree = existing.worktree
+                if (worktree === undefined) {
+                  throw new Error(
+                    worktreeVerifiedFinalError(runIDs, [
+                      "the mission's worktree record is missing or invalid",
+                    ]),
+                  )
+                }
+                const proof = checkWorktreeProof(
+                  worktree,
+                  orders,
+                  { ...(options.git !== undefined ? { git: options.git } : {}) },
+                )
+                if (!proof.ok) {
+                  throw new Error(worktreeVerifiedFinalError(runIDs, proof.reasons))
+                }
+              }
+
+              // A review-only run is neutral for the proof count, but its
+              // evidence must still describe the present tree. Otherwise a
+              // stray change from a review could be laundered through a later
+              // write run's baseline.
+              const reviewRunIDs = new Set<string>()
+              const outsidePaths = new Set<string>()
+              let staleReviewFingerprint = false
+              for (const run of rooted) {
+                const evidence = reviewRunEvidence(run)
+                if (evidence === undefined) continue
+                const stale = evidence.fingerprints.some(
+                  (fingerprint) =>
+                    typeof fingerprint !== "string" ||
+                    fingerprint.length === 0 ||
+                    fingerprint !== current,
+                )
+                const outside = evidence.unattributed.filter(
+                  (path) =>
+                    !orders.some((order) =>
+                      order.files.some((scope) => pathMatchesScope(path, scope)),
+                    ),
+                )
+                if (!stale && outside.length === 0) continue
+                reviewRunIDs.add(run.id)
+                if (stale) staleReviewFingerprint = true
+                for (const path of outside) outsidePaths.add(path)
+              }
+              if (reviewRunIDs.size > 0) {
+                throw new Error(
+                  reviewEvidenceError(
+                    [...reviewRunIDs],
+                    staleReviewFingerprint,
+                    [...outsidePaths].sort(),
+                  ),
+                )
               }
             }
             const evidence = stringList(input.evidence)
@@ -601,6 +887,9 @@ export async function registerMissions(
               `[orca] Mission ${resumed.id} resumed by the human.`,
               `Goal: ${clip(resumed.goal, MAX_GOAL)}`,
               `Note: ${clip(note, MAX_QUESTION)}`,
+              ...(worktreeMessageLine(resumed) !== undefined
+                ? [worktreeMessageLine(resumed)!]
+                : []),
               "Continue the mission now: resume work, or escalate a decision or final report.",
             ].join("\n"),
           )

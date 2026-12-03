@@ -1,6 +1,7 @@
 import { describe, expect, setSystemTime, test } from "bun:test"
 import type { OrcaContext } from "../src/orca/context.ts"
 import {
+  costLabel,
   estimateCost,
   formatUSD,
   loadRates,
@@ -35,6 +36,90 @@ const catalogModel = (cost: unknown) => ({
 
 function fakeContext(list: unknown): OrcaContext {
   return { model: { list } } as unknown as OrcaContext
+}
+
+interface FixtureModel {
+  providerID: string
+  id: string
+  name?: string
+  cost: unknown
+}
+
+/** The trimmed real catalog entries this feature was designed against. */
+function realCatalog(): FixtureModel[] {
+  const cost = (input: number, output: number, read: number, write: number) => [
+    { input, output, cache: { read, write } },
+  ]
+  return [
+    { providerID: "claude-agent", id: "fable", name: "Fable 5.2", cost: [] },
+    { providerID: "claude-agent", id: "opus", name: "Opus 5.5", cost: [] },
+    { providerID: "claude-agent", id: "sonnet", name: "Sonnet 5.5", cost: [] },
+    { providerID: "claude-agent", id: "haiku", name: "Haiku 5.5", cost: [] },
+    {
+      providerID: "claude-agent",
+      id: "claude-fable-5-1",
+      name: "Fable 5.1",
+      cost: [],
+    },
+    {
+      providerID: "claude-agent",
+      id: "claude-haiku-4-5-20251001",
+      name: "Haiku 4.5",
+      cost: [],
+    },
+    { providerID: "claude-agent", id: "claude-opus-4-6", name: "Opus 4.6", cost: [] },
+    {
+      providerID: "amazon-bedrock",
+      id: "global.anthropic.claude-fable-5-2",
+      name: "Claude Fable 5.2 (Global)",
+      cost: cost(8, 40, 0.2, 10),
+    },
+    {
+      providerID: "amazon-bedrock",
+      id: "us.anthropic.claude-fable-5-2",
+      name: "Claude Fable 5.2 (US)",
+      cost: cost(8.8, 44, 0.22, 11),
+    },
+    {
+      providerID: "amazon-bedrock",
+      id: "anthropic.claude-fable-5-2",
+      name: "Claude Fable 5.2",
+      cost: cost(8.8, 44, 0.22, 11),
+    },
+    {
+      providerID: "amazon-bedrock",
+      id: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+      name: "Claude Haiku 4.5 (Global)",
+      cost: cost(0.8, 4, 0.08, 1),
+    },
+    {
+      providerID: "amazon-bedrock",
+      id: "global.anthropic.claude-opus-4-6-v1",
+      name: "Claude Opus 4.6 (Global)",
+      cost: cost(15, 75, 1.5, 18.75),
+    },
+    { providerID: "openai", id: "gpt-6.2-astra", name: "GPT-6.2 Astra", cost: [] },
+    {
+      providerID: "amazon-bedrock",
+      id: "global.openai.gpt-6.2-astra",
+      name: "GPT-6.2 Astra (Global)",
+      cost: [
+        { input: 8, output: 40, cache: { read: 0.4, write: 10 } },
+        {
+          tier: { type: "context", size: 272_000 },
+          input: 16,
+          output: 80,
+          cache: { read: 0.8, write: 20 },
+        },
+      ],
+    },
+    {
+      providerID: "amazon-bedrock",
+      id: "global.openai.gpt-6.2-astra-ultrafast",
+      name: "GPT-6.2 Astra (Global) Ultrafast",
+      cost: cost(20, 100, 1, 25),
+    },
+  ]
 }
 
 describe("estimateCost", () => {
@@ -240,6 +325,252 @@ describe("ratesFromCatalog", () => {
   })
 })
 
+describe("ratesFromCatalog list-price fallback", () => {
+  test("matches a subscription model by normalised id against another provider", () => {
+    const parsed = ratesFromCatalog(realCatalog())
+    expect(parsed.get("openai/gpt-6.2-astra")).toEqual({
+      input: 8,
+      output: 40,
+      cacheRead: 0.4,
+      cacheWrite: 10,
+      listPriceFrom: "amazon-bedrock/global.openai.gpt-6.2-astra",
+    })
+    expect(parsed.get("claude-agent/claude-haiku-4-5-20251001")).toEqual({
+      input: 0.8,
+      output: 4,
+      cacheRead: 0.08,
+      cacheWrite: 1,
+      listPriceFrom: "amazon-bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0",
+    })
+  })
+
+  test("does not match an ultrafast variant to the plain model id", () => {
+    const parsed = ratesFromCatalog([
+      { providerID: "openai", id: "gpt-6.2-astra", name: "GPT-6.2 Astra", cost: [] },
+      {
+        providerID: "amazon-bedrock",
+        id: "global.openai.gpt-6.2-astra-ultrafast",
+        name: "GPT-6.2 Astra (Global) Ultrafast",
+        cost: [{ input: 20, output: 100, cache: { read: 1, write: 25 } }],
+      },
+    ])
+    expect(parsed.has("openai/gpt-6.2-astra")).toBe(false)
+    expect(parsed.get("openai/gpt-6.2-astra-ultrafast")).toBeUndefined()
+  })
+
+  test("matches by display name with an optional leading vendor word, lowest rate first", () => {
+    const models = realCatalog()
+    const expected = {
+      input: 8,
+      output: 40,
+      cacheRead: 0.2,
+      cacheWrite: 10,
+      listPriceFrom: "amazon-bedrock/global.anthropic.claude-fable-5-2",
+    }
+    // Catalog order must not change the winner.
+    for (const ordering of [models, [...models].reverse()]) {
+      const parsed = ratesFromCatalog(ordering)
+      expect(parsed.get("claude-agent/fable")).toEqual(expected)
+    }
+  })
+
+  test("never replaces a model that has its own price", () => {
+    const parsed = ratesFromCatalog(realCatalog())
+    expect(parsed.get("amazon-bedrock/global.anthropic.claude-fable-5-2")).toEqual({
+      input: 8,
+      output: 40,
+      cacheRead: 0.2,
+      cacheWrite: 10,
+    })
+    expect(
+      parsed.get("amazon-bedrock/global.anthropic.claude-fable-5-2")?.listPriceFrom,
+    ).toBeUndefined()
+  })
+
+  test("keeps each priced provider's own rate, never a fallback", () => {
+    const parsed = ratesFromCatalog([
+      {
+        providerID: "opencode",
+        id: "glm-5.3",
+        name: "GLM 5.3",
+        cost: [{ input: 1, output: 4, cache: { read: 0.1, write: 1 } }],
+      },
+      {
+        providerID: "opencode-go",
+        id: "glm-5.3",
+        name: "GLM 5.3",
+        cost: [{ input: 2, output: 8, cache: { read: 0.2, write: 2 } }],
+      },
+    ])
+    expect(parsed.get("opencode/glm-5.3")).toEqual({
+      input: 1,
+      output: 4,
+      cacheRead: 0.1,
+      cacheWrite: 1,
+    })
+    expect(parsed.get("opencode-go/glm-5.3")).toEqual({
+      input: 2,
+      output: 8,
+      cacheRead: 0.2,
+      cacheWrite: 2,
+    })
+  })
+
+  test("leaves a model with no same-model price anywhere unknown", () => {
+    const parsed = ratesFromCatalog(realCatalog())
+    // "Opus 5.5" is not the bedrock "Opus 4.6" model.
+    expect(parsed.has("claude-agent/opus")).toBe(false)
+    expect(parsed.has("claude-agent/sonnet")).toBe(false)
+  })
+
+  test("never throws on malformed entries while looking for a fallback", () => {
+    expect(() =>
+      ratesFromCatalog([
+        null,
+        {},
+        { providerID: 1, id: "x", cost: [] },
+        { providerID: "p", id: 2, cost: [] },
+        { providerID: "p", id: "unpriced", name: 5, cost: [] },
+        { providerID: "p", id: "bad-cost", cost: "nope" },
+        {
+          providerID: "q",
+          id: "priced",
+          name: "Priced",
+          cost: [{ input: 1, output: 2, cache: { read: 0.1, write: 0.2 } }],
+        },
+      ]),
+    ).not.toThrow()
+  })
+})
+
+describe("resolveCost with list prices", () => {
+  test("prices the real coordinator example at the borrowed list rate", () => {
+    const parsed = ratesFromCatalog(realCatalog())
+    const breakdown = usage({
+      input: 70,
+      output: 16_835,
+      reasoning: 3_134,
+      cacheRead: 1_788_558,
+      cacheWrite: 97_652,
+    })
+    const resolved = resolveCost(
+      {
+        cost: 0,
+        tokens: 70 + 16_835 + 3_134 + 1_788_558 + 97_652,
+        sessionModel: "claude-agent/fable#medium",
+        usage: breakdown,
+      },
+      parsed,
+    )
+    expect(resolved.cost).toBeCloseTo(2.1335516, 10)
+    expect(resolved.source).toBe("estimated")
+    expect(resolved.basis).toBe("list-price")
+    expect(resolved.ratesFrom).toBe("amazon-bedrock/global.anthropic.claude-fable-5-2")
+    expect(costLabel(resolved)).toBe("estimated (list price)")
+  })
+
+  test("labels an own-provider estimate without a basis", () => {
+    const resolved = resolveCost(
+      {
+        cost: 0,
+        sessionModel: "opencode-go/deepseek-v4.1-flash#max",
+        usage: usage({ input: 1_000_000, output: 500_000 }),
+      },
+      new Map([["opencode-go/deepseek-v4.1-flash", rates()]]),
+    )
+    expect(resolved).toEqual({ cost: 0.45, source: "estimated" })
+    expect(costLabel(resolved)).toBe("estimated")
+  })
+
+  test("gives host costs no label", () => {
+    expect(costLabel({ source: "host" })).toBe("")
+    expect(costLabel({ source: null })).toBe("")
+  })
+})
+
+describe("resolveCost unknown reasons", () => {
+  const table = new Map([["opencode-go/deepseek-v4.1-flash", rates()]])
+
+  test("names a missing model", () => {
+    expect(resolveCost({ usage: usage({ input: 1 }) }, table)).toEqual({
+      cost: null,
+      source: null,
+      reason: "no model recorded for the session",
+    })
+  })
+
+  test("names a total-only legacy record", () => {
+    expect(resolveCost({ tokens: 1_000 }, table)).toEqual({
+      cost: null,
+      source: null,
+      reason: "no token breakdown (total-only/legacy)",
+    })
+  })
+
+  test("names an incomplete breakdown", () => {
+    expect(
+      resolveCost(
+        { cost: 0, tokens: 2_000, sessionModel: "p/m", usage: usage({ input: 1_000 }) },
+        table,
+      ),
+    ).toEqual({
+      cost: null,
+      source: null,
+      reason: "incomplete breakdown (stored total larger than breakdown)",
+    })
+  })
+
+  test("names an unavailable catalog", () => {
+    expect(
+      resolveCost(
+        { sessionModel: "opencode-go/deepseek-v4.1-flash", usage: usage({ input: 1 }) },
+        new Map(),
+      ),
+    ).toEqual({ cost: null, source: null, reason: "host catalog unavailable" })
+  })
+
+  test("names the model with no price", () => {
+    expect(
+      resolveCost({ sessionModel: "claude-agent/opus", usage: usage({ input: 1 }) }, table),
+    ).toEqual({
+      cost: null,
+      source: null,
+      reason: "no price for claude-agent/opus in the host catalog",
+    })
+  })
+
+  test("names the missing rate the breakdown needs", () => {
+    const partial = new Map([
+      ["opencode-go/deepseek-v4.1-flash", rates({ cacheWrite: undefined as unknown as number })],
+    ])
+    expect(
+      resolveCost(
+        {
+          sessionModel: "opencode-go/deepseek-v4.1-flash",
+          usage: usage({ cacheWrite: 1 }),
+        },
+        partial,
+      ),
+    ).toEqual({
+      cost: null,
+      source: null,
+      reason: "no cache-write rate for opencode-go/deepseek-v4.1-flash",
+    })
+  })
+
+  test("never returns a zero for an unknown reason", () => {
+    for (const resolved of [
+      resolveCost({ usage: usage({ input: 1 }) }, table),
+      resolveCost({ tokens: 1_000 }, table),
+      resolveCost({ sessionModel: "claude-agent/opus", usage: usage({ input: 1 }) }, table),
+    ]) {
+      expect(resolved.cost).not.toBe(0)
+      expect(resolved.cost).toBeNull()
+      expect(resolved.reason).toBeTruthy()
+    }
+  })
+})
+
 describe("loadRates", () => {
   test("reads the catalog once per context and reuses the parsed rates", async () => {
     let calls = 0
@@ -358,13 +689,18 @@ describe("resolveCost", () => {
       sessionModel: "opencode-go/deepseek-v4.1-flash#max",
       usage: usage(),
     }
-    expect(resolveCost(order, table)).toEqual({ cost: null, source: null })
+    const incompleteReason = "incomplete breakdown (stored total larger than breakdown)"
+    expect(resolveCost(order, table)).toEqual({
+      cost: null,
+      source: null,
+      reason: incompleteReason,
+    })
     expect(
       resolveCost({ ...order, usage: usage({ input: 1 }) }, table),
-    ).toEqual({ cost: null, source: null })
+    ).toEqual({ cost: null, source: null, reason: incompleteReason })
     expect(
       resolveCost({ ...order, cost: undefined }, table),
-    ).toEqual({ cost: null, source: null })
+    ).toEqual({ cost: null, source: null, reason: incompleteReason })
   })
 
   test("estimates when the stored token total agrees with the breakdown", () => {
@@ -425,21 +761,38 @@ describe("resolveCost", () => {
     expect(resolveCost({ cost: 0, tokens: 12 }, table)).toEqual({
       cost: null,
       source: null,
+      reason: "no token breakdown (total-only/legacy)",
     })
     expect(
       resolveCost(
         { cost: 0, sessionModel: "unknown/model", usage: usage({ input: 1 }) },
         table,
       ),
-    ).toEqual({ cost: null, source: null })
+    ).toEqual({
+      cost: null,
+      source: null,
+      reason: "no price for unknown/model in the host catalog",
+    })
   })
 
-  test("everything unknown is null, never zero", () => {
-    expect(resolveCost({}, table)).toEqual({ cost: null, source: null })
-    expect(resolveCost({ cost: 0 }, table)).toEqual({ cost: null, source: null })
+  test("everything unknown is null with a reason, never zero", () => {
+    expect(resolveCost({}, table)).toEqual({
+      cost: null,
+      source: null,
+      reason: "no token breakdown",
+    })
+    expect(resolveCost({ cost: 0 }, table)).toEqual({
+      cost: null,
+      source: null,
+      reason: "no token breakdown",
+    })
     expect(
       resolveCost({ sessionModel: "opencode-go/deepseek-v4.1-flash" }, table),
-    ).toEqual({ cost: null, source: null })
+    ).toEqual({
+      cost: null,
+      source: null,
+      reason: "no token breakdown",
+    })
   })
 })
 

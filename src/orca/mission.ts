@@ -23,12 +23,14 @@ export type {
   MissionDeliveryStatus,
   MissionFinal,
   MissionFinalOutcome,
+  MissionIsolation,
   MissionLookup,
   MissionNotice,
   MissionNotices,
   MissionRecord,
   MissionRef,
   MissionState,
+  MissionWorktree,
 } from "./mission/types.ts"
 export { MissionStore } from "./mission/store-mutations.ts"
 export type { MissionRuntimeOptions } from "./mission/tools.ts"

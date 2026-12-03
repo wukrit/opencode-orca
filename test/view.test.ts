@@ -231,3 +231,30 @@ describe("toView optional fields", () => {
     }
   })
 })
+
+describe("toView report-only reviews", () => {
+  test("keeps a reviewed order's returned stage but omits it from the proof-verdict field", () => {
+    const run = verifiedRun("same")
+    const order = run.orders[0]!
+    order.files = []
+    order.agent = "orca-reviewer"
+    order.stage = "returned"
+    order.verify = {
+      verdict: "reviewed",
+      reasons: [],
+      checks: [],
+      attributed: [],
+      unattributed: [],
+      fingerprint: "same",
+      at: 2,
+    }
+
+    const view = toView(run, "same")
+
+    expect(view.orders[0]!.stage).toBe("returned")
+    // The RPC proof-verdict enum has no `reviewed`; the view stays valid and
+    // the review is carried by status.ts's `recorded` evidence instead.
+    expect("verdict" in view.orders[0]!).toBe(false)
+    expect("stale" in view.orders[0]!).toBe(false)
+  })
+})

@@ -317,7 +317,12 @@ describe("orca_fanout registration", () => {
       [
         "Dispatch one parallel wave of Orca subagents as a single run; each order gets its own",
         "child session. Write orders must declare disjoint files; an order with no files is",
-        "read-only, may overlap, and must use a read-only agent (orca-reviewer or orca-researcher).",
+        "read-only (report-only), may overlap, and must use a read-only agent (orca-reviewer or",
+        "orca-researcher). A files scope is a project-relative exact file (`src/a.ts`), a directory",
+        "prefix (`src` or `src/`), or a simple glob (`src/**`, `src/*.ts`, `src/**/*.ts`,",
+        "`*.ts`); `*` stays inside one segment, `**` must be a whole segment, and a scope must",
+        "start with a literal segment (bare `*`/`**` and a leading `**/` are rejected). Braces,",
+        "`?`, `[]`, `!` negation, absolute paths and `..` are rejected.",
         "Roster: orca-builder (one- or two-file edits and their checks), orca-general (multi-step",
         "work and tests), orca-reviewer (read-only review), orca-researcher (long investigation).",
         "Returns the run id and each order's id, agent and stage once its child is spawned.",
@@ -570,6 +575,18 @@ describe("orca_fanout input bounds and trusted read-only agents", () => {
 })
 
 describe("shared wave invariants and trust revalidation", () => {
+  test("fan-out orders stay report-only and carry no write scope", () => {
+    const validated = validateFanoutInput(
+      { orders: [{ goal: "review", agent: "orca-reviewer", prompt: "p" }] },
+      {},
+      new Set(["orca-reviewer"]),
+    )
+
+    expect(validated.errors).toEqual([])
+    expect(validated.orders[0]!.files).toEqual([])
+    expect(validated.orders[0]!.reportOnly).toBe(true)
+  })
+
   test("a write order cannot be marked as a fan-out run", async () => {
     const harness = makeHarness()
     harness.missions.entries = [mission()]

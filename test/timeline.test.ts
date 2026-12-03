@@ -446,6 +446,50 @@ describe("missions timeline values", () => {
     expect(timeline.totals.cost).toBeCloseTo(0.25 + 0.0025, 6)
   })
 
+  test("a list-priced order keeps the unchanged timeline shape", () => {
+    const rates = new Map<string, ModelRates>([
+      [
+        "claude-agent/fable",
+        {
+          input: 8,
+          output: 40,
+          cacheRead: 0.2,
+          cacheWrite: 10,
+          listPriceFrom: "amazon-bedrock/global.anthropic.claude-fable-5-2",
+        },
+      ],
+    ])
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({
+              id: "W1",
+              sessionModel: "claude-agent/fable#medium",
+              usage: { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+              cost: 0,
+            }),
+            order({ id: "W2", tokens: 500 }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates,
+    })
+    const listed = timeline.runs[0]!.orders[0]!
+    expect(listed.cost).toBeCloseTo(8, 10)
+    expect(listed.costSource).toBe("estimated")
+    expect("costBasis" in listed).toBe(false)
+    expect("costReason" in listed).toBe(false)
+    expect("costEstimatedListPrice" in timeline.totals).toBe(false)
+    expect(timeline.totals.costEstimated).toBe(1)
+
+    const unknown = timeline.runs[0]!.orders[1]!
+    expect("cost" in unknown).toBe(false)
+    expect("costReason" in unknown).toBe(false)
+  })
+
   test("legacy records without new timestamps omit the keys", () => {
     const timeline = buildMissionTimeline({
       mission: missionRecord(),

@@ -10,16 +10,23 @@
 import { createHash } from "node:crypto"
 import { isAbsolute, relative, resolve } from "node:path"
 import { Effect } from "effect"
+import {
+  DEFAULT_READ_ONLY_AGENT_IDS,
+  readOnlyAgentIds,
+} from "./agents.ts"
 import type { MissionLookup } from "./authority.ts"
 import { controlAuthorityError, resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
 import type { DiagnosticErrorKind } from "./diagnostics.ts"
+import { pathMatchesScope, scopePatternProblem } from "./scope.ts"
+import { reportStatusFromNote } from "./track.ts"
 import type {
   CheckResult,
   LedgerStore,
   Order,
   Run,
+  VerificationVerdict,
   VerifyInput,
   VerifyOutput,
   VerifyResult,
@@ -40,14 +47,17 @@ const TAIL_CHARS = 1_000
 const MODEL_SUCCESS_TAIL_CHARS = 240
 
 const VERIFY_DESCRIPTION = [
-  "Check a Orca run against its baseline and acceptance checks; returns verified, unverified,",
-  "or failed with reasons. Never call an order done without it.",
+  "Check a Orca run against its baseline and acceptance checks; returns verified, reviewed,",
+  "unverified, or failed with reasons. A write order needs passing acceptance checks; a",
+  "report-only order (no files on a trusted read-only agent) is `reviewed` when it returned a",
+  "well-formed done report, needs no checks, and keeps its returned stage. A run of only",
+  "reviewed reports is `reviewed`, never `verified`. Never call an order done without it.",
   "Pass the runID from orca_dispatch; omit it only when exactly one run is active.",
 ].join(" ")
 
 const verdictSchema = {
   type: "string",
-  enum: ["verified", "unverified", "failed"],
+  enum: ["verified", "reviewed", "unverified", "failed"],
 } as const
 
 const checkSchema = {
@@ -115,17 +125,13 @@ interface TreeEvidence {
 }
 
 interface OrderOutcome {
-  verdict: Verdict
+  verdict: VerificationVerdict
   reasons: string[]
   checks: CheckResult[]
 }
 
 function normalizePath(value: string): string {
   return value.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, "")
-}
-
-function pathInScope(file: string, scope: string): boolean {
-  return file === scope || file.startsWith(`${scope}/`)
 }
 
 function sha1(value: string): string {
@@ -492,10 +498,17 @@ async function scopePrefix(ctx: OrcaContext): Promise<string | undefined> {
   return prefix
 }
 
-function orderScope(scope: string, prefix: string): string {
-  const path = normalizePath(scope)
-  if (prefix.length === 0) return path
-  return path.length === 0 ? prefix : `${prefix}/${path}`
+/**
+ * Match a changed repo-relative path against an order's session-relative scope.
+ * The session prefix stays a literal path: only the declared scope is parsed as
+ * a glob, so a directory name containing glob characters cannot change it.
+ */
+function pathInOrderScope(file: string, scope: string, prefix: string): boolean {
+  const path = normalizePath(file)
+  const base = normalizePath(prefix)
+  if (base.length === 0) return pathMatchesScope(path, scope)
+  if (!path.startsWith(`${base}/`)) return false
+  return pathMatchesScope(path.slice(base.length + 1), scope)
 }
 
 async function hasVcsProvider(ctx: OrcaContext): Promise<boolean> {
@@ -571,7 +584,7 @@ function attribute(
     if (!changedNow) continue
 
     const owners = run.orders.filter((order) =>
-      order.files.some((scope) => pathInScope(path, orderScope(scope, prefix))),
+      order.files.some((scope) => pathInOrderScope(path, scope, prefix)),
     )
 
     if (owners.length === 0) {
@@ -622,6 +635,35 @@ function orderChecks(order: Order, checks: readonly CheckResult[], defaults: rea
   return checks.filter((check) => names.has(check.name))
 }
 
+/**
+ * How one order is treated at verify time. A report-only order must be
+ * established from current trust; when that trust is gone the order fails
+ * closed instead of falling through to the write path (where default checks
+ * could otherwise "verify" a report-only order).
+ */
+type OrderMode = "write" | "report" | "trust-missing" | "unscoped"
+
+function orderMode(order: Order, trusted: ReadonlySet<string>): OrderMode {
+  if (order.files.length > 0) return "write"
+  if (trusted.has(order.agent)) return "report"
+  if (order.reportOnly === true || DEFAULT_READ_ONLY_AGENT_IDS.has(order.agent)) {
+    return "trust-missing"
+  }
+  // An empty-files order on any other agent is a legacy/unmarked read-only
+  // request, never a write order that default checks could "verify".
+  return "unscoped"
+}
+
+/**
+ * A report is well-formed evidence only when the tracker's status footer says
+ * `done`. A returned report with no recognizable status (or needs-review) is
+ * malformed and must not become `reviewed`.
+ */
+function reportIsDone(order: Order): boolean {
+  const status = order.report?.status ?? reportStatusFromNote(order.note)
+  return status === "done"
+}
+
 function verdictFor(
   order: Order,
   checks: readonly CheckResult[],
@@ -629,39 +671,87 @@ function verdictFor(
   unattributed: readonly string[],
   defaults: readonly string[],
   prefix: string,
+  mode: OrderMode,
 ): OrderOutcome {
   const reasons: string[] = []
-  const ownChecks = orderChecks(order, checks, defaults)
+  // Report-only orders run no acceptance checks: their evidence is the report.
+  const ownChecks = mode === "write" ? orderChecks(order, checks, defaults) : []
 
   if (order.stage === "failed") reasons.push("order failed")
   if (order.stage === "needs-input") reasons.push("order needs input")
   if (order.stage === "running" || order.stage === "queued" || order.stage === "verifying") {
     reasons.push("order is still running")
   }
-
-  const ambiguous = attributed.filter((entry) => entry.order?.id === order.id && entry.ambiguous)
-  for (const entry of ambiguous) reasons.push(`${entry.path}: ${entry.ambiguous}`)
-
-  const outOfScope = attributed.filter(
-    (entry) =>
-      entry.order?.id === order.id &&
-      !order.files.some((scope) => pathInScope(entry.path, orderScope(scope, prefix))),
-  )
-  for (const entry of outOfScope) reasons.push(`${entry.path}: outside the order's scope`)
-
-  if (ownChecks.length === 0) reasons.push("no acceptance checks")
-  for (const check of ownChecks) {
-    if (check.incomplete) reasons.push(`check did not finish: ${check.name}`)
-    else if (!check.passed) reasons.push(`check failed: ${check.name}`)
+  if (mode === "trust-missing") {
+    reasons.push(`read-only agent trust unavailable: ${order.agent}`)
+  } else if (mode === "unscoped") {
+    reasons.push(`order declares no files but its agent is not a trusted read-only agent: ${order.agent}`)
   }
-  if (unattributed.length > 0) reasons.push("run has unattributed changes")
+
+  if (mode === "write") {
+    const ambiguous = attributed.filter((entry) => entry.order?.id === order.id && entry.ambiguous)
+    for (const entry of ambiguous) reasons.push(`${entry.path}: ${entry.ambiguous}`)
+
+    const outOfScope = attributed.filter(
+      (entry) =>
+        entry.order?.id === order.id &&
+        !order.files.some((scope) => pathInOrderScope(entry.path, scope, prefix)),
+    )
+    for (const entry of outOfScope) reasons.push(`${entry.path}: outside the order's scope`)
+
+    for (const scope of order.files) {
+      const problem = scopePatternProblem(scope)
+      if (problem) reasons.push(`unsupported file scope "${scope}": ${problem}`)
+    }
+
+    if (ownChecks.length === 0) reasons.push("no acceptance checks")
+    for (const check of ownChecks) {
+      if (check.incomplete) reasons.push(`check did not finish: ${check.name}`)
+      else if (!check.passed) reasons.push(`check failed: ${check.name}`)
+    }
+    if (unattributed.length > 0) reasons.push("run has unattributed changes")
+  } else if (mode === "report") {
+    // A report-only order has no write scope, so an unrelated tree change can
+    // never be attributed to it: its own evidence is the report footer. The
+    // run-level verdict still reports `unattributed`, and a report can never
+    // turn a run into `verified`.
+    const doneStage = order.stage === "returned" || order.stage === "verified"
+    if (doneStage && !reportIsDone(order)) {
+      reasons.push("report is not a well-formed done report (needs review)")
+    }
+  }
 
   // Only a completed non-zero exit is a failure. An incomplete check is missing evidence.
   const failed =
-    order.stage === "failed" || ownChecks.some((check) => !check.incomplete && !check.passed)
+    order.stage === "failed" ||
+    (mode === "write" && ownChecks.some((check) => !check.incomplete && !check.passed))
   if (failed) return { verdict: "failed", reasons: unique(reasons), checks: ownChecks }
   if (reasons.length > 0) return { verdict: "unverified", reasons: unique(reasons), checks: ownChecks }
+  if (mode !== "write") return { verdict: "reviewed", reasons: [], checks: [] }
   return { verdict: "verified", reasons: [], checks: ownChecks }
+}
+
+/**
+ * Run-level outcome. `verified` requires at least one proof and every order to
+ * be proof (`verified`) or a reviewed report; unattributed changes block it.
+ * A run of nothing but reviewed reports is `reviewed`, never `verified`.
+ */
+function combinedVerdict(
+  orders: readonly { verdict: VerificationVerdict }[],
+  unattributedCount: number,
+  hasFileScopedVerification: boolean,
+): VerificationVerdict {
+  if (orders.some((order) => order.verdict === "failed")) return "failed"
+  if (orders.length === 0) return "unverified"
+  if (orders.every((order) => order.verdict === "reviewed")) return "reviewed"
+  const verified =
+    hasFileScopedVerification &&
+    orders.some((order) => order.verdict === "verified") &&
+    orders.every(
+      (order) => order.verdict === "verified" || order.verdict === "reviewed",
+    ) &&
+    unattributedCount === 0
+  return verified ? "verified" : "unverified"
 }
 
 function resultFor(
@@ -675,10 +765,10 @@ function resultFor(
     verdict: perOrder.get(order.id)?.verdict ?? "unverified",
     reasons: perOrder.get(order.id)?.reasons ?? ["not evaluated"],
   }))
-  const failed = orders.some((order) => order.verdict === "failed")
-  const verified =
-    !failed && orders.every((order) => order.verdict === "verified") && unattributed.length === 0
-  const verdict: Verdict = failed ? "failed" : verified ? "verified" : "unverified"
+  const hasFileScopedVerification = run.orders.some(
+    (order) => order.files.length > 0 && perOrder.get(order.id)?.verdict === "verified",
+  )
+  const verdict = combinedVerdict(orders, unattributed.length, hasFileScopedVerification)
   // The verdict and attribution are the actionable result; successful command
   // logs are stored evidence, not something the model must re-read.
   return { runID: run.id, verdict, orders, unattributed, checks: checks.map(modelCheck) }
@@ -785,6 +875,7 @@ const RUN_GONE_DURING_VERIFICATION = "run is no longer available"
 function honestVerdictOutput(
   output: VerifyOutput,
   persisted: VerdictPersistResult,
+  fileScopedOrderIDs: ReadonlySet<string>,
 ): VerifyOutput {
   if (!persisted.missing && persisted.skipped.size === 0) return output
 
@@ -804,14 +895,12 @@ function honestVerdictOutput(
     }
   })
 
-  const failed = orders.some((order) => order.verdict === "failed")
-  const verified =
-    !failed &&
-    orders.every((order) => order.verdict === "verified") &&
-    output.unattributed.length === 0
+  const hasFileScopedVerification = orders.some(
+    (order) => fileScopedOrderIDs.has(order.id) && order.verdict === "verified",
+  )
   return {
     ...output,
-    verdict: failed ? "failed" : verified ? "verified" : "unverified",
+    verdict: combinedVerdict(orders, output.unattributed.length, hasFileScopedVerification),
     orders,
   }
 }
@@ -865,7 +954,14 @@ async function persistVerdicts(
       order.verify = verify
       if (outcome.verdict === "verified") order.stage = "verified"
       else if (outcome.verdict === "failed") order.stage = "failed"
-      else if (order.stage !== "needs-input" && !isOpenStage(order.stage)) order.stage = "returned"
+      else if (outcome.verdict === "reviewed") {
+        // A reviewed order keeps its done stage (`returned`); it is deliberately
+        // never labelled `verified`. An older record that still says verified is
+        // moved back to its truthful done stage.
+        if (order.stage !== "returned") order.stage = "returned"
+      } else if (order.stage !== "needs-input" && !isOpenStage(order.stage)) {
+        order.stage = "returned"
+      }
       if (outcome.reasons.length > 0) order.note = tail(outcome.reasons.join(" · "))
       applied += 1
     }
@@ -875,13 +971,17 @@ async function persistVerdicts(
     // updates it, so a fully skipped stale verdict never claims the run.
     if (applied > 0) {
       const outcomes = [...perOrder.values()]
+      const complete = skipped.size === 0 && outcomes.length === next.orders.length
       const failed = outcomes.some((outcome) => outcome.verdict === "failed")
-      const verified =
-        skipped.size === 0 &&
-        outcomes.length === next.orders.length &&
-        outcomes.every((outcome) => outcome.verdict === "verified") &&
-        unattributed.length === 0
-      next.verdict = failed ? "failed" : verified ? "verified" : "unverified"
+      const hasFileScopedVerification = next.orders.some(
+        (order) =>
+          order.files.length > 0 && perOrder.get(order.id)?.verdict === "verified",
+      )
+      next.verdict = failed
+        ? "failed"
+        : complete
+          ? combinedVerdict(outcomes, unattributed.length, hasFileScopedVerification)
+          : "unverified"
       next.verifiedAt = Date.now()
     }
   })
@@ -928,7 +1028,14 @@ export async function registerVerify(
     const persisted = await persistVerdicts(store, run, perOrder, [], [], fingerprint)
     // Fail closed stays fail closed: if storage moved under us, the caller
     // must not trust the verdict computed from the older snapshot.
-    return honestVerdictOutput(resultFor(run, perOrder, [], checks), persisted)
+    const fileScopedOrderIDs = new Set(
+      run.orders.filter((order) => order.files.length > 0).map((order) => order.id),
+    )
+    return honestVerdictOutput(
+      resultFor(run, perOrder, [], checks),
+      persisted,
+      fileScopedOrderIDs,
+    )
   }
 
   const registration = await ctx.tool.transform((editor) => {
@@ -962,15 +1069,19 @@ export async function registerVerify(
           errorKind?: DiagnosticErrorKind,
         ): void => {
           const incomplete = output.checks.some((check) => check.incomplete === true)
+          // `reviewed` is a successful terminal outcome for a report-only run.
+          // The diagnostics schema publishes only the three proof verdicts, so
+          // the event omits `verdict` rather than inventing one.
+          const reviewed = output.verdict === "reviewed"
           const outcome =
-            output.verdict === "verified"
+            output.verdict === "verified" || reviewed
               ? "ok"
               : output.verdict === "failed"
                 ? "error"
                 : "incomplete"
           const code =
             errorCode ??
-            (output.verdict === "verified"
+            (output.verdict === "verified" || reviewed
               ? undefined
               : incomplete
                 ? "check_incomplete"
@@ -979,7 +1090,7 @@ export async function registerVerify(
                   : "unverified")
           const kind =
             errorKind ??
-            (output.verdict === "verified"
+            (output.verdict === "verified" || reviewed
               ? undefined
               : incomplete
                 ? "timeout"
@@ -994,7 +1105,14 @@ export async function registerVerify(
             outcome,
             ...(code !== undefined ? { errorCode: code } : {}),
             ...(kind !== undefined ? { errorKind: kind } : {}),
-            data: { orders: output.orders.length, verdict: output.verdict },
+            data: {
+              orders: output.orders.length,
+              ...(output.verdict === "verified" ||
+              output.verdict === "unverified" ||
+              output.verdict === "failed"
+                ? { verdict: output.verdict }
+                : {}),
+            },
           })
           // Every accepted coordinator output is real progress; a finalized
           // mission must not be revived by its own rejection path.
@@ -1230,6 +1348,12 @@ export async function registerVerify(
           return { output: await failClosedOutput(run, "unsupported session location") }
         }
 
+        // Read-only trust is a live fact. An order that looks report-only but
+        // whose agent trust is gone is handled fail-closed, never as a write.
+        const trusted = readOnlyAgentIds(ctx)
+        const modes = new Map<string, OrderMode>()
+        for (const order of run.orders) modes.set(order.id, orderMode(order, trusted))
+
         // OpenCode reports an empty diff when no VCS provider exists; that is not evidence.
         if (!(await hasVcsProvider(ctx))) {
           return { output: await failClosedOutput(run, "no VCS evidence") }
@@ -1250,7 +1374,11 @@ export async function registerVerify(
 
         const commands = unique(
           run.orders.flatMap((order) =>
-            order.acceptance.length > 0 ? order.acceptance : defaults,
+            modes.get(order.id) === "write"
+              ? order.acceptance.length > 0
+                ? order.acceptance
+                : defaults
+              : [],
           ),
         )
         const checks: CheckResult[] = []
@@ -1307,11 +1435,16 @@ export async function registerVerify(
 
         const { attributed, unattributed } = attribute(latest, post.diff, post.status, prefix)
 
+        // Read-only trust can be withdrawn while acceptance checks run. Re-read
+        // it before deciding outcomes so a report-only order is never reviewed
+        // after its agent stopped being trusted.
+        const finalTrusted = readOnlyAgentIds(ctx)
         const perOrder = new Map<string, OrderOutcome>()
         for (const order of latest.orders) {
+          const mode = orderMode(order, finalTrusted)
           perOrder.set(
             order.id,
-            verdictFor(order, checks, attributed, unattributed, defaults, prefix),
+            verdictFor(order, checks, attributed, unattributed, defaults, prefix, mode),
           )
         }
 
@@ -1364,7 +1497,10 @@ export async function registerVerify(
 
         // A skipped order means the ledger owns newer state than the snapshot.
         // Never return `verified` for a verdict that was not written for it.
-        const output = honestVerdictOutput(result, persisted)
+        const fileScopedOrderIDs = new Set(
+          latest.orders.filter((order) => order.files.length > 0).map((order) => order.id),
+        )
+        const output = honestVerdictOutput(result, persisted, fileScopedOrderIDs)
         emitVerdict(output)
         return { output }
       },

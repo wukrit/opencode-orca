@@ -64,9 +64,15 @@ export default Plugin.define({
       await registerVerify(orca, store, options, registrations, missions)
       await registerStatus(orca, store, registrations, missions)
       await registerFanout(orca, store, options, registrations, missions)
+      // `missionIsolation` is read additively until it joins OrcaOptions.
+      const missionIsolation = (options as OrcaOptions & { missionIsolation?: unknown })
+        .missionIsolation
       missionRuntime = await registerMissions(orca, missions, registrations, {
         ledger: store,
         coordinatorParent: options.coordinatorParent,
+        ...(missionIsolation === "shared" || missionIsolation === "worktree"
+          ? { missionIsolation }
+          : {}),
       })
 
       phase = "rpc"

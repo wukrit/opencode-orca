@@ -25,6 +25,23 @@ export const COORDINATOR_AGENT_ID = "orca-coordinator"
 
 export type MissionState = "running" | "needs-decision" | "done" | "failed" | "stalled"
 
+/** Where a mission's coordinator (and so its workers) operate. */
+export type MissionIsolation = "shared" | "worktree"
+
+/**
+ * The linked checkout created for an isolated mission. `baseHead` is the exact
+ * commit the mission started from; `branch` is the branch the host/new worktree
+ * actually ended up on, never an assumed name.
+ */
+export interface MissionWorktree {
+  directory: string
+  branch: string
+  /** Recorded at delegation; legacy records may omit it. */
+  baseDirectory?: string
+  baseBranch?: string
+  baseHead: string
+}
+
 export type MissionDecisionStatus = "open" | "answered" | "superseded"
 
 export type MissionFinalOutcome = "verified" | "unverified" | "failed"
@@ -111,6 +128,10 @@ export interface MissionRecord {
   revision: number
   /** Times a stalled mission was revived, newest last. Additive, bounded. */
   resumedAt?: number[]
+  /** Absent on legacy records means the historical `shared` behaviour. */
+  isolation?: MissionIsolation
+  /** Present only for a worktree-isolated mission. */
+  worktree?: MissionWorktree
 }
 
 export interface MissionRef {
@@ -130,6 +151,9 @@ export interface MissionRef {
   /** Exact number of open decisions, even when `openDecisions` is capped. */
   openDecisionCount?: number
   final?: { outcome: string; summary: string }
+  /** Additive routing projections; absent on legacy records. */
+  isolation?: MissionIsolation
+  worktree?: Pick<MissionWorktree, "directory" | "branch" | "baseDirectory" | "baseBranch">
 }
 
 /**
@@ -152,6 +176,8 @@ export interface CreateMissionInput {
   goal: string
   brief?: string
   acceptance?: string[]
+  isolation?: MissionIsolation
+  worktree?: MissionWorktree
 }
 
 export const STATES: ReadonlySet<string> = new Set([

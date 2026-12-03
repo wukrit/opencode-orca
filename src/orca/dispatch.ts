@@ -11,6 +11,7 @@ import type { MissionLookup } from "./authority.ts"
 import { controlAuthorityError, resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
+import { scopePatternProblem, scopesOverlap } from "./scope.ts"
 import { flushPendingReports } from "./track.ts"
 import { orderId } from "./types.ts"
 import { seedSessionUsage, USAGE_DISPATCH_TIMEOUT_MS } from "./usage.ts"
@@ -141,7 +142,12 @@ const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
 const DISPATCH_DESCRIPTION = [
   "Dispatch one parallel wave of Orca subagents as a single run; each order gets its own",
   "child session. Write orders must declare disjoint files; an order with no files is",
-  "read-only, may overlap, and must use a read-only agent (orca-reviewer or orca-researcher).",
+  "read-only (report-only), may overlap, and must use a read-only agent (orca-reviewer or",
+  "orca-researcher). A files scope is a project-relative exact file (`src/a.ts`), a directory",
+  "prefix (`src` or `src/`), or a simple glob (`src/**`, `src/*.ts`, `src/**/*.ts`,",
+  "`*.ts`); `*` stays inside one segment, `**` must be a whole segment, and a scope must",
+  "start with a literal segment (bare `*`/`**` and a leading `**/` are rejected). Braces,",
+  "`?`, `[]`, `!` negation, absolute paths and `..` are rejected.",
   "Roster: orca-builder (one- or two-file edits and their checks), orca-general (multi-step",
   "work and tests), orca-reviewer (read-only review), orca-researcher (long investigation).",
   "Returns the run id and each order's id, agent and stage once its child is spawned.",
@@ -164,7 +170,12 @@ const dispatchInputSchema = {
             pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
           },
           goal: { type: "string" },
-          files: { type: "array", items: { type: "string" } },
+          files: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Project-relative write scope: an exact file, a directory prefix (`dir` or `dir/`), or a simple glob (`dir/**`, `dir/*.ts`, `dir/**/*.ts`, `*.ts`). `*` is one segment, `**` a whole segment, and a scope must start with a literal segment (bare `*`/`**` and leading `**/` are rejected); braces, `?`, `[]`, `!`, absolute paths and `..` are also rejected. Empty means read-only.",
+          },
           acceptance: { type: "array", items: { type: "string" } },
           agent: { type: "string" },
           model: { type: "string" },
@@ -295,10 +306,6 @@ function normalizePath(value: string): { path: string } | { error: string } {
   return { path: segments.join("/") }
 }
 
-function pathsOverlap(left: string, right: string): boolean {
-  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)
-}
-
 function normalizePathList(value: unknown, label: string, errors: string[]): string[] {
   if (value === undefined || value === null) return []
   if (!Array.isArray(value)) {
@@ -315,6 +322,15 @@ function normalizePathList(value: unknown, label: string, errors: string[]): str
     if ("error" in result) {
       errors.push(
         `${label}[${index}] "${entry.trim()}" is not a canonical project-relative path: ${result.error}.`,
+      )
+      return
+    }
+    // Reject unsupported glob syntax at dispatch instead of accepting a scope
+    // that attribution would never match.
+    const scopeProblem = scopePatternProblem(result.path)
+    if (scopeProblem) {
+      errors.push(
+        `${label}[${index}] "${entry.trim()}" is not a supported file scope: ${scopeProblem}.`,
       )
       return
     }
@@ -442,11 +458,13 @@ export function validateDispatch(
           "use a read-only agent or declare its files.",
       )
     }
+    const reportOnly = files.length === 0 && readOnlyAgents.has(agent)
 
     orders.push({
       id,
       goal: goal ?? "",
       files,
+      ...(reportOnly ? { reportOnly: true } : {}),
       acceptance,
       agent,
       ...(model ? { model } : {}),
@@ -465,7 +483,7 @@ export function validateDispatch(
       const clashes = new Set<string>()
       for (const leftPath of a.files) {
         for (const rightPath of b.files) {
-          if (pathsOverlap(leftPath, rightPath)) {
+          if (scopesOverlap(leftPath, rightPath)) {
             clashes.add(leftPath === rightPath ? leftPath : `${leftPath} and ${rightPath}`)
           }
         }

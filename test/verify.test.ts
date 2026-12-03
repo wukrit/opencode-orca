@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { Effect } from "effect"
+import { registerAgents } from "../src/orca/agents.ts"
+import { reviewRunEvidence } from "../src/orca/report-only.ts"
 import {
   displayTreeFingerprint,
   registerVerify,
@@ -36,8 +38,11 @@ interface ShellResult {
 }
 
 const VERIFY_DESCRIPTION = [
-  "Check a Orca run against its baseline and acceptance checks; returns verified, unverified,",
-  "or failed with reasons. Never call an order done without it.",
+  "Check a Orca run against its baseline and acceptance checks; returns verified, reviewed,",
+  "unverified, or failed with reasons. A write order needs passing acceptance checks; a",
+  "report-only order (no files on a trusted read-only agent) is `reviewed` when it returned a",
+  "well-formed done report, needs no checks, and keeps its returned stage. A run of only",
+  "reviewed reports is `reviewed`, never `verified`. Never call an order done without it.",
   "Pass the runID from orca_dispatch; omit it only when exactly one run is active.",
 ].join(" ")
 
@@ -201,6 +206,27 @@ function makeContext(options: FakeOptions = {}) {
           : {}),
       }),
     },
+    // Enough of the agent editor for registerAgents to publish (and, after a
+    // dispose, withdraw) read-only trust in the trust-revoked test.
+    agent: (() => {
+      const agents = new Map<string, any>()
+      const editor = {
+        add: (id: string, value: any) => agents.set(id, { ...value }),
+        update: (id: string, value: any) => {
+          const current = agents.get(id) ?? { permissions: [] }
+          if (typeof value === "function") value(current)
+          else Object.assign(current, value)
+          agents.set(id, current)
+        },
+        get: (id: string) => agents.get(id),
+      }
+      return {
+        transform: async (callback: (value: typeof editor) => void) => {
+          callback(editor)
+          return { dispose: async () => {} }
+        },
+      }
+    })(),
     location: (() => {
       const source = options.location ?? { directory: "/repo", canonical: "/repo" }
       const project: { id?: string; directory?: string; canonical: string } = {
@@ -328,6 +354,12 @@ describe("registerVerify", () => {
       "orders",
       "unattributed",
       "checks",
+    ])
+    expect(tool.tool.output.properties.verdict.enum).toEqual([
+      "verified",
+      "reviewed",
+      "unverified",
+      "failed",
     ])
   })
 })
@@ -569,12 +601,16 @@ describe("orca_verify evidence", () => {
     expect(harness.calls.update).toEqual([])
   })
 
-  test("runs options.defaultChecks for an order without acceptance checks", async () => {
-    const run = makeRun([makeOrder("W1", { files: [], acceptance: [] })])
+  test("runs options.defaultChecks for a file-scoped order without acceptance checks", async () => {
+    const run = makeRun([makeOrder("W1", { files: ["src/a.ts"], acceptance: [] })])
     const harness = makeStore(run)
     const tool = await captureTool(
       harness.store,
-      { shell: () => shellOk("default ok") },
+      {
+        status: [statusEntry("src/a.ts")],
+        diff: [diffEntry("src/a.ts")],
+        shell: () => shellOk("default ok"),
+      },
       { defaultChecks: ["bun test"] },
     )
 
@@ -589,13 +625,15 @@ describe("orca_verify evidence", () => {
 
   test("does not replace an explicit order's acceptance with default checks", async () => {
     const run = makeRun([
-      makeOrder("W1", { files: [], acceptance: ["bun test explicit"] }),
-      makeOrder("W2", { files: [], acceptance: [] }),
+      makeOrder("W1", { files: ["src/a.ts"], acceptance: ["bun test explicit"] }),
+      makeOrder("W2", { files: ["src/b.ts"], acceptance: [] }),
     ])
     const harness = makeStore(run)
     const tool = await captureTool(
       harness.store,
       {
+        status: [statusEntry("src/a.ts"), statusEntry("src/b.ts")],
+        diff: [diffEntry("src/a.ts"), diffEntry("src/b.ts")],
         shell: (input: any) =>
           input.command === "bun test default" ? shellFail("default failed") : shellOk("explicit ok"),
       },
@@ -642,28 +680,43 @@ describe("orca_verify evidence", () => {
     expect(harness.calls.setStage).toBe(0)
   })
 
-  test("verifies a read-only order that changed nothing and passed its check", async () => {
+  test("fails closed for a legacy empty-files order on a non-read-only agent", async () => {
     const run = makeRun([makeOrder("W1", { files: [], acceptance: ["ls"] })])
     const harness = makeStore(run)
-    const tool = await captureTool(harness.store, {
-      status: [],
-      diff: [],
-      shell: () => shellOk("a.ts"),
-    })
+    const tool = await captureTool(
+      harness.store,
+      {
+        status: [],
+        diff: [],
+        shell: () => shellOk("must not run"),
+      },
+      { defaultChecks: ["default must not run"] },
+    )
 
     const output = await runVerify(tool)
 
-    expect(output.verdict).toBe("verified")
-    expect(output.unattributed).toEqual([])
-    expect(output.checks.map((check) => check.name)).toEqual(["ls"])
-    expect(harness.run!.orders[0]!.stage).toBe("verified")
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      {
+        id: "W1",
+        verdict: "unverified",
+        reasons: [
+          "order declares no files but its agent is not a trusted read-only agent: orca-general",
+        ],
+      },
+    ])
+    expect(output.checks).toEqual([])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("returned")
   })
 
   test("bounds ledger evidence and gives the model only a passing check's final line", async () => {
     const outputText = `${"x".repeat(1500)}\nfinal line`
-    const run = makeRun([makeOrder("W1", { files: [], acceptance: ["bun test"] })])
+    const run = makeRun([makeOrder("W1", { files: ["src/a.ts"], acceptance: ["bun test"] })])
     const harness = makeStore(run)
     const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
       shell: () => shellOk(outputText),
     })
 
@@ -1561,5 +1614,390 @@ describe("orca_verify guarded persistence", () => {
       { id: "W1", verdict: "unverified", reasons: ["run is no longer available"] },
     ])
     expect(harness.run).toBeUndefined()
+  })
+})
+
+describe("orca_verify report-only orders", () => {
+  function reviewOrder(id: string, overrides: Partial<Order> = {}): Order {
+    return makeOrder(id, {
+      files: [],
+      acceptance: [],
+      agent: "orca-reviewer",
+      stage: "returned",
+      note: "reviewed the change\nstatus: done",
+      ...overrides,
+    })
+  }
+
+  test("a mixed run verifies when its write order proves and its report order is reviewed", async () => {
+    const run = makeRun([makeOrder("W1"), reviewOrder("R1")])
+    const harness = makeStore(run)
+    const tool = await captureTool(
+      harness.store,
+      {
+        status: [statusEntry("src/a.ts")],
+        diff: [diffEntry("src/a.ts")],
+        shell: () => shellOk("ok"),
+      },
+      { defaultChecks: ["default must not run"] },
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "verified", reasons: [] },
+      { id: "R1", verdict: "reviewed", reasons: [] },
+    ])
+    // A report-only order contributes no check, not even a default one.
+    expect(tool.shellCalls.map((call) => call.input.command)).toEqual(["bun test"])
+    const reviewed = harness.run!.orders[1]!
+    expect(reviewed.stage).toBe("returned")
+    expect(reviewed.verify?.verdict).toBe("reviewed")
+    expect(reviewed.verify?.checks).toEqual([])
+    expect(harness.run!.verdict).toBe("verified")
+  })
+
+  test("a review-only run is reviewed, never verified", async () => {
+    const run = makeRun([reviewOrder("R1"), reviewOrder("R2")])
+    const harness = makeStore(run)
+    const tool = await captureTool(
+      harness.store,
+      { status: [], diff: [], shell: () => shellOk("must not run") },
+      { defaultChecks: ["default must not run"] },
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("reviewed")
+    expect(output.orders).toEqual([
+      { id: "R1", verdict: "reviewed", reasons: [] },
+      { id: "R2", verdict: "reviewed", reasons: [] },
+    ])
+    expect(output.checks).toEqual([])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders.every((order) => order.stage === "returned")).toBe(true)
+    expect(harness.run!.verdict).toBe("reviewed")
+    expect(harness.run!.verifiedAt).toBeTypeOf("number")
+  })
+
+  test("a review-only run reports unattributed changes without claiming proof", async () => {
+    const run = makeRun([reviewOrder("R1")])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/elsewhere.ts")],
+      diff: [diffEntry("src/elsewhere.ts")],
+    })
+
+    const output = await runVerify(tool)
+
+    // A report-only order cannot own a tree change, so it does not launder one
+    // into proof; the run is reviewed and the paths stay visible.
+    expect(output.verdict).toBe("reviewed")
+    expect(output.orders).toEqual([{ id: "R1", verdict: "reviewed", reasons: [] }])
+    expect(output.unattributed).toEqual(["src/elsewhere.ts"])
+  })
+
+  test("a failed report-only order fails the run", async () => {
+    const run = makeRun([reviewOrder("R1", { stage: "failed", note: "child failed" })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, { status: [], diff: [] })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("failed")
+    expect(output.orders).toEqual([
+      { id: "R1", verdict: "failed", reasons: ["order failed"] },
+    ])
+  })
+
+  test("a needs-input report-only order blocks the run", async () => {
+    const run = makeRun([
+      reviewOrder("R1", { stage: "needs-input", note: "status: blocked" }),
+    ])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, { status: [], diff: [] })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "R1", verdict: "unverified", reasons: ["order needs input"] },
+    ])
+  })
+
+  test("a running report-only order blocks without running checks", async () => {
+    const run = makeRun([reviewOrder("R1", { stage: "running" })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      shell: () => {
+        throw new Error("checks must not run for an open order")
+      },
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "R1", verdict: "unverified", reasons: ["order is still running"] },
+    ])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.calls.update).toEqual([])
+  })
+
+  test("a malformed report is unverified even though it returned", async () => {
+    const run = makeRun([reviewOrder("R1", { note: "I looked at it, seems fine." })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, { status: [], diff: [] })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      {
+        id: "R1",
+        verdict: "unverified",
+        reasons: ["report is not a well-formed done report (needs review)"],
+      },
+    ])
+  })
+
+  test("a needs-review footer is not a well-formed done report", async () => {
+    const run = makeRun([reviewOrder("R1", { note: "please look\nstatus: needs-review" })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, { status: [], diff: [] })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.verdict).toBe("unverified")
+  })
+
+  test("a file scope on a read-only agent is a write order, not a report", async () => {
+    const run = makeRun([
+      makeOrder("W1", { files: ["src/a.ts"], agent: "orca-reviewer", acceptance: [] }),
+    ])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "unverified", reasons: ["no acceptance checks"] },
+    ])
+  })
+
+  test("fails closed when read-only trust has been withdrawn", async () => {
+    const captured = makeContext({})
+    const registrations: { dispose: () => Promise<void> }[] = []
+    await registerAgents(captured.context, {}, registrations as any)
+    // Disposing the registration invalidates the published read-only trust.
+    for (const registration of registrations) await registration.dispose()
+
+    const harness = makeStore(makeRun([reviewOrder("R1")]))
+    await registerVerify(
+      captured.context,
+      harness.store,
+      { defaultChecks: ["default must not run"] },
+      [],
+      LIVE_MISSIONS,
+    )
+    const tool = captured.tools[0]!
+    const output = (await runVerify(
+      { ...captured, tool } as any,
+      {},
+      "root",
+      "orca-coordinator",
+    )) as VerifyOutput
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      {
+        id: "R1",
+        verdict: "unverified",
+        reasons: ["read-only agent trust unavailable: orca-reviewer"],
+      },
+    ])
+    expect(captured.shellCalls).toEqual([])
+    expect(harness.run!.verdict).toBe("unverified")
+  })
+
+  test("re-reads trust after checks and fails closed when it was withdrawn", async () => {
+    const registrations: { dispose: () => Promise<void> }[] = []
+    const captured = makeContext({
+      shell: async () => {
+        // The write order's check runs while the report order is still pending.
+        for (const registration of registrations) await registration.dispose()
+        return shellOk("ok")
+      },
+    })
+    await registerAgents(captured.context, {}, registrations as any)
+
+    const harness = makeStore(makeRun([makeOrder("W1"), reviewOrder("R1")]))
+    await registerVerify(captured.context, harness.store, {}, [], LIVE_MISSIONS)
+    const tool = captured.tools[0]!
+    const output = (await runVerify(
+      { ...captured, tool } as any,
+      {},
+      "root",
+      "orca-coordinator",
+    )) as VerifyOutput
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([
+      { id: "W1", verdict: "verified", reasons: [] },
+      {
+        id: "R1",
+        verdict: "unverified",
+        reasons: ["read-only agent trust unavailable: orca-reviewer"],
+      },
+    ])
+    expect(captured.shellCalls.map((call: any) => call.input.command)).toEqual(["bun test"])
+    expect(harness.run!.orders[1]!.stage).toBe("returned")
+    expect(harness.run!.orders[1]!.verify?.verdict).toBe("unverified")
+    expect(harness.run!.verdict).toBe("unverified")
+  })
+
+  test("re-verifying a review-only run refreshes fingerprint and unattributed evidence", async () => {
+    const order = reviewOrder("R1")
+    order.verify = {
+      verdict: "reviewed",
+      reasons: [],
+      checks: [],
+      attributed: [],
+      unattributed: ["old/stray.ts"],
+      fingerprint: "stale",
+      at: 1,
+    }
+    const status = [statusEntry("src/stray.ts")]
+    const diff = [diffEntry("src/stray.ts")]
+    const harness = makeStore(makeRun([order]))
+    const tool = await captureTool(harness.store, { status, diff })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("reviewed")
+    expect(output.unattributed).toEqual(["src/stray.ts"])
+    const stored = harness.run!.orders[0]!
+    expect(stored.verify?.fingerprint).toBe(treeFingerprint(status, diff))
+    expect(stored.verify?.fingerprint).not.toBe("stale")
+    expect(stored.verify?.unattributed).toEqual(["src/stray.ts"])
+    expect(reviewRunEvidence(harness.run!)).toEqual({
+      fingerprints: [treeFingerprint(status, diff)],
+      unattributed: ["src/stray.ts"],
+    })
+  })
+
+  test("a fan-out run keeps its existing unverified result", async () => {
+    const reason =
+      "fan-out runs are read-only and carry no acceptance checks; nothing to verify"
+    const run = makeRun([reviewOrder("F1")], { fanout: true })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [],
+      diff: [],
+      shell: () => shellOk("must not run"),
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([{ id: "F1", verdict: "unverified", reasons: [reason] }])
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
+  })
+})
+
+describe("orca_verify scope matching", () => {
+  test("a dir/** scope attributes a nested change", async () => {
+    const run = makeRun([makeOrder("W1", { files: ["src/**"] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(
+      harness.store,
+      {
+        status: [statusEntry("src/gui/panel.tsx")],
+        diff: [diffEntry("src/gui/panel.tsx")],
+        shell: () => shellOk("ok"),
+      },
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(output.unattributed).toEqual([])
+    expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["src/gui/panel.tsx"])
+  })
+
+  test("a directory prefix attributes a nested change", async () => {
+    const run = makeRun([makeOrder("W1", { files: ["src"] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/gui/panel.tsx")],
+      diff: [diffEntry("src/gui/panel.tsx")],
+      shell: () => shellOk("ok"),
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(harness.run!.orders[0]!.verify?.attributed).toEqual(["src/gui/panel.tsx"])
+  })
+
+  test("a supported glob that does not match leaves the change unattributed", async () => {
+    const run = makeRun([makeOrder("W1", { files: ["src/*.ts"] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/gui/panel.tsx")],
+      diff: [diffEntry("src/gui/panel.tsx")],
+      shell: () => shellOk("ok"),
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.unattributed).toEqual(["src/gui/panel.tsx"])
+    expect(output.orders[0]!.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons).toContain("run has unattributed changes")
+  })
+
+  test("a stored legacy scope with no literal leading segment fails closed", async () => {
+    const run = makeRun([
+      makeOrder("W1", { files: ["**/*.ts"], acceptance: ["bun test"] }),
+    ])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("src/a.ts")],
+      diff: [diffEntry("src/a.ts")],
+      shell: () => shellOk("ok"),
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders[0]!.verdict).toBe("unverified")
+    expect(output.orders[0]!.reasons.join("\n")).toContain(
+      'unsupported file scope "**/*.ts"',
+    )
+  })
+
+  test("a glob scope still applies below the session directory prefix", async () => {
+    const run = makeRun([makeOrder("W1", { files: ["src/**"] })])
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {
+      status: [statusEntry("packages/app/src/gui/panel.tsx")],
+      diff: [diffEntry("packages/app/src/gui/panel.tsx")],
+      location: { directory: "/repo/packages/app", canonical: "/repo" },
+      shell: () => shellOk("ok"),
+    })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("verified")
+    expect(harness.run!.orders[0]!.verify?.attributed).toEqual([
+      "packages/app/src/gui/panel.tsx",
+    ])
   })
 })

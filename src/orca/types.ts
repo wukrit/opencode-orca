@@ -71,8 +71,20 @@ export interface Baseline {
 
 export type Verdict = "verified" | "unverified" | "failed"
 
+/**
+ * An order- or run-level verification outcome. `reviewed` is additive: a
+ * report-only order (no declared files on a trusted read-only agent) has no
+ * write scope to prove, so `orca_verify` records that its report was reviewed
+ * instead of claiming `verified`. It is never a synonym for proof.
+ *
+ * `Verdict` itself stays the three proof outcomes because the RPC/timeline
+ * contracts publish those; readers that only understand `Verdict` must treat
+ * `reviewed` as "not verified" and must not fail on it.
+ */
+export type VerificationVerdict = Verdict | "reviewed"
+
 export interface VerifyResult {
-  verdict: Verdict
+  verdict: VerificationVerdict
   reasons: string[]
   checks: CheckResult[]
   /** Paths the run is allowed to have changed. */
@@ -98,6 +110,12 @@ export interface Order {
   goal: string
   /** Expected write scope. Empty means the order may not write. */
   files: string[]
+  /**
+   * Set by dispatch when the order had no files and its agent was a trusted
+   * read-only agent, so it is report-only by construction. Additive and
+   * optional: legacy records are classified from `files` and current trust.
+   */
+  reportOnly?: boolean
   /** Commands that prove the order. Empty means no proof was declared. */
   acceptance: string[]
   agent: string
@@ -163,8 +181,9 @@ export interface Run {
   /**
    * Run-level result recorded by the last `orca_verify` write. Absent on legacy
    * records and before the first verification; never inferred by the ledger.
+   * `reviewed` means every order in the run was a reviewed report-only order.
    */
-  verdict?: Verdict
+  verdict?: VerificationVerdict
   /** When the run-level `verdict` was recorded. Absent when never verified. */
   verifiedAt?: number
   /**
@@ -261,13 +280,14 @@ export interface VerifyInput {
 
 export interface VerifyOrderOutput {
   id: string
-  verdict: Verdict
+  verdict: VerificationVerdict
   reasons: string[]
 }
 
 export interface VerifyOutput {
   runID: string
-  verdict: Verdict
+  /** `reviewed` only when every order was a reviewed report-only order. */
+  verdict: VerificationVerdict
   orders: VerifyOrderOutput[]
   unattributed: string[]
   checks: CheckResult[]
@@ -316,6 +336,8 @@ export interface OrcaOptions {
    * ledger without waiting.
    */
   fanoutWaitMs?: number
+  /** Default isolation for `orca_delegate`; unset means "shared". */
+  missionIsolation?: "shared" | "worktree"
   /** Opt-in, redacted, bounded diagnostics. Disabled by default. */
   diagnostics?: DiagnosticsOptions
 }
@@ -450,7 +472,13 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
         ...(order.childSessionID !== undefined
           ? { childSessionID: order.childSessionID }
           : {}),
-        ...(!stale && order.verify !== undefined ? { verdict: order.verify.verdict } : {}),
+        // `reviewed` is a report-only outcome, not a proof verdict. The RPC
+        // contract for this view publishes only the three proof verdicts, so a
+        // reviewed order is shown without a verdict; its `verify` evidence (and
+        // status.ts's `recorded` marker) still carries the review.
+        ...(!stale && order.verify !== undefined && order.verify.verdict !== "reviewed"
+          ? { verdict: order.verify.verdict }
+          : {}),
         ...(order.note !== undefined ? { note: order.note } : {}),
         checks: order.verify?.checks ?? order.report?.checks ?? [],
         reasons: [...(order.verify?.reasons ?? []), ...(stale ? [staleReason] : [])],

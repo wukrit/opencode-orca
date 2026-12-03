@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { isAbsolute } from "node:path"
 
 import type {
   AnswerDeliveryFields,
@@ -11,6 +12,7 @@ import type {
   MissionRecord,
   MissionRef,
   MissionState,
+  MissionWorktree,
 } from "./types.ts"
 import {
   COORDINATOR_PREFIX,
@@ -176,6 +178,8 @@ function readMission(value: unknown): MissionRecord | undefined {
     }
   }
 
+  const worktree = readWorktree(value.worktree)
+
   return {
     id: value.id,
     mainSessionID: value.mainSessionID,
@@ -204,6 +208,42 @@ function readMission(value: unknown): MissionRecord | undefined {
           ).slice(-MAX_RESUMES),
         }
       : {}),
+    ...(value.isolation === "worktree" || value.isolation === "shared"
+      ? { isolation: value.isolation }
+      : {}),
+    ...(worktree !== undefined ? { worktree } : {}),
+  }
+}
+
+/** Parse an optional worktree record, tolerating absent/malformed legacy data. */
+function readWorktree(value: unknown): MissionWorktree | undefined {
+  if (!isRecord(value)) return undefined
+  if (
+    typeof value.directory !== "string" ||
+    !isAbsolute(value.directory) ||
+    typeof value.branch !== "string" ||
+    value.branch.trim().length === 0 ||
+    typeof value.baseHead !== "string" ||
+    !/^[0-9a-f]{40,64}$/i.test(value.baseHead)
+  ) {
+    return undefined
+  }
+  if (
+    value.baseDirectory !== undefined &&
+    (typeof value.baseDirectory !== "string" || !isAbsolute(value.baseDirectory))
+  ) {
+    return undefined
+  }
+  return {
+    directory: value.directory,
+    branch: value.branch,
+    ...(typeof value.baseDirectory === "string"
+      ? { baseDirectory: value.baseDirectory }
+      : {}),
+    ...(typeof value.baseBranch === "string" && value.baseBranch.length > 0
+      ? { baseBranch: value.baseBranch }
+      : {}),
+    baseHead: value.baseHead,
   }
 }
 
@@ -247,6 +287,21 @@ function toRef(mission: MissionRecord): MissionRef {
     ...(openDecisionCount > 0 ? { openDecisionCount } : {}),
     ...(mission.final !== undefined
       ? { final: { outcome: mission.final.outcome, summary: clip(mission.final.summary, MAX_SUMMARY) } }
+      : {}),
+    ...(mission.isolation !== undefined ? { isolation: mission.isolation } : {}),
+    ...(mission.worktree !== undefined
+      ? {
+          worktree: {
+            directory: mission.worktree.directory,
+            branch: mission.worktree.branch,
+            ...(mission.worktree.baseDirectory !== undefined
+              ? { baseDirectory: mission.worktree.baseDirectory }
+              : {}),
+            ...(mission.worktree.baseBranch !== undefined
+              ? { baseBranch: mission.worktree.baseBranch }
+              : {}),
+          },
+        }
       : {}),
   }
 }
@@ -482,6 +537,8 @@ export class MissionStoreCore {
       ...(input.acceptance !== undefined && input.acceptance.length > 0
         ? { acceptance: [...input.acceptance] }
         : {}),
+      ...(input.isolation !== undefined ? { isolation: input.isolation } : {}),
+      ...(input.worktree !== undefined ? { worktree: { ...input.worktree } } : {}),
       state: "running",
       decisions: [],
       notices: {},

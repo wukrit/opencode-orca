@@ -10,12 +10,14 @@
  * legacy total-only order is counted as an unknown breakdown instead of being
  * rendered as zero tokens. Cost uses the shared policy in `pricing.ts`: a
  * positive host figure wins, a host zero with real spend is estimated locally
- * and labelled `(estimated)`, and an absent rate stays unknown.
+ * and labelled `(estimated)`, a subscription model priced from another
+ * provider's catalog list price is labelled `estimated (list price)`, and a
+ * figure that truly cannot be priced prints a short reason instead of zero.
  */
 
 import type { OrcaContext } from "./context.ts"
-import { formatUSD, loadRates, resolveCost } from "./pricing.ts"
-import type { ModelRates } from "./pricing.ts"
+import { costLabel, formatUSD, loadRates, resolveCost } from "./pricing.ts"
+import type { ModelRates, ResolvedCost } from "./pricing.ts"
 import type { LedgerStore, Order, Run, TokenBreakdown } from "./types.ts"
 import { usageFromSession } from "./usage.ts"
 import type { SessionUsage } from "./usage.ts"
@@ -40,6 +42,8 @@ export interface UsageTotals {
   costKnown: number
   costUnknown: number
   costEstimated: boolean
+  /** At least one summed figure used a list price borrowed from another provider. */
+  costListPrice: boolean
 }
 
 function isCount(value: unknown): value is number {
@@ -90,6 +94,7 @@ export function aggregateUsage(
     costKnown: 0,
     costUnknown: 0,
     costEstimated: false,
+    costListPrice: false,
   }
 
   for (const order of orders) {
@@ -112,6 +117,7 @@ export function aggregateUsage(
       totals.cost += resolved.cost
       totals.costKnown += 1
       if (resolved.source === "estimated") totals.costEstimated = true
+      if (resolved.basis === "list-price") totals.costListPrice = true
     }
   }
 
@@ -136,6 +142,18 @@ function workersLabel(count: number): string {
   return count === 1 ? "1 worker" : `${count} workers`
 }
 
+/**
+ * A worker cost segment. A list-priced figure says so explicitly, exactly like
+ * the coordinator line; a plain estimate keeps the existing `(estimated)` form.
+ */
+function costText(cost: number, estimated: boolean, listPrice: boolean): string {
+  if (!estimated) return `cost ${formatUSD(cost)}`
+  if (listPrice) {
+    return `cost ${formatUSD(cost)} ${costLabel({ source: "estimated", basis: "list-price" })}`
+  }
+  return `cost ${formatUSD(cost)} (${costLabel({ source: "estimated" })})`
+}
+
 /** Format one compact worker-usage line. Unknown is never shown as zero. */
 export function formatWorkerUsage(totals: UsageTotals): string {
   if (totals.workers === 0) return "Usage: no workers"
@@ -158,21 +176,85 @@ export function formatWorkerUsage(totals: UsageTotals): string {
   }
 
   if (totals.costUnknown === 0) {
-    const estimated = totals.costEstimated ? " (estimated)" : ""
-    parts.push(`cost ${formatUSD(totals.cost)}${estimated}`)
+    parts.push(costText(totals.cost, totals.costEstimated, totals.costListPrice))
   } else if (totals.costKnown === 0) {
     parts.push("cost unknown")
   } else {
-    const estimated = totals.costEstimated ? " (estimated)" : ""
-    parts.push(`cost ${formatUSD(totals.cost)}${estimated} partial`)
+    parts.push(
+      `${costText(totals.cost, totals.costEstimated, totals.costListPrice)} partial`,
+    )
   }
 
   return parts.length > 0 ? `${head}: ${parts.join(" · ")}` : head
 }
 
 /**
+ * The coordinator's own cost, resolved once for every surface that shows it.
+ * A missing or unreadable session leaves every field null and supplies a reason.
+ */
+export interface CoordinatorCost {
+  model: string | null
+  usage: TokenBreakdown | null
+  cost: number | null
+  costSource: "host" | "estimated" | null
+  costBasis: "list-price" | null
+  ratesFrom: string | null
+  costReason: string | null
+}
+
+/**
+ * Pure resolution shared by the final line and the status/panel surfaces. The
+ * coordinator runs on the main session's model, so its host cost is often `0`
+ * with a full breakdown (a subscription provider); this applies the same
+ * host-wins, then own-price, then list-price policy as worker orders and never
+ * returns `0` for an unknown figure.
+ */
+export function resolveCoordinatorCost(
+  sessionUsage: SessionUsage | undefined,
+  rates: ReadonlyMap<string, ModelRates>,
+): CoordinatorCost {
+  if (!sessionUsage) {
+    return {
+      model: null,
+      usage: null,
+      cost: null,
+      costSource: null,
+      costBasis: null,
+      ratesFrom: null,
+      costReason: "coordinator session unreadable",
+    }
+  }
+
+  const usage = breakdown(sessionUsage.usage)
+  const model =
+    typeof sessionUsage.model === "string" && sessionUsage.model.trim() !== ""
+      ? sessionUsage.model
+      : null
+  const resolved: ResolvedCost = resolveCost(
+    {
+      ...(usage !== undefined ? { usage } : {}),
+      ...(sessionUsage.cost !== undefined ? { cost: sessionUsage.cost } : {}),
+      ...(sessionUsage.tokens !== undefined ? { tokens: sessionUsage.tokens } : {}),
+      ...(model !== null ? { sessionModel: model } : {}),
+    },
+    rates,
+  )
+
+  return {
+    model,
+    usage: usage ?? null,
+    cost: resolved.cost,
+    costSource: resolved.source,
+    costBasis: resolved.basis ?? null,
+    ratesFrom: resolved.ratesFrom ?? null,
+    costReason: resolved.cost === null ? (resolved.reason ?? "cost unavailable") : null,
+  }
+}
+
+/**
  * Format the coordinator's own usage as a labelled segment. A missing or
- * malformed session degrades to `Coordinator: unknown`, never to zeroes.
+ * unreadable session stays `Coordinator: unknown`; a readable session with an
+ * unknown figure prints the short reason. Never a zero for an unknown.
  */
 export function formatCoordinatorUsage(
   sessionUsage: SessionUsage | undefined,
@@ -180,29 +262,31 @@ export function formatCoordinatorUsage(
 ): string {
   if (!sessionUsage) return "Coordinator: unknown"
 
-  const usage = breakdown(sessionUsage.usage)
-  const resolved = resolveCost(
-    {
-      ...(usage !== undefined ? { usage } : {}),
-      ...(sessionUsage.cost !== undefined ? { cost: sessionUsage.cost } : {}),
-      ...(sessionUsage.tokens !== undefined ? { tokens: sessionUsage.tokens } : {}),
-      ...(sessionUsage.model !== undefined ? { sessionModel: sessionUsage.model } : {}),
-    },
-    rates,
-  )
-
+  const resolved = resolveCoordinatorCost(sessionUsage, rates)
   const parts: string[] = []
-  if (usage) {
-    parts.push(`input ${formatTokens(usage.input)}`)
-    parts.push(`output ${formatTokens(usage.output + usage.reasoning)}`)
-    if (usage.cacheRead > 0) parts.push(`cache read ${formatTokens(usage.cacheRead)}`)
-    if (usage.cacheWrite > 0) parts.push(`cache write ${formatTokens(usage.cacheWrite)}`)
+  if (resolved.usage) {
+    parts.push(`input ${formatTokens(resolved.usage.input)}`)
+    parts.push(`output ${formatTokens(resolved.usage.output + resolved.usage.reasoning)}`)
+    if (resolved.usage.cacheRead > 0) {
+      parts.push(`cache read ${formatTokens(resolved.usage.cacheRead)}`)
+    }
+    if (resolved.usage.cacheWrite > 0) {
+      parts.push(`cache write ${formatTokens(resolved.usage.cacheWrite)}`)
+    }
   }
+
   if (resolved.cost !== null) {
-    const estimated = resolved.source === "estimated" ? " (estimated)" : ""
-    parts.push(`cost ${formatUSD(resolved.cost)}${estimated}`)
-  } else if (usage !== undefined || sessionUsage.tokens !== undefined) {
-    parts.push("cost unknown")
+    if (resolved.costSource === "estimated") {
+      if (resolved.costBasis === "list-price") {
+        parts.push(`cost ${formatUSD(resolved.cost)} ${costLabel({ source: "estimated", basis: "list-price" })}`)
+      } else {
+        parts.push(`cost ${formatUSD(resolved.cost)} (${costLabel({ source: "estimated" })})`)
+      }
+    } else {
+      parts.push(`cost ${formatUSD(resolved.cost)}`)
+    }
+  } else {
+    parts.push(`cost unknown (${resolved.costReason ?? "unavailable"})`)
   }
 
   return parts.length > 0 ? `Coordinator: ${parts.join(" · ")}` : "Coordinator: unknown"
