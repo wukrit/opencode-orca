@@ -838,6 +838,7 @@ async function persistVerdicts(
   fingerprint: string | undefined,
 ): Promise<VerdictPersistResult> {
   const skipped = new Set<string>()
+  let applied = 0
 
   const observed = await store.update(snapshot.id, (next) => {
     const byId = new Map(next.orders.map((order) => [order.id, order]))
@@ -868,6 +869,22 @@ async function persistVerdicts(
       else if (outcome.verdict === "failed") order.stage = "failed"
       else if (order.stage !== "needs-input" && !isOpenStage(order.stage)) order.stage = "returned"
       if (outcome.reasons.length > 0) order.note = tail(outcome.reasons.join(" · "))
+      applied += 1
+    }
+
+    // Persist the run-level result additively for read models (the desktop
+    // timeline). Only a verification that actually wrote at least one order
+    // updates it, so a fully skipped stale verdict never claims the run.
+    if (applied > 0) {
+      const outcomes = [...perOrder.values()]
+      const failed = outcomes.some((outcome) => outcome.verdict === "failed")
+      const verified =
+        skipped.size === 0 &&
+        outcomes.length === next.orders.length &&
+        outcomes.every((outcome) => outcome.verdict === "verified") &&
+        unattributed.length === 0
+      next.verdict = failed ? "failed" : verified ? "verified" : "unverified"
+      next.verifiedAt = Date.now()
     }
   })
 

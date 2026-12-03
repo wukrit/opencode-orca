@@ -708,6 +708,8 @@ export class StorageLedger implements PanelLedgerStore {
         Object.hasOwn(patch, "stage") &&
         patch.stage !== undefined &&
         patch.stage !== "verified"
+      const hadVerify = order.verify !== undefined
+      const wasVerified = order.stage === "verified"
 
       Object.assign(order, patch)
 
@@ -727,6 +729,14 @@ export class StorageLedger implements PanelLedgerStore {
       ) {
         order.verify = undefined
       }
+
+      // The stored run-level verdict describes the verification whose evidence
+      // just changed. Clearing it keeps a resumed or rebound run from showing a
+      // stale verdict until it is verified again.
+      if ((hadVerify && order.verify === undefined) || (wasVerified && order.stage !== "verified")) {
+        run.verdict = undefined
+        run.verifiedAt = undefined
+      }
     })
   }
 
@@ -744,6 +754,8 @@ export class StorageLedger implements PanelLedgerStore {
         patch !== undefined &&
         Object.hasOwn(patch, "childSessionID") &&
         patch.childSessionID !== order.childSessionID
+      const hadVerify = order.verify !== undefined
+      const wasVerified = order.stage === "verified"
       if (patch) Object.assign(order, patch)
       order.stage = stage
 
@@ -761,6 +773,13 @@ export class StorageLedger implements PanelLedgerStore {
       // Verification is only valid for the tree and report it was computed
       // from. Any later stage (resume, new report, failure) invalidates it.
       if (stage !== "verified") order.verify = undefined
+      if (
+        (hadVerify && order.verify === undefined) ||
+        (wasVerified && order.stage !== "verified")
+      ) {
+        run.verdict = undefined
+        run.verifiedAt = undefined
+      }
 
       const now = Date.now()
       if (stage === "running" && order.startedAt === undefined) order.startedAt = now
@@ -1091,6 +1110,18 @@ function normalizeRun(run: Run): Run {
   if (typeof run.updatedAt !== "number" || !Number.isFinite(run.updatedAt)) {
     run.updatedAt = typeof run.createdAt === "number" ? run.createdAt : 0
   }
+  // Additive run-level verdict: absent on legacy records, and malformed values
+  // are dropped rather than reported as evidence.
+  if (
+    run.verdict !== "verified" &&
+    run.verdict !== "unverified" &&
+    run.verdict !== "failed"
+  ) {
+    delete run.verdict
+  }
+  if (typeof run.verifiedAt !== "number" || !Number.isFinite(run.verifiedAt)) {
+    delete run.verifiedAt
+  }
   for (const order of run.orders) {
     if (!Array.isArray(order.files)) order.files = []
     if (!Array.isArray(order.acceptance)) order.acceptance = []
@@ -1171,7 +1202,9 @@ function runContentUnchanged(current: Run, next: Run): boolean {
     sameValue(current.baseline, next.baseline) &&
     sameValue(current.orders, next.orders) &&
     sameValue(current.decisions, next.decisions) &&
-    sameValue(current.notified, next.notified)
+    sameValue(current.notified, next.notified) &&
+    current.verdict === next.verdict &&
+    current.verifiedAt === next.verifiedAt
   )
 }
 

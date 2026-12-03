@@ -1,40 +1,61 @@
-import { Orca } from "../rpc.ts"
-import type { DiagnosticsExport, DiagnosticsExportFilter } from "../orca/diagnostics.ts"
-import type { DoctorReport } from "../orca/doctor.ts"
-import type { RunView } from "../orca/types.ts"
+import type { Orca } from "../rpc.ts"
+import type { MissionTimeline, MissionsOutput } from "./contract.ts"
 
 /** Event bursts from a dispatch or a verification collapse into one refetch. */
 export const REFRESH_COALESCE_MS = 50
 
-/**
- * The export a copy takes is deliberately small: the panel explains setup, it is not a log viewer.
- * Oldest-first keeps the beginning of the session in the copied window.
- */
-export const DIAGNOSTICS_COPY_LIMIT = 200
+type OrcaId = (typeof Orca)["id"]
+type OrcaMethods = (typeof Orca)["methods"]
+type OrcaEvents = (typeof Orca)["events"]
+
+/** The events the panel follows, extracted from the real RPC definition. */
+type MissionEventName = Extract<"missionChanged" | "changed", keyof OrcaEvents & string>
 
 /**
- * The part of the host's RPC client the run panel needs. Kept structural so a fake client can stand in
- * for the real one in tests.
+ * The subset of the Orca RPC definition the panel calls. The mapped keys mean a
+ * renamed or removed method/event fails to compile here; only the runtime
+ * schema bodies are elided so the GUI bundle does not import the server's RPC
+ * module (and with it diagnostics, doctor and verification code).
  */
-export interface RunClient {
-  rpc(definition: typeof Orca): {
-    state(input: { rootSessionID: string }): Promise<{ runs?: RunView[] }>
-    doctor(input: Record<string, never>): Promise<DoctorReport>
-    diagnosticsExport(input: DiagnosticsExportFilter): Promise<DiagnosticsExport>
-    events: {
-      on(event: "changed", handler: (event: { data?: unknown }) => void): () => void
-    }
+interface GuiRpcDefinition {
+  readonly id: OrcaId
+  readonly methods: {
+    readonly [Name in keyof Pick<OrcaMethods, "missions">]: unknown
+  }
+  readonly events: {
+    readonly [Name in keyof Pick<OrcaEvents, "missionChanged" | "changed">]: unknown
   }
 }
 
-/** The session data needed to read and follow its runs. */
+const ORCA_GUI_DEFINITION: GuiRpcDefinition = {
+  id: "orca",
+  methods: { missions: {} },
+  events: { changed: {}, missionChanged: {} },
+}
+
+/** The mission RPC surface the panel needs; structural so tests can fake it. */
+export interface MissionsRpc {
+  missions(input: { mainSessionID: string }): Promise<MissionsOutput>
+  events: {
+    on(event: MissionEventName, handler: (event: { data?: unknown }) => void): () => void
+  }
+}
+
+/** The part of the host's RPC client the run panel needs. */
+export interface RunClient {
+  rpc(definition: GuiRpcDefinition): MissionsRpc
+}
+
+/** The session data needed to read and follow its missions. */
 export interface RunSession {
   id: string
   client: RunClient
 }
 
 export interface RunPanelState {
-  runs: RunView[]
+  missions: MissionTimeline[]
+  missionsTruncated: boolean
+  partial: boolean
   error: string
   loading: boolean
 }
@@ -44,8 +65,9 @@ export type TimerHandle = ReturnType<typeof setTimeout> | number
 
 export interface RunControllerOptions {
   /**
-   * Read the session now. A restarted or re-authenticated daemon hands out a new client under the
-   * same session, so the controller must not capture one at mount.
+   * Read the session now. A restarted or re-authenticated daemon hands out a
+   * new client under the same session, so the controller must not capture one
+   * at mount.
    */
   getSession(): RunSession
   onChange?(state: RunPanelState): void
@@ -56,24 +78,38 @@ export interface RunControllerOptions {
 
 export interface RunController {
   /**
-   * Follow the session's current client and fetch its state. A restarted daemon re-subscribes;
-   * a re-run for an unchanged target is a no-op so reactive inputs cannot refetch in a loop.
+   * Follow the session's current client and fetch its missions. A restarted
+   * daemon re-subscribes; a re-run for an unchanged target is a no-op so
+   * reactive inputs cannot refetch in a loop.
    */
   sync(): void
   /** Fetch now. While a fetch is running, this becomes its single trailing fetch. */
   refresh(): Promise<void>
   /**
-   * Debounce a change event. A burst costs one refetch; a burst during a fetch costs one
-   * trailing refetch, no matter how many events the same target reported.
+   * Debounce a change event. A burst costs one refetch; a burst during a fetch
+   * costs one trailing refetch, no matter how many events the same target
+   * reported.
    */
   scheduleRefresh(): void
   dispose(): void
   state(): RunPanelState
 }
 
+function emptyState(): RunPanelState {
+  return {
+    missions: [],
+    missionsTruncated: false,
+    partial: false,
+    error: "",
+    loading: false,
+  }
+}
+
 /**
- * The run panel's data controller: fetches the session's runs, follows its change events, and drops
- * responses that a newer request overtook. It owns no presentation and no Solid state.
+ * The run panel's data controller: fetches the session's missions, follows
+ * mission change events (and the older `changed` event as a harmless extra
+ * trigger), and drops responses that a newer request overtook. It owns no
+ * presentation and no Solid state.
  */
 export function createRunController(options: RunControllerOptions): RunController {
   const coalesceMs = options.coalesceMs ?? REFRESH_COALESCE_MS
@@ -81,17 +117,26 @@ export function createRunController(options: RunControllerOptions): RunControlle
   const clearTimer =
     options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>))
 
-  let state: RunPanelState = { runs: [], error: "", loading: false }
-  // Every target change bumps the generation; every fetch takes a sequence. A response only
-  // publishes while both still match, so a restarted daemon cannot leak stale data.
+  let state: RunPanelState = emptyState()
+  // Every target change bumps the generation; every fetch takes a sequence. A
+  // response only publishes while both still match, so a restarted daemon
+  // cannot leak stale data.
   let generation = 0
   let requestSeq = 0
-  // At most one state request runs at a time. Events that arrive while it runs ask for exactly
-  // one follow-up, no matter how many events or which target they name.
-  let inFlight: Promise<void> | undefined
+  // At most one mission request per target generation runs at a time. Events
+  // that arrive while it runs ask for exactly one follow-up. A target change
+  // abandons the old request logically and starts the new one immediately,
+  // even when the old daemon never answers.
+  let inFlight: { generation: number; promise: Promise<void> } | undefined
   let trailing = false
   let timer: TimerHandle | undefined
-  let subscription: { sessionID: string; client: RunClient; unsubscribe: () => void } | undefined
+  let subscription:
+    | {
+        sessionID: string
+        client: RunClient
+        unsubscribe: Array<() => void>
+      }
+    | undefined
   let disposed = false
   // Callers awaiting refresh() resolve once the fetch and its single trailing fetch settle.
   let idle: { promise: Promise<void>; resolve: () => void } | undefined
@@ -131,20 +176,26 @@ export function createRunController(options: RunControllerOptions): RunControlle
     const promise: Promise<void> = (async () => {
       try {
         // The RPC's JSON Schema output reaches the client as `unknown`; narrow at this boundary.
-        const next = await session.client.rpc(Orca).state({ rootSessionID: session.id })
+        const next = await session.client
+          .rpc(ORCA_GUI_DEFINITION)
+          .missions({ mainSessionID: session.id })
         if (disposed || requestGeneration !== generation || seq !== requestSeq) return
-        publish({ runs: next?.runs ?? [], error: "", loading: false })
+        publish({
+          missions: Array.isArray(next?.missions) ? next.missions : [],
+          missionsTruncated: next?.missionsTruncated === true,
+          partial: next?.partial === true,
+          error: "",
+          loading: false,
+        })
       } catch (cause) {
         if (disposed || requestGeneration !== generation || seq !== requestSeq) return
         publish({ error: cause instanceof Error ? cause.message : String(cause), loading: false })
       }
     })().finally(() => {
+      // A target change replaced this fetch. Its response was already dropped,
+      // and it must not clear the newer generation's in-flight marker.
+      if (disposed || inFlight?.generation !== requestGeneration) return
       inFlight = undefined
-      if (disposed) {
-        trailing = false
-        settleIdle()
-        return
-      }
       // Whatever arrived while this fetch ran collapses into one trailing fetch.
       if (trailing) {
         trailing = false
@@ -154,7 +205,7 @@ export function createRunController(options: RunControllerOptions): RunControlle
       settleIdle()
     })
 
-    inFlight = promise
+    inFlight = { generation: requestGeneration, promise }
   }
 
   function refresh(): Promise<void> {
@@ -164,8 +215,9 @@ export function createRunController(options: RunControllerOptions): RunControlle
       clearTimer(timer)
       timer = undefined
     }
-    // Single-flight: a request made while one is running becomes the one trailing fetch.
-    if (inFlight !== undefined) {
+    // Single-flight within one target: a request made while its fetch runs
+    // becomes the one trailing fetch. A request for a newer target starts now.
+    if (inFlight?.generation === generation) {
       trailing = true
       return waitForIdle()
     }
@@ -185,8 +237,9 @@ export function createRunController(options: RunControllerOptions): RunControlle
   function sync() {
     if (disposed) return
     const session = options.getSession()
-    // The effect can re-run for inputs that do not change the server or session. Only a real
-    // target change re-subscribes and refetches; an unchanged target is already being followed.
+    // The effect can re-run for inputs that do not change the server or
+    // session. Only a real target change re-subscribes and refetches; an
+    // unchanged target is already being followed.
     if (
       subscription !== undefined &&
       subscription.client === session.client &&
@@ -195,21 +248,43 @@ export function createRunController(options: RunControllerOptions): RunControlle
       return
     }
 
-    subscription?.unsubscribe()
-    const unsubscribe = session.client.rpc(Orca).events.on("changed", (event) => {
-      const data = event.data as { rootSessionID?: string } | undefined
-      if (data?.rootSessionID === session.id) scheduleRefresh()
-    })
-    subscription = { sessionID: session.id, client: session.client, unsubscribe }
+    for (const unsubscribe of subscription?.unsubscribe ?? []) unsubscribe()
 
-    // Whatever was in flight belongs to the old target: its response is stale, and a pending
-    // event refresh for it is no longer useful.
+    const rpc = session.client.rpc(ORCA_GUI_DEFINITION)
+    const unsubscribeMission = rpc.events.on("missionChanged", (event) => {
+      const data = event.data as { mainSessionID?: string } | undefined
+      if (data?.mainSessionID === session.id) scheduleRefresh()
+    })
+    // `changed` is the older run-level event. It only refreshes the same
+    // mounted session, so it can help but never cross-talk.
+    const unsubscribeChanged = rpc.events.on("changed", (event) => {
+      const data = event.data as { rootSessionID?: string } | undefined
+      if (data?.rootSessionID === undefined || data.rootSessionID === session.id) scheduleRefresh()
+    })
+    subscription = {
+      sessionID: session.id,
+      client: session.client,
+      unsubscribe: [unsubscribeMission, unsubscribeChanged],
+    }
+
+    // Whatever was in flight belongs to the old target: its response is stale,
+    // and a pending event refresh for it is no longer useful. Clear published
+    // state now so session A's missions can never render under session B while
+    // the new fetch is pending, on success or on error.
     generation++
     requestSeq++
+    trailing = false
     if (timer !== undefined) {
       clearTimer(timer)
       timer = undefined
     }
+    publish({
+      missions: [],
+      missionsTruncated: false,
+      partial: false,
+      error: "",
+      loading: true,
+    })
     void refresh()
   }
 
@@ -222,7 +297,7 @@ export function createRunController(options: RunControllerOptions): RunControlle
     if (timer !== undefined) clearTimer(timer)
     timer = undefined
     trailing = false
-    subscription?.unsubscribe()
+    for (const unsubscribe of subscription?.unsubscribe ?? []) unsubscribe()
     subscription = undefined
     // A caller awaiting refresh() must not hang after unmount; late responses still drop.
     const waiter = idle
@@ -237,133 +312,4 @@ export function createRunController(options: RunControllerOptions): RunControlle
     dispose,
     state: () => state,
   }
-}
-
-/** A failed doctor check: only the closed name and code leave the report. */
-export interface DoctorActionFailure {
-  name: string
-  code?: string
-}
-
-/**
- * What `Run doctor` concluded. Nothing here is an error message: the panel renders its own
- * localized text, so no host or path detail can leak through.
- */
-export type DoctorActionOutcome =
-  | { status: "ok" }
-  | { status: "unhealthy"; failed: DoctorActionFailure[] }
-  | { status: "error" }
-
-/**
- * What `Copy diagnostics` concluded. `stage` separates a failed export from a failed clipboard
- * write without carrying either raw error.
- */
-export type DiagnosticsActionOutcome =
-  | { status: "copied" }
-  | { status: "disabled" }
-  | { status: "error"; stage: "rpc" | "clipboard" }
-
-export interface DiagnosticActionOptions {
-  getSession(): RunSession
-  /** The host clipboard. Wired to `ctx.system.copy` in the panel. */
-  copy(text: string): Promise<void>
-  onDoctor?(outcome: DoctorActionOutcome): void
-  onDiagnostics?(outcome: DiagnosticsActionOutcome): void
-}
-
-export interface DiagnosticActions {
-  /** Run the bounded health probe and report only its overall health and failed names/codes. */
-  runDoctor(): Promise<DoctorActionOutcome | undefined>
-  /** Export a bounded, oldest-first window and copy its JSON without echoing it. */
-  copyDiagnostics(): Promise<DiagnosticsActionOutcome | undefined>
-  /** Drop in-flight results, so a closed panel never shows a toast or copies. */
-  dispose(): void
-}
-
-function failedChecks(report: DoctorReport | undefined): DoctorActionFailure[] {
-  const failed: DoctorActionFailure[] = []
-  for (const check of report?.checks ?? []) {
-    if (!check || check.ok !== false || typeof check.name !== "string") continue
-    failed.push(typeof check.code === "string" ? { name: check.name, code: check.code } : { name: check.name })
-  }
-  return failed
-}
-
-/**
- * The run panel's explicit actions. They share the controller's rule that a restarted daemon is
- * read from the session at call time, and that a disposed or overtaken call has no effect.
- */
-export function createDiagnosticActions(options: DiagnosticActionOptions): DiagnosticActions {
-  let doctorSeq = 0
-  let diagnosticsSeq = 0
-  let disposed = false
-
-  async function runDoctor(): Promise<DoctorActionOutcome | undefined> {
-    if (disposed) return undefined
-    const seq = ++doctorSeq
-    try {
-      const session = options.getSession()
-      const report = await session.client.rpc(Orca).doctor({})
-      if (disposed || seq !== doctorSeq) return undefined
-      const failed = failedChecks(report)
-      const outcome: DoctorActionOutcome =
-        report?.ok === true && failed.length === 0 ? { status: "ok" } : { status: "unhealthy", failed }
-      options.onDoctor?.(outcome)
-      return outcome
-    } catch {
-      if (disposed || seq !== doctorSeq) return undefined
-      const outcome: DoctorActionOutcome = { status: "error" }
-      options.onDoctor?.(outcome)
-      return outcome
-    }
-  }
-
-  async function copyDiagnostics(): Promise<DiagnosticsActionOutcome | undefined> {
-    if (disposed) return undefined
-    const seq = ++diagnosticsSeq
-
-    let report: DiagnosticsExport
-    try {
-      const session = options.getSession()
-      report = await session.client.rpc(Orca).diagnosticsExport({
-        limit: DIAGNOSTICS_COPY_LIMIT,
-        order: "oldest",
-      })
-    } catch {
-      if (disposed || seq !== diagnosticsSeq) return undefined
-      const outcome: DiagnosticsActionOutcome = { status: "error", stage: "rpc" }
-      options.onDiagnostics?.(outcome)
-      return outcome
-    }
-
-    if (disposed || seq !== diagnosticsSeq) return undefined
-    if (report?.enabled !== true) {
-      const outcome: DiagnosticsActionOutcome = { status: "disabled" }
-      options.onDiagnostics?.(outcome)
-      return outcome
-    }
-
-    try {
-      await options.copy(JSON.stringify(report))
-    } catch {
-      if (disposed || seq !== diagnosticsSeq) return undefined
-      const outcome: DiagnosticsActionOutcome = { status: "error", stage: "clipboard" }
-      options.onDiagnostics?.(outcome)
-      return outcome
-    }
-
-    if (disposed || seq !== diagnosticsSeq) return undefined
-    const outcome: DiagnosticsActionOutcome = { status: "copied" }
-    options.onDiagnostics?.(outcome)
-    return outcome
-  }
-
-  function dispose() {
-    if (disposed) return
-    disposed = true
-    doctorSeq++
-    diagnosticsSeq++
-  }
-
-  return { runDoctor, copyDiagnostics, dispose }
 }

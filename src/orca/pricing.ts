@@ -19,8 +19,9 @@ import type { OrcaContext } from "./context.ts"
 
 /**
  * Rates in USD per million tokens, exactly as the host catalog reports them.
- * A catalog entry may omit a rate (for example `opencode-go` has no cache-write
- * rate); absent stays absent rather than becoming a fabricated zero.
+ * A catalog entry may omit a rate; absent stays absent rather than becoming a
+ * fabricated zero. The real host catalog reports `cache.write: 0` for
+ * `opencode-go`, which is a real zero rate, not a missing one.
  */
 export interface ModelRates {
   input?: number
@@ -203,7 +204,8 @@ function ratesFromCost(entry: Record<string, unknown>): ModelRates | undefined {
   if (isRate(entry.output)) result.output = entry.output
 
   // Host output nests the cache rates. Accept the raw catalog's flat
-  // `cache_read`/`cache_write` names too, but only when they are real rates.
+  // `cache_read`/`cache_write` names too, but only when they are real rates:
+  // a reported `cache.write: 0` is a real zero, while a missing key stays absent.
   const read = cache !== undefined ? cache.read : entry.cache_read
   const write = cache !== undefined ? cache.write : entry.cache_write
   if (isRate(read)) result.cacheRead = read

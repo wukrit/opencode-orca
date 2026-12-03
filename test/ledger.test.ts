@@ -677,6 +677,10 @@ describe("StorageLedger", () => {
       revision: 3,
       orders: [{ ...legacyOrder, stage: "verified" }],
       decisions: [],
+      // Additive run-level verdict fields written by a newer build, plus
+      // malformed legacy values that must be dropped rather than reported.
+      verdict: "not-a-verdict",
+      verifiedAt: "yesterday",
     })
 
     const ledger = new StorageLedger(storage)
@@ -686,6 +690,8 @@ describe("StorageLedger", () => {
     expect(open?.revision).toBe(0)
     expect(open?.updatedAt).toBe(1)
     expect(open?.orders[0]!.files).toEqual(["src/a.ts"])
+    expect("verdict" in (open as object)).toBe(false)
+    expect("verifiedAt" in (open as object)).toBe(false)
 
     // Legacy open work is discoverable by both the bounded panel view and the
     // startup scan, even though the stored run has none of the newer fields.

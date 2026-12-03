@@ -1,409 +1,711 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
-import { createRunController, createDiagnosticActions, type RunClient } from "./controller.ts"
-import type { OrderView, RunView } from "../orca/types.ts"
+import type { MissionTimeline } from "./contract.ts"
+import { createRunController, type RunClient } from "./controller.ts"
+import {
+  formatDuration,
+  formatOrderCost,
+  formatUsage,
+  summarizeCost,
+  type CostSummary,
+} from "./format.ts"
+import {
+  EVENT_ROW_GAP,
+  buildTimeline,
+  canOpenWorker,
+  pickMission,
+  pickPinnedMission,
+  type LaneHeader,
+  type TimelineEvent,
+  type TimelineWait,
+  type TimelineWorkerBar,
+} from "./timeline-model.ts"
 
-/** Human labels for the ledger's stages; the panel never shows an internal stage name. */
-const stageLabels: Record<string, string> = {
-  queued: "Queued",
-  running: "Running",
-  // A child finished its turn, but nothing has verified the work yet.
-  returned: "Unverified",
-  verifying: "Verifying",
-  verified: "Verified",
-  failed: "Failed",
-  "needs-input": "Needs input",
+/** The small slice of `ctx.ui` the panel renders. Structural, so a fixture can stand in. */
+export interface PanelUi {
+  Icon(props: { name: string; size?: "small" | "normal" | "large"; class?: string }): JSX.Element
+  Loader(props: { size?: "small" | "normal" | "large"; class?: string }): JSX.Element
+  Button(props: {
+    children: JSX.Element
+    variant?: "neutral" | "contrast" | "submit" | "ghost" | "ghost-muted" | "danger"
+    size?: "small" | "normal" | "large"
+    busy?: boolean
+    disabled?: boolean
+    icon?: string
+    class?: string
+    onClick?: (event: MouseEvent) => void
+  }): JSX.Element
 }
 
-export function stageLabel(stage: string): string {
-  return stageLabels[stage] ?? stage
+/** What a panel render needs from the plugin context. */
+export interface PanelPlugin {
+  t(key: string, params?: Record<string, string | number | boolean>): string
+  plural(key: string, count: number, params?: Record<string, string | number | boolean>): string
+  ui: PanelUi
 }
 
-export type StatusTone = "attention" | "warning" | "progress" | "success" | "muted"
-
-/** One short, readable state for a subagent. The label is never color-only. */
-export interface StatusView {
-  label: string
-  tone: StatusTone
+export interface MissionPanelContentProps {
+  missions: readonly MissionTimeline[]
+  missionsTruncated?: boolean
+  partial?: boolean
+  loading: boolean
+  error: string
+  now: number
+  selectedMissionID?: string
+  plugin: PanelPlugin
+  onSelectMission(id: string): void
+  onRetry(): void
+  onOpenSession(sessionID: string): void
 }
 
-/** The stage of one subagent, with stale work called out before its old stage. */
-export function subagentStatus(order: OrderView): StatusView {
-  if (order.stale) return { label: "Stale", tone: "attention" }
-  switch (order.stage) {
-    case "failed":
-      return { label: "Failed", tone: "attention" }
-    case "needs-input":
-      return { label: "Needs input", tone: "warning" }
-    case "returned":
-      return { label: "Unverified", tone: "warning" }
-    case "verified":
-      return { label: "Verified", tone: "success" }
-    case "running":
-    case "verifying":
-      return { label: stageLabel(order.stage), tone: "progress" }
-    case "queued":
-      return { label: "Queued", tone: "muted" }
-    default:
-      return { label: stageLabel(order.stage), tone: "muted" }
-  }
-}
-
-/** One subagent row, carrying enough run context to open the right native child session. */
-export interface SubagentRow {
+interface MissionStatus {
   key: string
-  runID: string
-  runUpdatedAt: number
-  order: OrderView
+  glyph: string
+  tone: "progress" | "attention" | "warning" | "success" | "muted"
 }
 
-export interface PanelRows {
-  /** Subagents whose stage is actually `running`; nothing parent-side or waiting. */
-  running: SubagentRow[]
-  /** Everything not running and not queued, each with its own honest stage. */
-  recent: SubagentRow[]
-  /** Queued work is surfaced as a compact pending count, not as running. */
-  queued: SubagentRow[]
-  total: number
-}
-
-function returnedAt(row: SubagentRow): number | undefined {
-  const at = row.order.returnedAt
-  return typeof at === "number" && Number.isFinite(at) ? at : undefined
-}
-
-/**
- * Recent history is ordered by the child's actual return time when it has one, newest first.
- * Rows without a return time fall back to their run's update time, then stable ids.
- */
-function compareRecent(left: SubagentRow, right: SubagentRow): number {
-  const leftReturned = returnedAt(left)
-  const rightReturned = returnedAt(right)
-  if (leftReturned !== undefined && rightReturned !== undefined && leftReturned !== rightReturned) {
-    return rightReturned - leftReturned
+function missionStatus(state: MissionTimeline["state"]): MissionStatus {
+  switch (state) {
+    case "running":
+      return { key: "state.running", glyph: "●", tone: "progress" }
+    case "needs-decision":
+      return { key: "state.needsDecision", glyph: "?", tone: "warning" }
+    case "done":
+      return { key: "state.done", glyph: "✓", tone: "success" }
+    case "failed":
+      return { key: "state.failed", glyph: "×", tone: "attention" }
+    case "stalled":
+      return { key: "state.stalled", glyph: "!", tone: "warning" }
   }
-  if (leftReturned !== undefined && rightReturned === undefined) return -1
-  if (leftReturned === undefined && rightReturned !== undefined) return 1
-
-  const leftAt = Number.isFinite(left.runUpdatedAt) ? left.runUpdatedAt : 0
-  const rightAt = Number.isFinite(right.runUpdatedAt) ? right.runUpdatedAt : 0
-  if (leftAt !== rightAt) return rightAt - leftAt
-
-  const byRun = left.runID.localeCompare(right.runID)
-  if (byRun !== 0) return byRun
-  return left.order.id.localeCompare(right.order.id)
 }
 
-/**
- * Flatten every run into subagent rows. Runs are newest first, then each run's orders keep their
- * ledger order. Running is only `stage === "running"`; queued is counted separately; every other
- * stage stays in Recent with its honest status.
- */
-export function panelRows(runs: readonly RunView[]): PanelRows {
-  const running: SubagentRow[] = []
-  const recent: SubagentRow[] = []
-  const queued: SubagentRow[] = []
-  const sorted = [...runs].sort((left, right) => {
-    const leftAt = Number.isFinite(left.updatedAt) ? left.updatedAt : 0
-    const rightAt = Number.isFinite(right.updatedAt) ? right.updatedAt : 0
-    return rightAt - leftAt || left.id.localeCompare(right.id)
+function workerStatus(bar: TimelineWorkerBar, plugin: PanelPlugin): { label: string; tone: string } {
+  if (bar.stale) return { label: plugin.t("status.stale"), tone: "attention" }
+  switch (bar.status) {
+    case "queued":
+      return { label: plugin.t("status.queued"), tone: "muted" }
+    case "running":
+      return { label: plugin.t("status.running"), tone: "progress" }
+    case "returned":
+      return { label: plugin.t("status.returned"), tone: "warning" }
+    case "verifying":
+      return { label: plugin.t("status.verifying"), tone: "progress" }
+    case "verified":
+      return { label: plugin.t("status.verified"), tone: "success" }
+    case "failed":
+      return { label: plugin.t("status.failed"), tone: "attention" }
+    case "needs-input":
+      return { label: plugin.t("status.needsInput"), tone: "warning" }
+  }
+}
+
+function costLabel(summary: CostSummary, plugin: PanelPlugin): string {
+  if (!summary.known) return plugin.t("cost.unknown")
+  const value = summary.estimated ? plugin.t("cost.approx", { value: summary.value ?? "" }) : summary.value ?? ""
+  const estimated = summary.estimated ? ` ${plugin.t("cost.estimated")}` : ""
+  const unknown = summary.unknown ? ` · ${plugin.t("cost.someUnknown")}` : ""
+  return `${value}${estimated}${unknown}`
+}
+
+function roleLabel(role: string, plugin: PanelPlugin): string {
+  const known = ["builder", "reviewer", "general", "worker", "researcher"]
+  return known.includes(role) ? plugin.t(`role.${role}`) : role
+}
+
+function laneModelText(header: LaneHeader, plugin: PanelPlugin): string {
+  if (header.model.kind === "unknown") return plugin.t("model.unknown")
+  const base =
+    header.model.kind === "mixed"
+      ? plugin.t("model.mixed")
+      : header.model.name
+  return header.model.someUnknown ? `${base}, ${plugin.t("model.someUnknown")}` : base
+}
+
+function waitLabel(wait: TimelineWait, plugin: PanelPlugin): string {
+  const duration = formatDuration(wait.durationMs)
+  const kind = plugin.t(wait.kind === "waiting-on-workers" ? "waiting.onWorkers" : "waiting")
+  return duration ? `${kind} ${duration}` : kind
+}
+
+function dispatchLabel(event: TimelineEvent, plugin: PanelPlugin): string {
+  const count = event.count ?? 1
+  if (event.mixedRoles || !event.role) return plugin.plural("dispatch.mixed", count)
+  return plugin.plural("dispatch.role", count, { role: roleLabel(event.role, plugin) })
+}
+
+function verdictLabel(verdict: string | undefined, plugin: PanelPlugin): string {
+  switch (verdict) {
+    case "verified":
+      return plugin.t("verdict.verified")
+    case "unverified":
+      return plugin.t("verdict.unverified")
+    case "failed":
+      return plugin.t("verdict.failed")
+    default:
+      return plugin.t("verdict.unknown")
+  }
+}
+
+const BAR_X = 25
+const BAR_STEP = 8
+
+function eventMark(event: TimelineEvent): string {
+  switch (event.kind) {
+    case "delegated":
+      return "↳"
+    case "dispatched":
+      return "⋯"
+    case "returned":
+      return "↩"
+    case "verify":
+      return event.verdict === "verified" ? "✓" : event.verdict === "failed" ? "×" : "!"
+    case "decision-asked":
+      return "?"
+    case "decision-answered":
+      return "✓"
+    case "resumed":
+      return "↻"
+    case "stalled":
+      return "!"
+    case "failed":
+      return "×"
+    case "final":
+      return event.outcome === "verified" ? "■" : event.outcome === "failed" ? "×" : "!"
+  }
+}
+
+function eventTone(event: TimelineEvent): string {
+  if (event.kind === "failed" || event.kind === "stalled") return "attention"
+  if (event.kind === "decision-asked") return "warning"
+  if (event.kind === "verify") {
+    if (event.verdict === "verified") return "success"
+    if (event.verdict === "failed") return "attention"
+    return "warning"
+  }
+  if (event.kind === "final") {
+    if (event.outcome === "verified") return "success"
+    if (event.outcome === "failed") return "attention"
+    return "warning"
+  }
+  if (event.kind === "resumed" || event.kind === "decision-answered") return "success"
+  return "muted"
+}
+
+export function MissionPanelView(props: MissionPanelContentProps) {
+  const plugin = () => props.plugin
+  const UiIcon = (iconProps: Parameters<PanelUi["Icon"]>[0]) => props.plugin.ui.Icon(iconProps)
+  const UiLoader = (loaderProps: Parameters<PanelUi["Loader"]>[0]) => props.plugin.ui.Loader(loaderProps)
+  const UiButton = (buttonProps: Parameters<PanelUi["Button"]>[0]) => props.plugin.ui.Button(buttonProps)
+  const selected = createMemo(() => pickMission(props.missions, props.selectedMissionID))
+  // The model only rebuilds when the mission changes. The live now marker is a
+  // separate position calculated from the model's scale, so the 15s tick never
+  // recreates event or worker rows.
+  const context = createMemo(() => {
+    const mission = selected()
+    if (!mission) return undefined
+    const orders = new Map<string, TimelineWorkerBar>()
+    const timeline = buildTimeline(mission, { now: mission.updatedAt })
+    for (const bar of timeline.bars) orders.set(bar.orderID, bar)
+    const decisions = new Map(mission.decisions.map((decision) => [decision.id, decision]))
+    return { mission, timeline, orders, decisions }
+  })
+  const liveNowY = createMemo(() => {
+    const current = context()
+    if (!current || current.mission.state !== "running") return undefined
+    return Math.max(
+      current.timeline.scale.toY(props.now),
+      current.timeline.lastEventY + EVENT_ROW_GAP,
+    )
+  })
+  const timelineHeight = createMemo(() => {
+    const current = context()
+    if (!current) return 0
+    const nowY = liveNowY()
+    return Math.max(current.timeline.height, nowY === undefined ? 0 : nowY + 18)
+  })
+  const labelLeft = createMemo(() => {
+    const current = context()
+    if (!current) return 0
+    return BAR_X + current.timeline.columns * BAR_STEP + 5
   })
 
-  for (const run of sorted) {
-    for (const order of run.orders) {
-      const row: SubagentRow = {
-        key: `${run.id}:${order.id}`,
-        runID: run.id,
-        runUpdatedAt: run.updatedAt,
-        order,
+  const openWorker = (bar: TimelineWorkerBar) => {
+    if (canOpenWorker(bar)) props.onOpenSession(bar.childSessionID!)
+  }
+
+  const eventLabel = (event: TimelineEvent): JSX.Element => {
+    const current = context()
+    if (!current) return null
+    const p = plugin()
+    switch (event.kind) {
+      case "delegated":
+        return <span class="orca-event-text">{p.t("event.delegated")}</span>
+      case "dispatched":
+        return <span class="orca-event-text">{dispatchLabel(event, p)}</span>
+      case "returned": {
+        const bar = event.orderID ? current.orders.get(event.orderID) : undefined
+        return (
+          <span class="orca-event-text" title={bar?.goal}>
+            {p.t("event.returned")}
+            <Show when={bar}>
+              <span class="orca-event-detail"> · {bar!.goal}</span>
+            </Show>
+          </span>
+        )
       }
-      if (order.stage === "running") running.push(row)
-      else if (order.stage === "queued") queued.push(row)
-      else recent.push(row)
+      case "verify":
+        return (
+          <span class="orca-event-text">
+            {p.t("event.verify")}
+            <span class="orca-event-detail"> · {verdictLabel(event.verdict, p)}</span>
+          </span>
+        )
+      case "decision-asked": {
+        const decision = event.decisionID ? current.decisions.get(event.decisionID) : undefined
+        return (
+          <span class="orca-event-text" title={decision?.question}>
+            {p.t("event.decisionAsked")}
+            <Show when={decision}>
+              <span class="orca-event-detail"> · {decision!.question}</span>
+            </Show>
+          </span>
+        )
+      }
+      case "decision-answered":
+        return <span class="orca-event-text">{p.t("event.decisionAnswered")}</span>
+      case "resumed":
+        return <span class="orca-event-text">{p.t("event.resumed")}</span>
+      case "stalled":
+        return <span class="orca-event-text">{p.t("event.stalled")}</span>
+      case "failed":
+        return <span class="orca-event-text">{p.t("event.failed")}</span>
+      case "final":
+        return (
+          <span class="orca-event-text">
+            {p.t("event.final")}
+            <span class="orca-event-detail"> · {verdictLabel(event.outcome, p)}</span>
+          </span>
+        )
     }
   }
 
-  recent.sort(compareRecent)
-  return { running, recent, queued, total: running.length + recent.length + queued.length }
-}
-
-/** High-level needs-input count: stages waiting on the user plus open decisions. */
-export function needsInputCount(runs: readonly RunView[]): number {
-  let count = 0
-  for (const run of runs) {
-    count += run.orders.filter((order) => order.stage === "needs-input").length
-    count += run.decisions.filter((decision) => decision.status === "open").length
+  const workerMeta = (bar: TimelineWorkerBar): string[] => {
+    const p = plugin()
+    const parts: string[] = []
+    const duration = formatDuration(bar.durationMs)
+    if (duration) parts.push(duration)
+    const usage = formatUsage(bar.usage)
+    if (usage) {
+      allUsage(usage, p, parts)
+    } else {
+      parts.push(p.t("tokens.unknown"))
+    }
+    const cost = formatOrderCost(bar.cost, bar.costSource)
+    if (cost) {
+      const value = cost.estimated ? p.t("cost.approx", { value: cost.value }) : cost.value
+      parts.push(cost.estimated ? `${value} ${p.t("cost.estimated")}` : value)
+    } else {
+      parts.push(p.t("cost.unknown"))
+    }
+    return parts
   }
-  return count
-}
 
-/** Optional per-subagent metadata the backend view may carry; absent values stay absent. */
-export interface SubagentMeta {
-  model?: string
-  tokens?: number
-}
-
-export function subagentMeta(order: OrderView): SubagentMeta {
-  const model = typeof order.model === "string" && order.model.trim() !== "" ? order.model : undefined
-  const tokens =
-    typeof order.tokens === "number" && Number.isFinite(order.tokens) && order.tokens >= 0
-      ? order.tokens
-      : undefined
-  return {
-    ...(model !== undefined ? { model } : {}),
-    ...(tokens !== undefined ? { tokens } : {}),
+  const allUsage = (usage: ReturnType<typeof formatUsage>, p: PanelPlugin, parts: string[]) => {
+    if (!usage) return
+    if (usage.input !== undefined) parts.push(`${p.t("tokens.in")} ${usage.input}`)
+    if (usage.output !== undefined) parts.push(`${p.t("tokens.out")} ${usage.output}`)
+    if (usage.reasoning !== undefined) parts.push(`${p.t("tokens.reasoning")} ${usage.reasoning}`)
+    if (usage.cacheRead !== undefined) parts.push(`${p.t("tokens.cached")} ${usage.cacheRead}`)
+    if (usage.cacheWrite !== undefined) parts.push(`${p.t("tokens.cacheWrite")} ${usage.cacheWrite}`)
   }
-}
 
-/** A compact model name; the provider prefix is kept only in the row's tooltip. */
-export function shortModel(model?: string): string | undefined {
-  const value = model?.trim()
-  if (!value) return undefined
-  return value.split("/").filter(Boolean).at(-1) ?? value
-}
-
-function trimFraction(value: string): string {
-  return value.replace(/\.0$/, "")
-}
-
-/** A compact token count. Undefined is not zero and never renders as one. */
-export function formatTokens(tokens?: number): string | undefined {
-  if (tokens === undefined || !Number.isFinite(tokens) || tokens < 0) return undefined
-  const value = Math.round(tokens)
-  let count: string
-  if (value >= 999_500) count = `${trimFraction((value / 1_000_000).toFixed(1))}M`
-  else if (value >= 9_950) count = `${Math.round(value / 1_000)}k`
-  else if (value >= 1_000) count = `${trimFraction((value / 1_000).toFixed(1))}k`
-  else count = String(value)
-  return `${count} ${value === 1 ? "token" : "tokens"}`
-}
-
-function formatTime(at: number): string {
-  return new Date(at).toLocaleString()
-}
-
-interface Pluralizer {
-  plural(key: string, count: number): string
-}
-
-function subagentSummary(plugin: Pluralizer, count: number): string {
-  return plugin.plural("subagents", count)
-}
-
-export interface RunPanelContentProps {
-  runs: readonly RunView[]
-  loading: boolean
-  error: string
-  doctorBusy: boolean
-  copyBusy: boolean
-  onRetry(): void
-  onDoctor(): void
-  onCopyDiagnostics(): void
-  onOpenChild(order: OrderView): void
-}
-
-/**
- * The Orca Run panel: one flat list of subagents across the session's runs. Active work and recent
- * history are separate; each row opens its native child session. Presentational, so a fixture can
- * render it with fixed data.
- */
-export function RunPanelContent(props: RunPanelContentProps) {
-  const plugin = usePlugin()
-  const rows = createMemo(() => panelRows(props.runs))
-  const needsInput = createMemo(() => needsInputCount(props.runs))
-
-  const renderRow = (row: SubagentRow) => {
-    const status = subagentStatus(row.order)
-    const meta = subagentMeta(row.order)
-    const model = shortModel(meta.model)
-    const tokens = formatTokens(meta.tokens)
-    const openable = row.order.childSessionID !== undefined
-    const runLine = Number.isFinite(row.runUpdatedAt)
-      ? `${row.runID} · ${formatTime(row.runUpdatedAt)}`
-      : row.runID
-    const title = [
-      row.order.goal,
-      runLine,
-      openable ? plugin.t("openChild") : plugin.t("childUnavailable"),
+  const barTitle = (bar: TimelineWorkerBar): string => {
+    const p = plugin()
+    const status = workerStatus(bar, p)
+    return [
+      bar.goal,
+      `${p.t("worker.agent")}: ${bar.agent}`,
+      `${p.t("worker.status")}: ${status.label}`,
+      ...workerMeta(bar),
+      canOpenWorker(bar) ? p.t("openChild") : p.t("session.unavailable"),
     ].join("\n")
-
-    return (
-      <li class="orca-item">
-        <button
-          type="button"
-          class="orca-row"
-          disabled={!openable}
-          title={title}
-          onClick={() => {
-            if (openable) props.onOpenChild(row.order)
-          }}
-        >
-          <span class="orca-row-main">
-            <span class="orca-row-head">
-              <span class="orca-row-goal">{row.order.goal}</span>
-              <span class="orca-row-status" data-tone={status.tone}>
-                {status.label}
-              </span>
-            </span>
-            <span class="orca-row-meta">
-              <span class="orca-meta-item">{row.order.agent}</span>
-              <span class="orca-meta-item" title={meta.model ?? plugin.t("modelUnknown")}>
-                {model ?? plugin.t("modelUnknown")}
-              </span>
-              <span class="orca-meta-item" title={plugin.t("tokensDefinition")}>
-                {tokens ?? plugin.t("tokensUnknown")}
-              </span>
-            </span>
-          </span>
-          <span class="orca-row-open" aria-hidden="true">
-            <Show when={openable} fallback={<plugin.ui.Icon name="circle-ban-sign" size="small" />}>
-              <plugin.ui.Icon name="arrow-up-right" size="small" />
-            </Show>
-          </span>
-        </button>
-      </li>
-    )
   }
 
   return (
-    <div class="orca-run" role="region" aria-label={plugin.t("panel.title")} aria-busy={props.loading}>
+    <div
+      class="orca-run"
+      role="region"
+      aria-label={plugin().t("panel.title")}
+      aria-busy={props.loading}
+    >
       <header class="orca-header">
-        <h1 class="orca-title">{plugin.t("panel.title")}</h1>
-        <Show when={rows().total > 0}>
-          <span class="orca-count">{subagentSummary(plugin, rows().total)}</span>
-        </Show>
+        <h1 class="orca-title">{plugin().t("panel.title")}</h1>
         <span class="orca-header-spacer" />
-        <Show when={props.loading && props.runs.length > 0}>
-          <plugin.ui.Loader size="small" class="orca-refreshing" />
+        <Show when={props.loading && props.missions.length > 0}>
+          <UiLoader size="small" class="orca-refreshing" />
         </Show>
       </header>
 
       <Show when={props.error}>
         <div class="orca-error" role="alert">
-          <plugin.ui.Icon name="circle-exclamation" size="small" />
+          <UiIcon name="circle-exclamation" size="small" />
           <span class="orca-error-text">{props.error}</span>
-          <plugin.ui.Button variant="neutral" size="small" busy={props.loading} onClick={props.onRetry}>
-            {plugin.t("retry")}
-          </plugin.ui.Button>
+          <UiButton variant="neutral" size="small" busy={props.loading} onClick={props.onRetry}>
+            {plugin().t("retry")}
+          </UiButton>
         </div>
       </Show>
 
-      <Show when={props.loading && props.runs.length === 0 && !props.error}>
+      <Show when={props.loading && props.missions.length === 0 && !props.error}>
         <div class="orca-loading" role="status">
-          <plugin.ui.Loader size="small" />
-          <span>{plugin.t("status.loading")}</span>
+          <UiLoader size="small" />
+          <span>{plugin().t("status.loading")}</span>
         </div>
       </Show>
 
-      <Show when={!props.loading && !props.error && rows().total === 0}>
+      <Show when={!props.loading && !props.error && props.missions.length === 0}>
         <div class="orca-empty">
-          <plugin.ui.Icon name="sessions-stack" size="large" />
-          <p class="orca-empty-title">{plugin.t("empty.title")}</p>
-          <p class="orca-empty-body">{plugin.t("empty.body")}</p>
+          <UiIcon name="sessions-stack" size="large" />
+          <p class="orca-empty-title">{plugin().t("empty.title")}</p>
+          <p class="orca-empty-body">{plugin().t("empty.body")}</p>
         </div>
       </Show>
 
-      <Show when={needsInput() > 0}>
-        <p class="orca-needs" role="status">
-          <plugin.ui.Icon name="circle-exclamation" size="small" />
-          <span>{plugin.t("needsInput")}</span>
-          <span class="orca-needs-count">{needsInput()}</span>
-        </p>
-      </Show>
-
-      <Show when={rows().queued.length > 0}>
-        <p class="orca-pending" role="status" title={rows().queued.map((row) => row.order.goal).join("\n")}>
-          <plugin.ui.Icon name="clock" size="small" />
-          <span>{plugin.plural("queued", rows().queued.length)}</span>
-        </p>
-      </Show>
-
-      <Show when={rows().total > 0}>
-        <section class="orca-section" aria-labelledby="orca-running">
+      <Show when={props.missions.length > 0}>
+        <section class="orca-missions" aria-labelledby="orca-missions-title">
           <div class="orca-section-head">
-            <h2 class="orca-section-title" id="orca-running">
-              {plugin.t("running")}
+            <h2 class="orca-section-title" id="orca-missions-title">
+              {plugin().t("missions.title")}
             </h2>
-            <span class="orca-section-count">{rows().running.length}</span>
+            <span class="orca-section-count">{props.missions.length}</span>
             <span class="orca-section-rule" />
           </div>
-          <Show
-            when={rows().running.length > 0}
-            fallback={<p class="orca-section-empty">{plugin.t("running.empty")}</p>}
-          >
-            <ul class="orca-list">
-              <For each={rows().running}>{(row) => renderRow(row)}</For>
-            </ul>
-          </Show>
-        </section>
-
-        <section class="orca-section" aria-labelledby="orca-recent">
-          <div class="orca-section-head">
-            <h2 class="orca-section-title" id="orca-recent">
-              {plugin.t("recent")}
-            </h2>
-            <span class="orca-section-count">{rows().recent.length}</span>
-            <span class="orca-section-rule" />
-          </div>
-          <Show
-            when={rows().recent.length > 0}
-            fallback={<p class="orca-section-empty">{plugin.t("recent.empty")}</p>}
-          >
-            <ul class="orca-list">
-              <For each={rows().recent}>{(row) => renderRow(row)}</For>
-            </ul>
-          </Show>
+          <ul class="orca-mission-list">
+            <Index each={props.missions}>
+              {(mission) => {
+                const status = () => missionStatus(mission().state)
+                const cost = () => summarizeCost(mission().totals)
+                return (
+                  <li>
+                    <button
+                      type="button"
+                      class="orca-mission"
+                      aria-pressed={selected()?.id === mission().id}
+                      title={mission().goal}
+                      onClick={() => props.onSelectMission(mission().id)}
+                    >
+                      <span class="orca-mission-state" data-tone={status().tone}>
+                        <span class="orca-glyph" aria-hidden="true">
+                          {status().glyph}
+                        </span>
+                        <span>{plugin().t(status().key)}</span>
+                      </span>
+                      <span class="orca-mission-goal">{mission().goal}</span>
+                      <span class="orca-mission-cost">{costLabel(cost(), plugin())}</span>
+                    </button>
+                  </li>
+                )
+              }}
+            </Index>
+          </ul>
         </section>
       </Show>
 
-      <footer class="orca-footer">
-        <details class="orca-diagnostics">
-          <summary>
-            <plugin.ui.Icon name="terminal" size="small" />
-            <span>{plugin.t("details")}</span>
-            <plugin.ui.Icon name="chevron-down" size="small" class="orca-summary-chevron" />
-          </summary>
-          <div class="orca-diagnostics-body">
-            <p class="orca-hint">{plugin.t("diagnostics.hint")}</p>
-            <div class="orca-actions">
-              <plugin.ui.Button
-                variant="neutral"
-                size="small"
-                icon="shield"
-                busy={props.doctorBusy}
-                onClick={props.onDoctor}
+      <Show when={context()}>
+        {(current) => {
+          const mission = () => current().mission
+          const timeline = () => current().timeline
+          const cost = () => summarizeCost(mission().totals)
+          const hintParts = () => {
+            const parts: string[] = []
+            if (mission().decisionsTruncated) parts.push(plugin().t("hint.decisions"))
+            if (mission().runs.some((run) => run.ordersTruncated)) parts.push(plugin().t("hint.orders"))
+            if (mission().runsTruncated) parts.push(plugin().t("hint.runs"))
+            if (props.missionsTruncated) parts.push(plugin().t("hint.missions"))
+            if (mission().partial || props.partial) parts.push(plugin().t("hint.partial"))
+            if (timeline().eventsTruncated > 0) {
+              parts.push(plugin().plural("hint.events", timeline().eventsTruncated))
+            }
+            return parts
+          }
+          return (
+            <section class="orca-detail" aria-label={plugin().t("mission.aria", { goal: mission().goal })}>
+              <div class="orca-mission-head">
+                <span class="orca-mission-state" data-tone={missionStatus(mission().state).tone}>
+                  <span class="orca-glyph" aria-hidden="true">
+                    {missionStatus(mission().state).glyph}
+                  </span>
+                  <span>{plugin().t(missionStatus(mission().state).key)}</span>
+                </span>
+                <span class="orca-mission-cost">{costLabel(cost(), plugin())}</span>
+              </div>
+              <p class="orca-goal">{mission().goal}</p>
+
+              <div class="orca-lanes" role="group" aria-label={plugin().t("lanes.aria")}>
+                <For each={timeline().headers}>
+                  {(header) => {
+                    const modelText = laneModelText(header, plugin())
+                    const label = `${plugin().t(`lane.${header.role}`)} · ${modelText}`
+                    return (
+                      <Show
+                        when={header.lane === "coordinator"}
+                        fallback={
+                          <span class="orca-lane" data-lane={header.lane} title={label}>
+                            <span class="orca-lane-swatch" aria-hidden="true" />
+                            <span class="orca-lane-role">{plugin().t(`lane.${header.role}`)}</span>
+                            <span class="orca-lane-model"> · {modelText}</span>
+                          </span>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="orca-lane orca-lane-button"
+                          data-lane={header.lane}
+                          title={`${label}\n${plugin().t("openCoordinator")}`}
+                          aria-label={`${plugin().t("openCoordinator")} · ${label}`}
+                          onClick={() => props.onOpenSession(mission().coordinatorSessionID)}
+                        >
+                          <span class="orca-lane-swatch" aria-hidden="true" />
+                          <span class="orca-lane-role">{plugin().t(`lane.${header.role}`)}</span>
+                          <span class="orca-lane-model"> · {modelText}</span>
+                        </button>
+                      </Show>
+                    )
+                  }}
+                </For>
+              </div>
+
+              <Show when={timeline().bars.length > 0}>
+                <details class="orca-workers">
+                  <summary>
+                    <span class="orca-workers-summary">
+                      {plugin().plural("workers", timeline().bars.length)}
+                    </span>
+                    <span class="orca-summary-hint">{plugin().t("workers.detail")}</span>
+                    <span class="orca-disclosure-chevron" aria-hidden="true">⌄</span>
+                  </summary>
+                  <ul class="orca-worker-list">
+                    <Index each={timeline().bars}>
+                      {(barItem) => {
+                        const bar = () => barItem()
+                        const status = () => workerStatus(bar(), plugin())
+                        return (
+                          <li>
+                            <Show
+                              when={canOpenWorker(bar())}
+                              fallback={
+                                <div class="orca-worker" aria-disabled="true">
+                                  <span class="orca-worker-goal">{bar().goal}</span>
+                                  <span class="orca-worker-status" data-tone={status().tone}>
+                                    {status().label}
+                                  </span>
+                                  <span class="orca-worker-meta">{workerMeta(bar()).join(" · ")}</span>
+                                  <span class="orca-worker-unavailable">
+                                    {plugin().t("session.unavailable")}
+                                  </span>
+                                </div>
+                              }
+                            >
+                              <button
+                                type="button"
+                                class="orca-worker"
+                                title={`${bar().goal}\n${plugin().t("openChild")}`}
+                                onClick={() => openWorker(bar())}
+                              >
+                                <span class="orca-worker-goal">{bar().goal}</span>
+                                <span class="orca-worker-status" data-tone={status().tone}>
+                                  {status().label}
+                                </span>
+                                <span class="orca-worker-meta">{workerMeta(bar()).join(" · ")}</span>
+                              </button>
+                            </Show>
+                          </li>
+                        )
+                      }}
+                    </Index>
+                  </ul>
+                  <Show when={timeline().overflowCount > 0}>
+                    <p class="orca-hint">
+                      {plugin().plural("workers.overflowHint", timeline().overflowCount)}
+                    </p>
+                  </Show>
+                </details>
+              </Show>
+
+              <div
+                class="orca-timeline"
+                style={{ height: `${timelineHeight()}px` }}
+                role="group"
+                aria-label={plugin().t("timeline.aria")}
               >
-                {plugin.t("doctor")}
-              </plugin.ui.Button>
-              <plugin.ui.Button
-                variant="ghost"
-                size="small"
-                icon="copy"
-                busy={props.copyBusy}
-                onClick={props.onCopyDiagnostics}
-              >
-                {plugin.t("copyDiagnostics")}
-              </plugin.ui.Button>
-            </div>
-          </div>
-        </details>
-      </footer>
+                <span class="orca-rail" data-lane="main" aria-hidden="true" />
+                <span class="orca-rail" data-lane="coordinator" aria-hidden="true" />
+                <span class="orca-rail" data-lane="workers" aria-hidden="true" />
+                <button
+                  type="button"
+                  class="orca-rail-hit"
+                  tabIndex={-1}
+                  aria-label={`${plugin().t("openCoordinator")} · ${plugin().t("lane.coordinator")} · ${laneModelText(
+                    timeline().headers.find((header) => header.lane === "coordinator")!,
+                    plugin(),
+                  )}`}
+                  onClick={() => props.onOpenSession(mission().coordinatorSessionID)}
+                />
+
+                <For each={timeline().waits}>
+                  {(wait) => (
+                    <span
+                      class="orca-wait"
+                      data-kind={wait.kind}
+                      style={{
+                        top: `${wait.startY}px`,
+                        height: `${Math.max(4, wait.endY - wait.startY)}px`,
+                      }}
+                      title={plugin().t("waiting.hint")}
+                      aria-hidden="true"
+                    >
+                      <span
+                        class="orca-wait-label"
+                        style={{ top: `${wait.labelY - wait.startY}px`, left: `${labelLeft() - 17}px` }}
+                      >
+                        {waitLabel(wait, plugin())}
+                      </span>
+                    </span>
+                  )}
+                </For>
+
+                <ol class="orca-event-list" aria-label={plugin().t("timeline.events")}>
+                  <Index each={timeline().events}>
+                    {(eventItem) => {
+                      const event = () => eventItem()
+                      return (
+                        <li class="orca-event-row" style={{ top: `${event().y}px` }}>
+                          <Show when={event().wakeup}>
+                            <span class="orca-wakeup" aria-hidden="true" />
+                            <span class="orca-main-node" aria-hidden="true" />
+                          </Show>
+                          <span
+                            class="orca-node"
+                            data-lane={event().lane}
+                            data-tone={eventTone(event())}
+                            aria-hidden="true"
+                          >
+                            {eventMark(event())}
+                          </span>
+                          <span class="orca-sr-only">{plugin().t(`lane.${event().lane}`)}: </span>
+                          <span
+                            class="orca-event"
+                            data-tone={eventTone(event())}
+                            data-lane={event().lane}
+                            style={{ left: `${labelLeft()}px` }}
+                          >
+                            {eventLabel(event())}
+                          </span>
+                          <Show when={event().wakeup}>
+                            <span class="orca-sr-only">
+                              {" "}
+                              · {plugin().t("event.wakesMain")}
+                            </span>
+                          </Show>
+                        </li>
+                      )
+                    }}
+                  </Index>
+                </ol>
+
+                <Index each={timeline().bars}>
+                  {(barItem) => {
+                    const bar = () => barItem()
+                    const status = () => workerStatus(bar(), plugin())
+                    return (
+                      <button
+                        type="button"
+                        class="orca-bar"
+                        tabIndex={-1}
+                        aria-hidden="true"
+                        data-tone={status().tone}
+                        data-status={bar().status}
+                        data-overflow={bar().overflow ? "true" : undefined}
+                        style={{
+                          top: `${bar().startY}px`,
+                          height: `${Math.max(3, bar().endY - bar().startY)}px`,
+                          left: `${BAR_X + bar().column * BAR_STEP}px`,
+                        }}
+                        disabled={!canOpenWorker(bar())}
+                        title={barTitle(bar())}
+                        onClick={() => openWorker(bar())}
+                      />
+                    )
+                  }}
+                </Index>
+
+                <Show when={timeline().overflowCount > 0}>
+                  <span
+                    class="orca-overflow"
+                    style={{
+                      top: `${(timeline().overflowY ?? 0) + 12}px`,
+                      left: `${labelLeft()}px`,
+                    }}
+                    aria-hidden="true"
+                  >
+                    +{timeline().overflowCount}
+                  </span>
+                </Show>
+
+                <Show when={liveNowY() !== undefined}>
+                  <span class="orca-now" style={{ top: `${liveNowY()}px` }} aria-hidden="true">
+                    <span class="orca-now-dot" />
+                    <span class="orca-now-label">{plugin().t("now")}</span>
+                  </span>
+                </Show>
+
+                <ul class="orca-sr-only" aria-label={plugin().t("timeline.notes")}>
+                  <For each={timeline().waits}>
+                    {(wait) => <li>{waitLabel(wait, plugin())}</li>}
+                  </For>
+                  <Show when={liveNowY() !== undefined}>
+                    <li>{plugin().t("now")}</li>
+                  </Show>
+                </ul>
+              </div>
+
+              <Show when={hintParts().length > 0}>
+                <p class="orca-hint">{hintParts().join(" · ")}</p>
+              </Show>
+            </section>
+          )
+        }}
+      </Show>
     </div>
   )
 }
 
+/** Host-bound content: reads the plugin context and hands the view a small API. */
+export function RunPanelContent(props: Omit<MissionPanelContentProps, "plugin">) {
+  const plugin = usePlugin()
+  return (
+    <MissionPanelView
+      {...props}
+      plugin={plugin as unknown as PanelPlugin}
+    />
+  )
+}
+
 /**
- * The desktop Orca Run panel's data wiring: the session's runs, one flat subagent list, native
- * child-session navigation, and secondary diagnostics. The chat report stays the source of truth
- * on mobile.
+ * The desktop Orca Run panel: this chat's missions, the selected mission as a
+ * three-rail timeline, and native child/coordinator session navigation. The
+ * chat report stays the source of truth on mobile.
  */
 export function RunPanel(props: { session: MountedSession }) {
   const plugin = usePlugin()
-  const [runs, setRuns] = createSignal<RunView[]>([])
+  const [missions, setMissions] = createSignal<MissionTimeline[]>([])
+  const [missionsTruncated, setMissionsTruncated] = createSignal(false)
+  const [partial, setPartial] = createSignal(false)
   const [error, setError] = createSignal("")
   const [loading, setLoading] = createSignal(true)
-  const [doctorBusy, setDoctorBusy] = createSignal(false)
-  const [copyBusy, setCopyBusy] = createSignal(false)
+  const [selected, setSelected] = createSignal<string | undefined>()
+  const [pinned, setPinned] = createSignal<string | undefined>()
+  const [now, setNow] = createSignal(Date.now())
 
   // Read the session's daemon each time: the desktop can be talking to a remote server.
   const currentSession = () => {
@@ -414,85 +716,85 @@ export function RunPanel(props: { session: MountedSession }) {
   const controller = createRunController({
     getSession: currentSession,
     onChange: (state) => {
-      setRuns(state.runs)
+      setMissions(state.missions)
+      setMissionsTruncated(state.missionsTruncated)
+      setPartial(state.partial)
       setError(state.error)
       setLoading(state.loading)
     },
   })
 
-  const actions = createDiagnosticActions({
-    getSession: currentSession,
-    copy: (text) => plugin.system.copy(text),
-    onDoctor: (outcome) => {
-      setDoctorBusy(false)
-      if (outcome.status === "ok") {
-        plugin.toast.show({ title: plugin.t("doctorOk"), variant: "success" })
-        return
-      }
-      if (outcome.status === "unhealthy") {
-        // Only the closed check name and code: the report is safe to show, errors are not.
-        const description = outcome.failed
-          .map((check) => (check.code ? `${check.name} (${check.code})` : check.name))
-          .join(", ")
-        plugin.toast.show({
-          title: plugin.t("doctorUnhealthy"),
-          description,
-          variant: "error",
-        })
-        return
-      }
-      plugin.toast.show({ title: plugin.t("doctorError"), variant: "error" })
-    },
-    onDiagnostics: (outcome) => {
-      setCopyBusy(false)
-      if (outcome.status === "copied") {
-        plugin.toast.show({ title: plugin.t("diagnosticsCopied"), variant: "success" })
-        return
-      }
-      if (outcome.status === "disabled") {
-        plugin.toast.show({ title: plugin.t("diagnosticsDisabled") })
-        return
-      }
-      plugin.toast.show({
-        title: outcome.stage === "clipboard" ? plugin.t("diagnosticsCopyError") : plugin.t("diagnosticsExportError"),
-        variant: "error",
-      })
-    },
+  // A target change is a new world: clear the explicit and pinned selection
+  // immediately, before a stale mission id can be clicked under the new server.
+  let lastTargetID: string | undefined
+  let lastTargetClient: unknown
+  createEffect(() => {
+    const sessionID = props.session.id
+    const client = props.session.server.client
+    if (lastTargetID !== undefined && (lastTargetID !== sessionID || lastTargetClient !== client)) {
+      setSelected(undefined)
+      setPinned(undefined)
+    }
+    lastTargetID = sessionID
+    lastTargetClient = client
   })
 
-  // Follow the mounted session's own server. Reading props.session and its client here keeps the
-  // effect reactive, so a restarted or re-authenticated daemon re-subscribes and refetches.
+  // Follow the mounted session's own server. Reading props.session and its
+  // client here keeps the effect reactive, so a restarted or re-authenticated
+  // daemon re-subscribes and refetches.
   createEffect(() => controller.sync())
-  onCleanup(() => {
-    actions.dispose()
-    controller.dispose()
+
+  // Pin the default once. A newly started mission appears in the list but does
+  // not steal the view until the pinned mission disappears or the user picks.
+  createEffect(() => {
+    const list = missions()
+    const current = pinned()
+    if (current && list.some((mission) => mission.id === current)) return
+    setPinned(pickMission(list)?.id)
   })
 
-  const openChild = (order: OrderView) => {
-    const child = order.childSessionID
-    if (!child) return
-    plugin.tabs.open({ server: props.session.server.id, id: child }, { focus: true })
+  // The live now marker only ticks while the shown mission is actually running.
+  createEffect(() => {
+    const current = pickPinnedMission(missions(), pinned(), selected())
+    if (current?.state !== "running") return
+    setNow(Date.now())
+    const tick = setInterval(() => setNow(Date.now()), 15_000)
+    onCleanup(() => clearInterval(tick))
+  })
+  onCleanup(() => controller.dispose())
+
+  const selectedMissionID = () => {
+    const explicit = selected()
+    if (explicit && missions().some((mission) => mission.id === explicit)) return explicit
+    const current = pinned()
+    if (current && missions().some((mission) => mission.id === current)) return current
+    return pickMission(missions())?.id
+  }
+
+  const openSession = (sessionID: string) => {
+    if (!sessionID) return
+    // Only ids present in the current, already-cleared target may open a tab.
+    const known = missions().some(
+      (mission) =>
+        mission.coordinatorSessionID === sessionID ||
+        mission.runs.some((run) => run.orders.some((order) => order.childSessionID === sessionID)),
+    )
+    if (!known) return
+    plugin.tabs.open({ server: props.session.server.id, id: sessionID }, { focus: true })
   }
 
   return (
     <RunPanelContent
-      runs={runs()}
+      missions={missions()}
+      missionsTruncated={missionsTruncated()}
+      partial={partial()}
       loading={loading()}
       error={error()}
-      doctorBusy={doctorBusy()}
-      copyBusy={copyBusy()}
+      now={now()}
+      selectedMissionID={selectedMissionID()}
+      onSelectMission={setSelected}
       onRetry={() => void controller.refresh()}
-      onDoctor={() => {
-        if (doctorBusy()) return
-        setDoctorBusy(true)
-        void actions.runDoctor()
-      }}
-      onCopyDiagnostics={() => {
-        if (copyBusy()) return
-        setCopyBusy(true)
-        void actions.copyDiagnostics()
-      }}
-      onOpenChild={openChild}
+      onOpenSession={openSession}
     />
   )
 }

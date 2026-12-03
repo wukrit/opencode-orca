@@ -30,10 +30,9 @@ report.
   subagent children of the coordinator. Their contract is unchanged; their parent is now
   the coordinator. Reviewer and researcher stay read-only. A worker's only contact is its
   parent.
-- **Inspection.** The desktop GUI Run panel is disabled in this build. Use OpenCode's
-  native subagent view to inspect children, and `orca_status` in Code Mode for a compact
-  read of the missions and runs the current session may see. The `orca.state` RPC remains
-  available for desktop tooling.
+- **Inspection.** The desktop **Orca Run** panel shows one mission as a three-rail
+  timeline. `orca_status` gives a compact read of the missions and runs the current session
+  may see in Code Mode. The `orca.state` RPC remains available for desktop tooling.
 
 There are seven Orca tools:
 
@@ -70,19 +69,18 @@ What has and has not been run:
 - The local `v0.1.0` tag marks the Foreman release after the Kimi K3.1 Pro gate at
   `1c9ee8d`, and the local `v0.2.0` tag marks the Foreman→Orca rename. Neither tag is on
   `origin` (it currently has no tags), and `package.json` is still `0.1.0`.
-- `bun run check` is now typecheck plus the full test suite. It no longer builds the GUI
-  bundle or asserts a `dist` artifact.
-- The GUI source and its tests remain, but the `./gui-experimental` export and the `dist`
-  entry are removed from `package.json`, and the Run panel is disabled in this build.
-  `bun run build:gui` remains an opt-in script. Re-enabling the GUI means restoring the
-  export in `package.json` and running `bun run build:gui`.
+- `bun run check` is typecheck, the full test suite, the GUI bundle build, and a bundle
+  assertion: one non-empty CommonJS file, panel CSS inlined, and no server modules.
+- The desktop GUI is built to `dist/gui-experimental.cjs` and exported as
+  `./gui-experimental`; `dist` ships in `files`. `bun run build:gui` builds the same bundle
+  directly.
 
 Other implemented pieces:
 
 - Durable ledger (`ctx.storage`) with stages, child index, root-scoped queues, startup
   reconciliation, and stale-verdict handling.
 - Session tracker for subagent reports, execution resume/failure, and pre-bind buffering.
-- `orca.state` RPC plus `changed` events.
+- `orca.state` and read-only `missions` RPCs, plus `changed` and `missionChanged` events.
 - Opt-in diagnostics with bounded in-memory retention, a closed event/data allowlist, hashed
   session IDs, and a filtered `diagnosticsExport` RPC. Off unless `diagnostics.enabled` is
   exactly `true`.
@@ -95,8 +93,9 @@ Other implemented pieces:
 Known limitations:
 
 - Provider-backed mission end-to-end validation is still outstanding, as above.
-- The GUI Run panel is disabled; its source is not a supported inspection surface in this
-  build.
+- The Orca Run panel has been checked in a headless harness with stubbed host `ctx.ui`
+  chrome, not inside the real desktop host. Its timeline also omits runs rooted at the main
+  session; see [Inspection and the Orca Run panel](#inspection-and-the-orca-run-panel).
 - Ignored-file mutations are outside VCS fingerprint coverage.
 - The `prune`/update race is dormant because `prune` has no production caller; fix it
   before enabling prune.
@@ -152,13 +151,17 @@ cd opencode-orca
 bun install
 ```
 
-The GUI build is opt-in and not needed for the normal three-layer flow:
+The desktop **Orca Run** panel needs the prebuilt GUI bundle; build it once after
+installing:
 
 ```bash
 bun run build:gui
 ```
 
-Add the plugin to `opencode.json` using that checkout's absolute path:
+The package exports that bundle as `./gui-experimental`, and OpenCode Desktop loads it for
+the listed plugin, so there is no separate GUI install step. Add the plugin to the global
+`opencode.json(c)` using that checkout's absolute path (the desktop reads its plugins from
+that file, not `cli.json`):
 
 ```jsonc
 {
@@ -317,19 +320,72 @@ provider default, or a hardcoded model in Orca options or per-order `model` fiel
 the user asked for it. A worker without this override inherits the mission model. No model
 is hardcoded for the main agent or the coordinator.
 
-## Inspection and the disabled GUI
+## Inspection and the Orca Run panel
 
-The desktop GUI **Orca Run** panel is disabled in this build. Its source and tests remain,
-and `bun run build:gui` still exists, but the package no longer exports the GUI and no
-`dist` artifact is shipped or asserted. To use it again, restore the `./gui-experimental`
-export in `package.json` and run `bun run build:gui`.
+The desktop **Orca Run** panel opens from the session panel's **+** menu. It shows one
+mission as a vertical rail timeline: time flows downward across three rails for the main
+session, the coordinator, and the workers. Lane headers name each role and its stored
+model; the worker lane reads `mixed` or `<model>, some unknown` when orders disagree or lack
+a model, and a wholly unreported model reads `unknown`. Worker bars run from dispatch to
+return. Parallel workers sit side by side in up to three columns, and any further
+concurrent workers collapse into one `+N` column. Events form an ordered list whose rows
+carry lane text and a `wakes main session` cue for a decision, a stalled or failed notice,
+or the final report; only those events cross from the coordinator to the main rail. Waits on
+the coordinator rail read `waiting` or `waiting on workers` with their duration.
 
-Until then:
+The bars on the rails are mouse targets; the rows in the collapsible **N workers details**
+list are the keyboard and screen-reader controls. Both open that order's child session when
+one exists. The coordinator header, and the coordinator rail as a mouse target, open the
+coordinator session. A compact mission list above the timeline covers this chat's missions. Its default
+is pinned once shown, so a newly started mission does not steal the view until the pinned
+mission disappears or you select another; switching sessions clears the previous session's
+list and selection. A live `now` marker follows a running mission. Tokens show cached reads
+separately from fresh input, and cost is marked `estimated` when it was computed locally and
+`unknown` when nothing is known; unknown is never rendered as zero. One hint line below the
+timeline reports hidden older missions, runs, workers, decisions, or events and whether the
+view may be incomplete.
 
-- use OpenCode's native subagent view to inspect a coordinator's worker children;
-- use `orca_status` from the main session for a compact mission/run summary, or from a
-  coordinator for its own runs;
-- use the `orca.state` RPC for desktop tooling that needs the full run view.
+Honest limitations:
+
+- coordinator waiting stretches are inferred from the gaps between recorded events, not
+  measured idle time;
+- the vertical scale is compressed: order is preserved and a longer gap takes more room,
+  but each gap is clamped, so it is not linear time; equal-timestamp events stack into
+  separate rows;
+- runs created before the coordinator refactor, or otherwise rooted at the main session,
+  are not shown;
+- the panel has been checked in a headless harness with stubbed host `ctx.ui` chrome, not
+  inside the real desktop host;
+- the GUI API is experimental (`./gui-experimental`) and may change between releases.
+
+To enable the panel, build the bundle with `bun run build:gui` and list the plugin in the
+global `opencode.json(c)`; the desktop app loads `./gui-experimental` for every listed
+plugin automatically. There is no separate GUI install step. **Settings > Extensions >
+Plugins** lists the plugin and can turn its GUI off. See the [GUI plugin
+docs](https://opencode.ai/docs/build/plugins/gui).
+
+### Mission timeline read model
+
+The panel reads `missions({ mainSessionID })`: read-only, bounded in time and row counts,
+and scoped to missions owned by that main session. `mainSessionID` is a caller-supplied
+selector over the local host RPC, like `state({ rootSessionID })`, not an authorization
+boundary; the method returns only less-sensitive projections. When the shared deadline or a
+cap cuts the read short, the result says so with `partial`, `missionsTruncated`,
+`runsTruncated`, or `decisionsTruncated`. Every open decision is kept, and remaining room
+goes to the newest closed ones. The deadline covers rate loading too: if rates do not arrive
+in time, cost stays unknown, never zero. It carries clipped display goals and decision
+questions, but no prompts, briefs, answers, option text, or check output. A `missionChanged`
+event (`{ mainSessionID, missionID }`) asks the panel to refetch; the older run-level
+`changed` event is treated as an extra trigger. Run `verdict`/`verifiedAt` and mission
+`resumedAt` are additive persisted fields, and resuming a verified order clears that run's
+verdict and verification time. Readers tolerate records written before these fields existed,
+deriving a run verdict from per-order verification when no run verdict is stored. An order's
+`stale` flag is declared in the contract but this read never sets it; staleness is observable
+only on the full `state` view.
+
+Other inspection paths remain: OpenCode's native subagent view for a coordinator's worker
+children, `orca_status` from the main session or a coordinator, and the `orca.state` RPC for
+desktop tooling.
 
 ## Diagnostics
 
@@ -357,9 +413,11 @@ buffer.
 
 ## Doctor and RPC
 
-The `orca` RPC exposes `state`, `diagnosticsExport`, and `doctor`, plus `changed` events.
-`state` returns `{ runs }` views for a root session; `changed` carries `rootSessionID`,
-`runID`, and `revision`.
+The `orca` RPC exposes `state`, `missions`, `diagnosticsExport`, and `doctor`, plus
+`changed` and `missionChanged` events. `state` returns `{ runs }` views for a root session;
+`missions` returns the bounded timeline for one main session. `changed` carries
+`rootSessionID`, `runID`, and `revision`; `missionChanged` carries `mainSessionID` and
+`missionID`.
 
 `doctor` is a bounded, no-model health probe. It makes no provider or model call and
 returns `{ ok, checks }`, one row per check, each with a closed `name` and, on failure, a
@@ -389,17 +447,17 @@ Run the local gate before committing:
 bun run check
 ```
 
-`check` runs the typecheck and all tests. The individual steps remain available:
+`check` runs the typecheck, all tests, the GUI bundle build, and
+`scripts/check-gui-bundle.ts`, which asserts the result is one non-empty CommonJS file with
+the panel CSS inlined and no server modules leaked into it. `test/gui-contract.test.ts`
+keeps the GUI contract types and enums in lockstep with the RPC schema. The individual
+steps remain available:
 
 ```bash
 bun run typecheck
 bun test
-```
-
-The GUI build is separate and opt-in:
-
-```bash
 bun run build:gui
+bun run check:gui-bundle
 ```
 
 ### Host smoke
@@ -506,9 +564,10 @@ GitHub CI run and not a complete release sign-off.
 
 ### Verified on this checkout
 
-- [x] `bun run check` passes: typecheck and the full test suite.
-- [x] Deterministic lifecycle, restart reconciliation, plugin setup, RPC, and view tests
-      pass.
+- [x] `bun run check` passes: typecheck, the full test suite, the GUI bundle build, and the
+      single-file/CSS/server-leak bundle assertion.
+- [x] Deterministic lifecycle, restart reconciliation, plugin setup, RPC, GUI controller,
+      and timeline tests pass.
 - [x] Guardrails prove `orca_dispatch` and `orca_verify` are registered `codemode: false`
       and coordinator-bound, the main agent cannot launch subagents, and the roster stays
       read-only restricted.
@@ -529,9 +588,28 @@ GitHub CI run and not a complete release sign-off.
 
 ### Deferred: manual desktop sign-off (blocked on desktop access)
 
-The GUI Run panel is disabled in this build, so its old sign-off checklist does not apply
-until the export is restored and `bun run build:gui` is run. The supported inspection path
-is OpenCode's native subagent view plus `orca_status`.
+The timeline model, formatting, and controller are unit-tested, and the panel was checked in
+a headless harness with stubbed host `ctx.ui` chrome. Opening it in the real desktop host
+remains unverified:
+
+- [ ] `bun run build:gui`, reload the desktop plugin, and open **Orca Run** from the session
+      panel.
+- [ ] Delegate a mission: delegated and dispatched labels run downward, and each lane header
+      shows its role and stored model, `unknown`, or the worker lane's `mixed` / `some
+      unknown`.
+- [ ] Dispatch a parallel wave: workers sit side by side, and a fourth concurrent worker
+      collapses into the `+N` column while the worker list still shows every order.
+- [ ] Click a worker bar and activate its details row to open the child session; use the
+      coordinator header and rail for the coordinator session.
+- [ ] Ask and answer a decision: the decision crosses to the main rail, then answered and
+      resumed labels appear.
+- [ ] Finish and stall missions: the final and stalled notices cross to the main rail, and
+      the `now` marker follows a running mission.
+- [ ] Confirm cached token reads are separate from fresh input, and cost is marked
+      `estimated` or `unknown` honestly.
+- [ ] Switch sessions and confirm the previous session's data clears; restart or reconnect
+      the server and confirm the panel follows it and refetches.
+- [ ] Confirm a legacy run rooted at the main session does not appear in a mission timeline.
 
 ### Deferred: manual mobile sign-off (human phone check)
 
@@ -549,7 +627,7 @@ model and app version.
 
 - [ ] Run the provider-backed `mission` host smoke on this candidate.
 - [ ] Run the manual mobile check above when a phone is available.
-- [ ] Restore and re-sign-off the GUI panel if it returns to the build.
+- [ ] Run the manual desktop GUI sign-off above when desktop access is available.
 - [ ] Re-run `doctor` and the `mission` smoke on the target host after any tool or agent
       change.
 
@@ -557,10 +635,15 @@ model and app version.
 
 ```
 src/index.ts             server plugin: registration, RPC, tracking
-src/rpc.ts               orca.state / diagnosticsExport / doctor + changed event schemas
-src/gui.tsx              disabled desktop GUI source: Orca Run panel + menu item
+src/rpc.ts               state / missions / diagnosticsExport / doctor + event schemas
+src/gui.tsx              desktop GUI entry: Orca Run panel + menu item
+src/gui/contract.ts      GUI-side mission timeline contract
 src/gui/controller.ts    run data controller: fetch, follow, coalesce, stale-drop
-src/gui/panel.tsx        ledger rendering and pure view helpers
+src/gui/timeline-model.ts  time scale, rails, worker bars, waits, mission selection
+src/gui/format.ts        token, duration, model and cost formatting
+src/gui/panel.tsx        three-rail timeline rendering and mission list
+src/gui/panel.css        panel styles, inlined into the GUI bundle
+src/orca/timeline.ts     bounded missions read model and projections
 src/orca/types.ts        shared contracts and plugin options
 src/orca/agents.ts       main agent, hidden coordinator, roster agents, skill registration
 src/orca/authority.ts    which role may call which Orca tool
@@ -575,4 +658,5 @@ src/orca/track.ts        subagent report correlation
 src/orca/summary.ts      bounded per-root instructions.entry context
 skill/SKILL.md           the doctrine
 scripts/host-smoke.ts    real-host doctor/mission/decision smoke harness
+scripts/check-gui-bundle.ts  one-file/CSS/server-leak assertion for the built GUI
 ```

@@ -1,0 +1,791 @@
+/**
+ * `missions`: the read model behind the desktop mission timeline panel.
+ *
+ * One bounded, strictly read-only pass over the missions owned by one main
+ * session, the runs rooted at each mission's coordinator session, and the
+ * orders inside those runs. Nothing here writes storage: the mission store is
+ * read through `listByMain`/`get`, and runs through the same bounded
+ * `listForStatus` snapshot `orca_status` uses. Legacy runs rooted at the main
+ * session are deliberately not part of a mission's timeline.
+ *
+ * Everything is a projection. Raw briefs, prompts, answers, option text, final
+ * summaries/evidence, notice reasons, check output and file lists never enter
+ * the result. Usage and cost are only reported when known; an unknown value is
+ * omitted, never zero-filled.
+ */
+
+import type { MissionRecord, MissionRef, MissionState } from "./mission.ts"
+import type { StatusLedgerStore } from "./ledger.ts"
+import {
+  STATUS_MAX_GOAL_CHARS,
+  STATUS_MAX_MODEL_CHARS,
+  STATUS_MAX_ORDERS_PER_RUN,
+  STATUS_MAX_QUESTION_CHARS,
+  STATUS_MISSION_LIMIT,
+  reportedUsage,
+} from "./status.ts"
+import { STATUS_RUN_LIMIT } from "./ledger.ts"
+import type { ModelRates } from "./pricing.ts"
+import { resolveCost } from "./pricing.ts"
+import type { Order, Run, Stage, TokenBreakdown, Verdict } from "./types.ts"
+
+export const TIMELINE_MISSION_LIMIT = STATUS_MISSION_LIMIT
+export const TIMELINE_RUN_LIMIT = STATUS_RUN_LIMIT
+export const TIMELINE_MAX_ORDERS_PER_RUN = STATUS_MAX_ORDERS_PER_RUN
+export const TIMELINE_MAX_GOAL_CHARS = STATUS_MAX_GOAL_CHARS
+export const TIMELINE_MAX_QUESTION_CHARS = STATUS_MAX_QUESTION_CHARS
+export const TIMELINE_MAX_MODEL_CHARS = STATUS_MAX_MODEL_CHARS
+export const TIMELINE_MAX_AGENT_CHARS = 80
+/** Most revival timestamps projected onto one mission. */
+export const TIMELINE_MAX_RESUMED_AT = 20
+/** Wall-clock budget for one `missions` read. */
+export const TIMELINE_BUDGET_MS = 1_500
+/** Most decision/notice rows one mission timeline carries. */
+export const TIMELINE_MAX_DECISIONS = 50
+export const TIMELINE_MAX_NOTICES = 2
+
+export interface TimelineUsage {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+export interface TimelineTotals {
+  /** Sum over orders with a known breakdown; omitted when none is known. */
+  usage?: TimelineUsage
+  usageKnown: number
+  usageUnknown: number
+  /** Sum over orders with a known cost; omitted when none is known. */
+  cost?: number
+  costKnown: number
+  costUnknown: number
+  costEstimated: number
+}
+
+export type TimelineStage = Stage
+
+export interface TimelineOrder {
+  id: string
+  /** Clipped display goal; never a raw prompt or brief. */
+  goal: string
+  agent: string
+  stage: TimelineStage
+  childSessionID?: string
+  /** Actual stored session model only; the requested model is never substituted. */
+  model?: string
+  createdAt: number
+  startedAt?: number
+  returnedAt?: number
+  usage?: TimelineUsage
+  cost?: number
+  costSource?: "host" | "estimated"
+  /**
+   * The tree changed after verification. Declared for the contract but never
+   * produced today: this read does not consult the VCS tree, so staleness is
+   * only observable on the full `state` view.
+   */
+  stale?: boolean
+}
+
+export interface TimelineRun {
+  id: string
+  createdAt: number
+  verifiedAt?: number
+  verdict?: Verdict
+  orders: TimelineOrder[]
+  ordersTruncated?: boolean
+}
+
+export interface TimelineDecision {
+  id: string
+  /** Clipped question; never the options, recommendation or answer. */
+  question: string
+  askedAt: number
+  answeredAt?: number
+  status: "open" | "answered" | "superseded"
+}
+
+export interface TimelineNotice {
+  kind: "stalled" | "failed"
+  at: number
+}
+
+export interface MissionTimeline {
+  id: string
+  /** Clipped mission goal; never the brief. */
+  goal: string
+  state: MissionState
+  coordinatorSessionID: string
+  coordinatorModel?: string
+  mainModel?: string
+  createdAt: number
+  updatedAt: number
+  decisions: TimelineDecision[]
+  decisionsTruncated?: boolean
+  final?: { outcome: "verified" | "unverified" | "failed"; at: number }
+  notices: TimelineNotice[]
+  /** Resume times, newest last, when the store persists them. */
+  resumedAt?: number[]
+  totals: TimelineTotals
+  /** Oldest first. */
+  runs: TimelineRun[]
+  runsTruncated?: boolean
+  partial?: boolean
+}
+
+export interface MissionsOutput {
+  /** Newest first, bounded. */
+  missions: MissionTimeline[]
+  missionsTruncated?: boolean
+  partial?: boolean
+}
+
+/** The read side of the mission store this module needs. Never writes. */
+export interface TimelineMissionStore {
+  listByMain(mainSessionID: string): Promise<MissionRef[]>
+  get(id: string): Promise<MissionRecord | undefined>
+  /**
+   * Optional cheap listing: persisted main-index ids plus in-memory refs, with
+   * no mission body opened. When present the reader bounds its own body reads.
+   */
+  listMainIndex?(mainSessionID: string): Promise<{ ids: string[]; refs: MissionRef[] }>
+}
+
+export interface TimelineDeps {
+  missions: TimelineMissionStore
+  ledger: Pick<StatusLedgerStore, "listForStatus">
+  /** Local pricing catalog, or a promise for one already being read. */
+  rates?: ReadonlyMap<string, ModelRates> | Promise<ReadonlyMap<string, ModelRates>>
+  /**
+   * Read an actually stored session model within the deadline, using the same
+   * host client the status tool uses. Absent or failing means unknown.
+   */
+  readModel?: (sessionID: string) => Promise<string | undefined>
+  /** Absolute deadline shared with the caller (for example model catalog read). */
+  deadlineAt?: number
+  deadlineMs?: number
+}
+
+interface TextFlags {
+  truncated: boolean
+}
+
+const STAGES: ReadonlySet<string> = new Set([
+  "queued",
+  "running",
+  "returned",
+  "verifying",
+  "verified",
+  "failed",
+  "needs-input",
+])
+
+const VERDICTS: ReadonlySet<string> = new Set(["verified", "unverified", "failed"])
+
+function clip(value: unknown, max: number, flags: TextFlags): string {
+  if (typeof value !== "string") return ""
+  const clean = value.trim().replace(/\s+/g, " ")
+  if (clean.length <= max) return clean
+  flags.truncated = true
+  return `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function nonNegative(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined
+}
+
+function stageOf(value: unknown): TimelineStage {
+  return typeof value === "string" && STAGES.has(value) ? (value as Stage) : "queued"
+}
+
+/**
+ * Resolve within `ms`, or resolve `undefined` at the deadline. The task is not
+ * cancelled (host calls are not abortable here), but the caller never waits on
+ * it, so a hung optional read cannot hold the response.
+ */
+function withinDeadline<T>(task: Promise<T>, ms: number): Promise<T | undefined> {
+  if (ms <= 0) {
+    // The caller will not await the task. Attach a handler so a late rejection
+    // is never reported as an unhandled rejection.
+    void task.catch(() => {})
+    return Promise.resolve(undefined)
+  }
+  return new Promise<T | undefined>((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(undefined)
+    }, ms)
+    task.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(undefined)
+      },
+    )
+  })
+}
+
+function emptyTotals(): TimelineTotals {
+  return {
+    usageKnown: 0,
+    usageUnknown: 0,
+    costKnown: 0,
+    costUnknown: 0,
+    costEstimated: 0,
+  }
+}
+
+function addOrderTotals(
+  totals: TimelineTotals,
+  order: Order,
+  rates: ReadonlyMap<string, ModelRates>,
+): void {
+  const usage = reportedUsage(order.usage)
+  if (usage === null) {
+    totals.usageUnknown += 1
+  } else {
+    totals.usageKnown += 1
+    const sum = totals.usage ?? {
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    }
+    sum.input += usage.input
+    sum.output += usage.output
+    sum.reasoning += usage.reasoning
+    sum.cacheRead += usage.cacheRead
+    sum.cacheWrite += usage.cacheWrite
+    totals.usage = sum
+  }
+
+  const resolved = resolveCost(order, rates)
+  if (resolved.cost === null) {
+    totals.costUnknown += 1
+  } else {
+    totals.costKnown += 1
+    totals.cost = (totals.cost ?? 0) + resolved.cost
+    if (resolved.source === "estimated") totals.costEstimated += 1
+  }
+}
+
+function orderView(
+  order: Order,
+  flags: TextFlags,
+  rates: ReadonlyMap<string, ModelRates>,
+): TimelineOrder {
+  const usage = reportedUsage(order.usage)
+  const resolved = resolveCost(order, rates)
+  const model =
+    typeof order.sessionModel === "string" && order.sessionModel.trim() !== ""
+      ? clip(order.sessionModel, TIMELINE_MAX_MODEL_CHARS, flags)
+      : undefined
+  const createdAt = finiteNumber(order.createdAt)
+  const startedAt = finiteNumber(order.startedAt)
+  const returnedAt = finiteNumber(order.returnedAt)
+  return {
+    id: typeof order.id === "string" ? order.id : "",
+    goal: clip(order.goal, TIMELINE_MAX_GOAL_CHARS, flags),
+    agent: clip(order.agent, TIMELINE_MAX_AGENT_CHARS, flags),
+    stage: stageOf(order.stage),
+    ...(typeof order.childSessionID === "string" && order.childSessionID.length > 0
+      ? { childSessionID: order.childSessionID }
+      : {}),
+    ...(model !== undefined ? { model } : {}),
+    createdAt: createdAt ?? 0,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(returnedAt !== undefined ? { returnedAt } : {}),
+    ...(usage !== null ? { usage } : {}),
+    ...(resolved.cost !== null
+      ? {
+          cost: resolved.cost,
+          ...(resolved.source !== null ? { costSource: resolved.source } : {}),
+        }
+      : {}),
+  }
+}
+
+/**
+ * A run verdict is only reported from stored verification evidence. New records
+ * persist the run-level verdict on `orca_verify`; legacy records derive it from
+ * the per-order verdicts they do have, and with no evidence at all it is
+ * omitted rather than guessed.
+ */
+function runVerdict(run: Run): Verdict | undefined {
+  if (typeof run.verdict === "string" && VERDICTS.has(run.verdict)) {
+    return run.verdict as Verdict
+  }
+  const verifies = run.orders
+    .map((order) => order.verify)
+    .filter((verify): verify is NonNullable<Order["verify"]> => verify !== undefined)
+  if (verifies.length === 0) return undefined
+  if (verifies.some((verify) => verify.verdict === "failed")) return "failed"
+  const allVerified =
+    verifies.length === run.orders.length &&
+    verifies.every((verify) => verify.verdict === "verified") &&
+    verifies.every((verify) => (verify.unattributed ?? []).length === 0)
+  return allVerified ? "verified" : "unverified"
+}
+
+function runVerifiedAt(run: Run): number | undefined {
+  const stored = finiteNumber(run.verifiedAt)
+  if (stored !== undefined) return stored
+  let latest: number | undefined
+  for (const order of run.orders) {
+    const at = finiteNumber(order.verify?.at)
+    if (at !== undefined && (latest === undefined || at > latest)) latest = at
+  }
+  return latest
+}
+
+function runView(
+  run: Run,
+  flags: TextFlags,
+  rates: ReadonlyMap<string, ModelRates>,
+): { view: TimelineRun; totals: TimelineTotals } {
+  const totals = emptyTotals()
+  for (const order of run.orders) addOrderTotals(totals, order, rates)
+  // Timeline reads are chronological: keep the earliest orders when a run has
+  // more than the bound so a later refresh can still show the start of the run.
+  const selected = run.orders.slice(0, TIMELINE_MAX_ORDERS_PER_RUN)
+  const criteria = finiteNumber(run.createdAt)
+  const verifiedAt = runVerifiedAt(run)
+  const verdict = runVerdict(run)
+  return {
+    view: {
+      id: typeof run.id === "string" ? run.id : "",
+      createdAt: criteria ?? 0,
+      ...(verifiedAt !== undefined ? { verifiedAt } : {}),
+      ...(verdict !== undefined ? { verdict } : {}),
+      orders: selected.map((order) => orderView(order, flags, rates)),
+      ...(run.orders.length > selected.length ? { ordersTruncated: true } : {}),
+    },
+    totals,
+  }
+}
+
+function mergeTotals(target: TimelineTotals, source: TimelineTotals): void {
+  target.usageKnown += source.usageKnown
+  target.usageUnknown += source.usageUnknown
+  target.costKnown += source.costKnown
+  target.costUnknown += source.costUnknown
+  target.costEstimated += source.costEstimated
+  if (source.usage !== undefined) {
+    const sum = target.usage ?? {
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    }
+    sum.input += source.usage.input
+    sum.output += source.usage.output
+    sum.reasoning += source.usage.reasoning
+    sum.cacheRead += source.usage.cacheRead
+    sum.cacheWrite += source.usage.cacheWrite
+    target.usage = sum
+  }
+  if (source.cost !== undefined) target.cost = (target.cost ?? 0) + source.cost
+}
+
+function decisionViews(
+  mission: MissionRecord,
+  flags: TextFlags,
+): { views: TimelineDecision[]; truncated: boolean } {
+  const decisions = Array.isArray(mission.decisions) ? mission.decisions : []
+  const open = decisions.filter(
+    (decision) => decision.status !== "answered" && decision.status !== "superseded",
+  )
+  const closed = decisions
+    .filter((decision) => decision.status === "answered" || decision.status === "superseded")
+    .sort((left, right) => {
+      const at = (finiteNumber(right.at) ?? 0) - (finiteNumber(left.at) ?? 0)
+      return at || left.id.localeCompare(right.id)
+    })
+  // Every open decision stays visible; remaining room is filled with the newest
+  // closed ones. When opens alone exceed the bound they are still all kept.
+  const room = Math.max(0, TIMELINE_MAX_DECISIONS - open.length)
+  const chosen = [...open, ...closed.slice(0, room)].sort((left, right) => {
+    const at = (finiteNumber(left.at) ?? 0) - (finiteNumber(right.at) ?? 0)
+    return at || left.id.localeCompare(right.id)
+  })
+  return {
+    views: chosen.map((decision) => {
+      const answeredAt = finiteNumber(decision.answeredAt)
+      const askedAt = finiteNumber(decision.at)
+      return {
+        id: typeof decision.id === "string" ? decision.id : "",
+        question: clip(decision.question, TIMELINE_MAX_QUESTION_CHARS, flags),
+        askedAt: askedAt ?? 0,
+        ...(answeredAt !== undefined ? { answeredAt } : {}),
+        status:
+          decision.status === "answered" || decision.status === "superseded"
+            ? decision.status
+            : "open",
+      }
+    }),
+    truncated: chosen.length < decisions.length,
+  }
+}
+
+function noticeViews(mission: MissionRecord): TimelineNotice[] {
+  const notices: TimelineNotice[] = []
+  for (const kind of ["stalled", "failed"] as const) {
+    const notice = mission.notices?.[kind]
+    const at = finiteNumber(notice?.at)
+    if (at !== undefined) notices.push({ kind, at })
+  }
+  return notices
+    .sort((left, right) => left.at - right.at)
+    .slice(0, TIMELINE_MAX_NOTICES)
+}
+
+function finalView(
+  mission: MissionRecord,
+): { outcome: "verified" | "unverified" | "failed"; at: number } | undefined {
+  const final = mission.final
+  if (!final) return undefined
+  if (final.outcome !== "verified" && final.outcome !== "unverified" && final.outcome !== "failed") {
+    return undefined
+  }
+  const at = finiteNumber(final.at)
+  if (at === undefined) return undefined
+  return { outcome: final.outcome, at }
+}
+
+function resumedView(mission: MissionRecord): number[] | undefined {
+  const raw = mission.resumedAt
+  if (!Array.isArray(raw)) return undefined
+  const times = raw.filter((value): value is number => finiteNumber(value) !== undefined)
+  return times.length > 0 ? times.slice(-TIMELINE_MAX_RESUMED_AT) : undefined
+}
+
+export interface MissionTimelineInput {
+  mission: MissionRecord
+  runs: readonly Run[]
+  runsTruncated: boolean
+  rates: ReadonlyMap<string, ModelRates>
+  coordinatorModel?: string
+  mainModel?: string
+}
+
+/** Pure projection from an already-read mission and its root-scoped runs. */
+export function buildMissionTimeline(input: MissionTimelineInput): MissionTimeline {
+  const flags: TextFlags = { truncated: false }
+  const totals = emptyTotals()
+  const runs = [...input.runs].sort(
+    (left, right) =>
+      (finiteNumber(left.createdAt) ?? 0) - (finiteNumber(right.createdAt) ?? 0) ||
+      left.id.localeCompare(right.id),
+  )
+  const runViews: TimelineRun[] = []
+  let ordersTruncated = false
+  for (const run of runs) {
+    const { view, totals: runTotals } = runView(run, flags, input.rates)
+    mergeTotals(totals, runTotals)
+    if (view.ordersTruncated) ordersTruncated = true
+    runViews.push(view)
+  }
+
+  const mission = input.mission
+  const goal = clip(mission.goal, TIMELINE_MAX_GOAL_CHARS, flags)
+  const decisions = decisionViews(mission, flags)
+  const notices = noticeViews(mission)
+  const final = finalView(mission)
+  const resumedAt = resumedView(mission)
+  // Compute partial only after every projection (run orders, decisions, goal,
+  // notices) has had a chance to clip or truncate something.
+  const partial =
+    input.runsTruncated ||
+    ordersTruncated ||
+    decisions.truncated ||
+    flags.truncated
+  return {
+    id: mission.id,
+    goal,
+    state: mission.state,
+    coordinatorSessionID: mission.coordinatorSessionID,
+    ...(input.coordinatorModel !== undefined
+      ? { coordinatorModel: input.coordinatorModel }
+      : {}),
+    ...(input.mainModel !== undefined ? { mainModel: input.mainModel } : {}),
+    createdAt: finiteNumber(mission.createdAt) ?? 0,
+    updatedAt: finiteNumber(mission.updatedAt) ?? 0,
+    decisions: decisions.views,
+    ...(decisions.truncated ? { decisionsTruncated: true } : {}),
+    ...(final !== undefined ? { final } : {}),
+    notices,
+    ...(resumedAt !== undefined ? { resumedAt } : {}),
+    totals,
+    runs: runViews,
+    ...(input.runsTruncated ? { runsTruncated: true } : {}),
+    ...(partial ? { partial } : {}),
+  }
+}
+
+function modelValue(value: unknown, flags: TextFlags): string | undefined {
+  if (typeof value !== "string" || value.trim() === "") return undefined
+  return clip(value, TIMELINE_MAX_MODEL_CHARS, flags)
+}
+
+/**
+ * Read the bounded mission timeline for one main session.
+ *
+ * Ownership is re-checked here: only missions whose `mainSessionID` equals the
+ * input are read, so a coordinator id or a foreign/unknown session returns an
+ * empty list instead of another session's work. Runs are always root-scoped to
+ * that mission's coordinator session on read; legacy runs rooted at the main
+ * session never enter the result.
+ *
+ * Work is bounded end to end: at most `TIMELINE_MISSION_LIMIT` mission bodies are
+ * opened, newest-first, and collection stops at the shared deadline rather than
+ * discarding what was already read. A slow tail is reported through
+ * `missionsTruncated`/`partial`, never by returning an empty list.
+ */
+export async function readMissionsTimeline(
+  deps: TimelineDeps,
+  mainSessionID: string,
+): Promise<MissionsOutput> {
+  if (typeof mainSessionID !== "string" || mainSessionID.length === 0) {
+    return { missions: [] }
+  }
+  const deadlineAt =
+    deps.deadlineAt ?? Date.now() + Math.max(1, deps.deadlineMs ?? TIMELINE_BUDGET_MS)
+  const remaining = (): number => deadlineAt - Date.now()
+  const emptyRates = new Map<string, ModelRates>()
+  // The catalog read may already be in flight in the handler; it shares this
+  // call's deadline and is only awaited after the ledger reads it is needed for.
+  const ratesTask =
+    deps.rates === undefined ? undefined : Promise.resolve(deps.rates)
+  if (ratesTask) void ratesTask.catch(() => {})
+
+  interface Candidate {
+    id: string
+    ref?: MissionRef
+  }
+  const candidates: Candidate[] = []
+  let totalCandidates = 0
+  let partial = false
+
+  if (deps.missions.listMainIndex) {
+    const index = await withinDeadline(
+      deps.missions.listMainIndex(mainSessionID),
+      remaining(),
+    )
+    if (index === undefined) return { missions: [], partial: true }
+    const seen = new Set<string>()
+    // In-memory refs are cheap and newest-first; persisted ids are append
+    // ordered (oldest first), so reversing them approximates newest-first
+    // without opening a body.
+    const refs = index.refs
+      .filter(
+        (ref) =>
+          ref &&
+          typeof ref.id === "string" &&
+          ref.id.length > 0 &&
+          ref.mainSessionID === mainSessionID &&
+          typeof ref.coordinatorSessionID === "string" &&
+          ref.coordinatorSessionID.length > 0,
+      )
+      .sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id))
+    for (const ref of refs) {
+      if (seen.has(ref.id)) continue
+      seen.add(ref.id)
+      candidates.push({ id: ref.id, ref })
+    }
+    for (let indexPosition = index.ids.length - 1; indexPosition >= 0; indexPosition -= 1) {
+      const id = index.ids[indexPosition]
+      if (typeof id !== "string" || id.length === 0 || seen.has(id)) continue
+      seen.add(id)
+      candidates.push({ id })
+    }
+    totalCandidates = candidates.length
+  } else {
+    // Legacy/test stores without the cheap listing: read the refs, then still
+    // bound body reads by the cap and the deadline.
+    let listed: MissionRef[] | undefined
+    try {
+      listed = await withinDeadline(deps.missions.listByMain(mainSessionID), remaining())
+    } catch {
+      listed = undefined
+    }
+    if (listed === undefined) return { missions: [], partial: true }
+    const seen = new Set<string>()
+    for (const ref of listed) {
+      if (!ref || typeof ref.id !== "string" || ref.id.length === 0) continue
+      if (ref.mainSessionID !== mainSessionID) continue
+      if (typeof ref.coordinatorSessionID !== "string" || ref.coordinatorSessionID.length === 0) {
+        continue
+      }
+      if (seen.has(ref.id)) continue
+      seen.add(ref.id)
+      candidates.push({ id: ref.id, ref })
+    }
+    totalCandidates = candidates.length
+  }
+
+  let budget = TIMELINE_RUN_LIMIT
+  const collected: Array<{
+    mission: MissionRecord
+    runs: Run[]
+    runsTruncated: boolean
+    coordinatorModel?: string
+  }> = []
+
+  for (const candidate of candidates) {
+    if (collected.length >= TIMELINE_MISSION_LIMIT) break
+    if (remaining() <= 0) break
+    let mission: MissionRecord | undefined
+    try {
+      mission = await withinDeadline(deps.missions.get(candidate.id), remaining())
+    } catch {
+      mission = undefined
+    }
+    if (!mission) {
+      // Unreadable/stale index entry: it was listed but cannot be shown.
+      partial = true
+      continue
+    }
+    // Re-check the full record, not just the projection: a stale index or a
+    // foreign record must never cross into this session's timeline.
+    if (mission.mainSessionID !== mainSessionID) {
+      partial = true
+      continue
+    }
+    if (mission.id !== candidate.id) {
+      partial = true
+      continue
+    }
+    if (
+      candidate.ref !== undefined &&
+      mission.coordinatorSessionID !== candidate.ref.coordinatorSessionID
+    ) {
+      partial = true
+      continue
+    }
+    if (
+      typeof mission.coordinatorSessionID !== "string" ||
+      mission.coordinatorSessionID.length === 0
+    ) {
+      partial = true
+      continue
+    }
+
+    let coordinatorModel: string | undefined
+    if (deps.readModel !== undefined && remaining() > 0) {
+      const read = await withinDeadline(
+        deps.readModel(mission.coordinatorSessionID),
+        Math.min(remaining(), 250),
+      )
+      if (read !== undefined) {
+        const flags: TextFlags = { truncated: false }
+        coordinatorModel = modelValue(read, flags)
+        if (flags.truncated) partial = true
+      }
+    }
+
+    let runs: Run[] = []
+    let runsTruncated = false
+    if (budget <= 0) {
+      runsTruncated = true
+      partial = true
+    } else {
+      const slotsLeft = Math.max(1, Math.min(candidates.length, TIMELINE_MISSION_LIMIT) - collected.length)
+      const take = Math.min(budget, Math.max(1, Math.floor(budget / slotsLeft)))
+      const snapshot = await withinDeadline(
+        deps.ledger.listForStatus(mission.coordinatorSessionID, take),
+        remaining(),
+      )
+      if (snapshot === undefined) {
+        // The read did not finish before the deadline: report what is known
+        // (the mission itself) and flag the timeline honestly.
+        runsTruncated = true
+        partial = true
+      } else {
+        runs = snapshot.runs
+        budget -= Math.min(take, runs.length + snapshot.unreadable)
+        if (snapshot.truncated || snapshot.unreadable > 0) {
+          runsTruncated = true
+          partial = true
+        }
+      }
+    }
+
+    collected.push({
+      mission,
+      runs,
+      runsTruncated,
+      ...(coordinatorModel !== undefined ? { coordinatorModel } : {}),
+    })
+  }
+
+  // Everything listed but not shown is a truncation, whether the cap, a stale
+  // entry or the deadline stopped the walk.
+  if (totalCandidates > collected.length) {
+    partial = true
+  }
+
+  let rates: ReadonlyMap<string, ModelRates> = emptyRates
+  if (ratesTask !== undefined) {
+    const resolved = await withinDeadline(ratesTask, remaining())
+    if (resolved !== undefined) rates = resolved
+  }
+
+  let mainModel: string | undefined
+  if (collected.length > 0 && deps.readModel !== undefined && remaining() > 0) {
+    const read = await withinDeadline(
+      deps.readModel(mainSessionID),
+      Math.min(remaining(), 250),
+    )
+    if (read !== undefined) {
+      const flags: TextFlags = { truncated: false }
+      mainModel = modelValue(read, flags)
+      if (flags.truncated) partial = true
+    }
+  }
+
+  const missions: MissionTimeline[] = []
+  for (const entry of collected) {
+    const timeline = buildMissionTimeline({
+      mission: entry.mission,
+      runs: entry.runs,
+      runsTruncated: entry.runsTruncated,
+      rates,
+      ...(entry.coordinatorModel !== undefined
+        ? { coordinatorModel: entry.coordinatorModel }
+        : {}),
+      ...(mainModel !== undefined ? { mainModel } : {}),
+    })
+    if (timeline.partial) partial = true
+    missions.push(timeline)
+  }
+  missions.sort(
+    (left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id),
+  )
+
+  return {
+    missions,
+    ...(totalCandidates > missions.length ? { missionsTruncated: true } : {}),
+    ...(partial ? { partial } : {}),
+  }
+}
+
+export type { TokenBreakdown }

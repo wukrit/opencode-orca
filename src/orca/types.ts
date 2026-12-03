@@ -160,6 +160,13 @@ export interface Run {
   decisions: Decision[]
   /** Keys of notifications already sent, so a stage change never notifies twice. */
   notified: Record<string, boolean>
+  /**
+   * Run-level result recorded by the last `orca_verify` write. Absent on legacy
+   * records and before the first verification; never inferred by the ledger.
+   */
+  verdict?: Verdict
+  /** When the run-level `verdict` was recorded. Absent when never verified. */
+  verifiedAt?: number
 }
 
 export interface OrderView {

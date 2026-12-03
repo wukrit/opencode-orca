@@ -154,7 +154,7 @@ const diagnosticsDataSchema = {
       type: "string",
       enum: ["done", "blocked", "needs-agent", "needs-decision", "needs-info", "needs-review", "unknown"],
     },
-    method: { type: "string", enum: ["state"] },
+    method: { type: "string", enum: ["state", "missions"] },
     ok: { type: "boolean" },
   },
   additionalProperties: false,
@@ -238,6 +238,162 @@ export const doctorReportSchema = {
   additionalProperties: false,
 } as const
 
+const timelineUsageSchema = {
+  type: "object",
+  properties: {
+    input: { type: "number" },
+    output: { type: "number" },
+    reasoning: { type: "number" },
+    cacheRead: { type: "number" },
+    cacheWrite: { type: "number" },
+  },
+  required: ["input", "output", "reasoning", "cacheRead", "cacheWrite"],
+  additionalProperties: false,
+} as const
+
+const timelineTotalsSchema = {
+  type: "object",
+  properties: {
+    usage: timelineUsageSchema,
+    usageKnown: { type: "number" },
+    usageUnknown: { type: "number" },
+    cost: { type: "number" },
+    costKnown: { type: "number" },
+    costUnknown: { type: "number" },
+    costEstimated: { type: "number" },
+  },
+  required: ["usageKnown", "usageUnknown", "costKnown", "costUnknown", "costEstimated"],
+  additionalProperties: false,
+} as const
+
+/** One order row in the mission timeline. Optional keys are omitted when unknown. */
+export const timelineOrderSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    goal: { type: "string" },
+    agent: { type: "string" },
+    stage: {
+      type: "string",
+      enum: ["queued", "running", "returned", "verifying", "verified", "failed", "needs-input"],
+    },
+    childSessionID: { type: "string" },
+    model: { type: "string" },
+    createdAt: { type: "number" },
+    startedAt: { type: "number" },
+    returnedAt: { type: "number" },
+    usage: timelineUsageSchema,
+    cost: { type: "number" },
+    costSource: { type: "string", enum: ["host", "estimated"] },
+    stale: {
+      type: "boolean",
+      description:
+        "Tree changed after verification. Declared for the contract but never produced by this read today, which does not consult the VCS tree.",
+    },
+  },
+  required: ["id", "goal", "agent", "stage", "createdAt"],
+  additionalProperties: false,
+} as const
+
+export const timelineRunSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    createdAt: { type: "number" },
+    verifiedAt: { type: "number" },
+    verdict: { type: "string", enum: ["verified", "unverified", "failed"] },
+    orders: { type: "array", items: timelineOrderSchema },
+    ordersTruncated: { type: "boolean" },
+  },
+  required: ["id", "createdAt", "orders"],
+  additionalProperties: false,
+} as const
+
+const timelineDecisionSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    question: { type: "string" },
+    askedAt: { type: "number" },
+    answeredAt: { type: "number" },
+    status: { type: "string", enum: ["open", "answered", "superseded"] },
+  },
+  required: ["id", "question", "askedAt", "status"],
+  additionalProperties: false,
+} as const
+
+const timelineNoticeSchema = {
+  type: "object",
+  properties: {
+    kind: { type: "string", enum: ["stalled", "failed"] },
+    at: { type: "number" },
+  },
+  required: ["kind", "at"],
+  additionalProperties: false,
+} as const
+
+const timelineFinalSchema = {
+  type: "object",
+  properties: {
+    outcome: { type: "string", enum: ["verified", "unverified", "failed"] },
+    at: { type: "number" },
+  },
+  required: ["outcome", "at"],
+  additionalProperties: false,
+} as const
+
+export const missionTimelineSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    goal: { type: "string" },
+    state: {
+      type: "string",
+      enum: ["running", "needs-decision", "done", "failed", "stalled"],
+    },
+    coordinatorSessionID: { type: "string" },
+    coordinatorModel: { type: "string" },
+    mainModel: { type: "string" },
+    createdAt: { type: "number" },
+    updatedAt: { type: "number" },
+    decisions: { type: "array", items: timelineDecisionSchema },
+    decisionsTruncated: { type: "boolean" },
+    final: timelineFinalSchema,
+    notices: { type: "array", items: timelineNoticeSchema },
+    resumedAt: { type: "array", items: { type: "number" } },
+    totals: timelineTotalsSchema,
+    runs: { type: "array", items: timelineRunSchema },
+    runsTruncated: { type: "boolean" },
+    partial: { type: "boolean" },
+  },
+  required: [
+    "id",
+    "goal",
+    "state",
+    "coordinatorSessionID",
+    "createdAt",
+    "updatedAt",
+    "decisions",
+    "notices",
+    "totals",
+    "runs",
+  ],
+  additionalProperties: false,
+} as const
+
+export const missionsOutputSchema = {
+  type: "object",
+  description:
+    "Bounded read-only mission timeline for one main session. The caller-supplied mainSessionID is a local host RPC selector, like state({rootSessionID}), not an authorization boundary; only less-sensitive projections are returned.",
+  properties: {
+    missions: { type: "array", items: missionTimelineSchema },
+    missionsTruncated: { type: "boolean" },
+    partial: { type: "boolean" },
+  },
+  required: ["missions"],
+  additionalProperties: false,
+} as const
+
 export const Orca = Rpc.define({
   id: "orca",
   methods: {
@@ -254,6 +410,24 @@ export const Orca = Rpc.define({
         required: ["runs"],
         additionalProperties: false,
       },
+    },
+    /**
+     * Read-only mission timeline for one main session.
+     *
+     * Trust model: like `state({rootSessionID})`, `mainSessionID` is
+     * caller-supplied over the local host RPC and is not an authorization
+     * boundary. The method returns only bounded, less-sensitive projections:
+     * no prompts, briefs, answers, option text, final summaries/evidence,
+     * notice reasons, check output or file lists.
+     */
+    missions: {
+      input: {
+        type: "object",
+        properties: { mainSessionID: { type: "string" } },
+        required: ["mainSessionID"],
+        additionalProperties: false,
+      },
+      output: missionsOutputSchema,
     },
     diagnosticsExport: {
       input: diagnosticsExportFilterSchema,
@@ -278,6 +452,17 @@ export const Orca = Rpc.define({
           revision: { type: "number" },
         },
         required: ["rootSessionID", "runID", "revision"],
+        additionalProperties: false,
+      },
+    },
+    missionChanged: {
+      schema: {
+        type: "object",
+        properties: {
+          mainSessionID: { type: "string" },
+          missionID: { type: "string" },
+        },
+        required: ["mainSessionID", "missionID"],
         additionalProperties: false,
       },
     },

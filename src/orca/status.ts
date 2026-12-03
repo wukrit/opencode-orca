@@ -287,7 +287,7 @@ function reportedTokens(value: unknown): number | null {
 }
 
 /** Validate a complete breakdown; any missing or malformed field means unknown. */
-function reportedUsage(value: unknown): StatusUsage | null {
+export function reportedUsage(value: unknown): StatusUsage | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null
   const raw = value as Partial<TokenBreakdown>
   const parts = [raw.input, raw.output, raw.reasoning, raw.cacheRead, raw.cacheWrite]

@@ -1,0 +1,944 @@
+import { describe, expect, test } from "bun:test"
+import { MissionStore } from "../src/orca/mission.ts"
+import type { MissionDecision, MissionRecord, MissionRef } from "../src/orca/mission.ts"
+import type { StatusLedgerSnapshot } from "../src/orca/ledger.ts"
+import type { ModelRates } from "../src/orca/pricing.ts"
+import { missionsOutputSchema } from "../src/rpc.ts"
+import {
+  buildMissionTimeline,
+  readMissionsTimeline,
+  TIMELINE_MAX_GOAL_CHARS,
+  TIMELINE_MISSION_LIMIT,
+  TIMELINE_MAX_DECISIONS,
+} from "../src/orca/timeline.ts"
+import type { TimelineMissionStore } from "../src/orca/timeline.ts"
+import type { Order, Run } from "../src/orca/types.ts"
+
+/** Strict-enough JSON Schema check, matching the plugin tests' helper. */
+function assertSchema(schema: unknown, value: unknown, path = "$"): void {
+  if (value === undefined) throw new Error(`${path} must not be undefined`)
+  const node = schema as {
+    type?: string
+    properties?: Record<string, unknown>
+    required?: readonly string[]
+    additionalProperties?: boolean
+    items?: unknown
+    enum?: readonly unknown[]
+  }
+  if (node.enum && !node.enum.includes(value)) {
+    throw new Error(`${path} is not one of ${node.enum.join(", ")}`)
+  }
+  switch (node.type) {
+    case "object": {
+      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(`${path} must be an object`)
+      }
+      const record = value as Record<string, unknown>
+      for (const key of node.required ?? []) {
+        if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined) {
+          throw new Error(`${path}.${key} is required`)
+        }
+      }
+      const properties = node.properties ?? {}
+      for (const key of Object.keys(record)) {
+        if (!(key in properties)) {
+          if (node.additionalProperties === false) {
+            throw new Error(`${path}.${key} is an unexpected field`)
+          }
+          continue
+        }
+        assertSchema(properties[key], record[key], `${path}.${key}`)
+      }
+      return
+    }
+    case "array":
+      if (!Array.isArray(value)) throw new Error(`${path} must be an array`)
+      if (node.items !== undefined) {
+        value.forEach((item, index) => assertSchema(node.items, item, `${path}[${index}]`))
+      }
+      return
+    case "string":
+      if (typeof value !== "string") throw new Error(`${path} must be a string`)
+      return
+    case "number":
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        throw new Error(`${path} must be a number`)
+      }
+      return
+    case "boolean":
+      if (typeof value !== "boolean") throw new Error(`${path} must be a boolean`)
+      return
+  }
+}
+
+function missionRecord(overrides: Partial<MissionRecord> = {}): MissionRecord {
+  return {
+    id: "mis_1",
+    mainSessionID: "ses_main",
+    coordinatorSessionID: "ses_coord",
+    goal: "ship the thing",
+    state: "running",
+    decisions: [],
+    notices: {},
+    createdAt: 100,
+    updatedAt: 200,
+    revision: 1,
+    ...overrides,
+  }
+}
+
+function ref(record: MissionRecord): MissionRef {
+  return {
+    id: record.id,
+    mainSessionID: record.mainSessionID,
+    coordinatorSessionID: record.coordinatorSessionID,
+    state: record.state,
+    goal: record.goal,
+    updatedAt: record.updatedAt,
+  }
+}
+
+function order(overrides: Partial<Order> = {}): Order {
+  return {
+    id: "W1",
+    goal: "do work",
+    files: [],
+    acceptance: [],
+    agent: "orca-general",
+    prompt: "secret prompt that must never appear",
+    stage: "running",
+    createdAt: 100,
+    ...overrides,
+  }
+}
+
+function run(overrides: Partial<Run> = {}): Run {
+  return {
+    id: "run_1",
+    rootSessionID: "ses_coord",
+    createdAt: 100,
+    updatedAt: 100,
+    revision: 0,
+    orders: [order()],
+    decisions: [],
+    notified: {},
+    ...overrides,
+  }
+}
+
+class FakeMissionStore implements TimelineMissionStore {
+  readonly refs: MissionRef[] = []
+  readonly records = new Map<string, MissionRecord>()
+  writes = 0
+
+  add(record: MissionRecord): void {
+    this.records.set(record.id, record)
+    this.refs.push(ref(record))
+  }
+
+  async listByMain(mainSessionID: string): Promise<MissionRef[]> {
+    return this.refs.filter((entry) => entry.mainSessionID === mainSessionID)
+  }
+
+  async get(id: string): Promise<MissionRecord | undefined> {
+    return this.records.get(id)
+  }
+}
+
+function ledgerFor(
+  byRoot: Record<string, StatusLedgerSnapshot | undefined>,
+  seen: string[] = [],
+): { listForStatus(rootSessionID: string, limit?: number): Promise<StatusLedgerSnapshot> } {
+  return {
+    async listForStatus(rootSessionID: string): Promise<StatusLedgerSnapshot> {
+      seen.push(rootSessionID)
+      return (
+        byRoot[rootSessionID] ?? {
+          runs: [],
+          indexedRuns: 0,
+          truncated: false,
+          unreadable: 0,
+        }
+      )
+    },
+  }
+}
+
+describe("missions timeline ownership", () => {
+  test("only missions owned by the requested main session are returned", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_a", goal: "a" }))
+    store.add(
+      missionRecord({
+        id: "mis_b",
+        mainSessionID: "ses_other",
+        coordinatorSessionID: "ses_other_coord",
+        goal: "b",
+      }),
+    )
+    const seen: string[] = []
+    const output = await readMissionsTimeline(
+      { missions: store, ledger: ledgerFor({ ses_coord: undefined }, seen) },
+      "ses_main",
+    )
+    expect(output.missions.map((entry) => entry.id)).toEqual(["mis_a"])
+    expect(seen).toEqual(["ses_coord"])
+  })
+
+  test("a coordinator session id and an unknown id both return an empty list", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const ledger = ledgerFor({})
+    for (const input of ["ses_coord", "ses_unknown", ""]) {
+      const output = await readMissionsTimeline({ missions: store, ledger }, input)
+      expect(output).toEqual({ missions: [] })
+    }
+  })
+
+  test("legacy runs rooted at the main session never enter a mission timeline", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const seen: string[] = []
+    const ledger = {
+      async listForStatus(rootSessionID: string): Promise<StatusLedgerSnapshot> {
+        seen.push(rootSessionID)
+        if (rootSessionID === "ses_main") {
+          return {
+            runs: [run({ id: "run_legacy", rootSessionID: "ses_main" })],
+            indexedRuns: 1,
+            truncated: false,
+            unreadable: 0,
+          }
+        }
+        return {
+          runs: [run({ id: "run_mission", rootSessionID: "ses_coord" })],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        }
+      },
+    }
+    const output = await readMissionsTimeline({ missions: store, ledger }, "ses_main")
+    expect(seen).not.toContain("ses_main")
+    expect(output.missions[0]!.runs.map((entry) => entry.id)).toEqual(["run_mission"])
+  })
+
+  test("a mission record whose ownership changed is skipped", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const original = store.get.bind(store)
+    store.get = async (id: string) => {
+      const record = await original(id)
+      return record ? { ...record, mainSessionID: "ses_other" } : undefined
+    }
+    const output = await readMissionsTimeline(
+      { missions: store, ledger: ledgerFor({}) },
+      "ses_main",
+    )
+    expect(output.missions).toEqual([])
+  })
+})
+
+describe("missions timeline bounds and flags", () => {
+  test("missions are newest first and bounded with missionsTruncated", async () => {
+    const store = new FakeMissionStore()
+    for (let index = 0; index < TIMELINE_MISSION_LIMIT + 3; index += 1) {
+      store.add(
+        missionRecord({
+          id: `mis_${String(index).padStart(2, "0")}`,
+          coordinatorSessionID: `ses_coord_${index}`,
+          updatedAt: 1000 - index,
+        }),
+      )
+    }
+    const output = await readMissionsTimeline(
+      { missions: store, ledger: ledgerFor({}) },
+      "ses_main",
+    )
+    expect(output.missions).toHaveLength(TIMELINE_MISSION_LIMIT)
+    expect(output.missions[0]!.id).toBe("mis_00")
+    expect(output.missionsTruncated).toBe(true)
+    expect(output.partial).toBe(true)
+  })
+
+  test("truncated and unreadable run snapshots set honest flags", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: ledgerFor({
+          ses_coord: {
+            runs: [run()],
+            indexedRuns: 30,
+            truncated: true,
+            unreadable: 2,
+          },
+        }),
+      },
+      "ses_main",
+    )
+    expect(output.missions[0]!.runsTruncated).toBe(true)
+    expect(output.missions[0]!.partial).toBe(true)
+    expect(output.partial).toBe(true)
+  })
+
+  test("orders beyond the bound are reported with ordersTruncated", () => {
+    const orders = Array.from({ length: 60 }, (_, index) =>
+      order({ id: `W${index + 1}`, createdAt: index }),
+    )
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [run({ orders })],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.runs[0]!.orders).toHaveLength(50)
+    expect(timeline.runs[0]!.ordersTruncated).toBe(true)
+    expect(timeline.partial).toBe(true)
+  })
+
+  test("runs are oldest first and keep their stored timestamps", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({ id: "run_new", createdAt: 300 }),
+        run({ id: "run_old", createdAt: 100 }),
+      ],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.runs.map((entry) => entry.id)).toEqual(["run_old", "run_new"])
+  })
+
+  test("a hung ledger read is cut at the deadline and flagged partial", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const started = Date.now()
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: {
+          listForStatus: () => new Promise(() => {}),
+        },
+        deadlineMs: 60,
+      },
+      "ses_main",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(output.missions).toHaveLength(1)
+    expect(output.missions[0]!.runs).toEqual([])
+    expect(output.missions[0]!.runsTruncated).toBe(true)
+    expect(output.partial).toBe(true)
+  })
+
+  test("a hung mission list resolves to an empty partial result", async () => {
+    const output = await readMissionsTimeline(
+      {
+        missions: {
+          listByMain: () => new Promise(() => {}),
+          get: async () => undefined,
+        },
+        ledger: ledgerFor({}),
+        deadlineMs: 50,
+      },
+      "ses_main",
+    )
+    expect(output).toEqual({ missions: [], partial: true })
+  })
+})
+
+describe("missions timeline values", () => {
+  test("goals and questions are clipped and raw prompt text is never returned", () => {
+    const long = "x".repeat(TIMELINE_MAX_GOAL_CHARS + 100)
+    const timeline = buildMissionTimeline({
+      mission: missionRecord({
+        goal: long,
+        decisions: [
+          {
+            id: "dec_1",
+            question: long,
+            options: ["secret option"],
+            recommendation: "secret recommendation",
+            answer: "secret answer",
+            status: "answered",
+            delivery: "delivered",
+            at: 10,
+            answeredAt: 20,
+          },
+        ],
+      }),
+      runs: [run({ orders: [order({ goal: long })] })],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.goal.length).toBeLessThanOrEqual(TIMELINE_MAX_GOAL_CHARS)
+    expect(timeline.decisions[0]!.question.length).toBeLessThanOrEqual(TIMELINE_MAX_GOAL_CHARS)
+    expect(timeline.runs[0]!.orders[0]!.goal.length).toBeLessThanOrEqual(
+      TIMELINE_MAX_GOAL_CHARS,
+    )
+    const serialized = JSON.stringify(timeline)
+    expect(serialized).not.toContain("secret")
+    expect(serialized).not.toContain("prompt that must never appear")
+  })
+
+  test("unknown usage and cost are counts, never zero-filled", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({ id: "W1", usage: undefined, cost: undefined }),
+            order({ id: "W2", usage: undefined, cost: undefined }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.totals).toEqual({
+      usageKnown: 0,
+      usageUnknown: 2,
+      costKnown: 0,
+      costUnknown: 2,
+      costEstimated: 0,
+    })
+    expect("usage" in timeline.totals).toBe(false)
+    expect("cost" in timeline.totals).toBe(false)
+    expect("usage" in timeline.runs[0]!.orders[0]!).toBe(false)
+    expect("cost" in timeline.runs[0]!.orders[0]!).toBe(false)
+  })
+
+  test("host cost wins and estimated cost is counted separately", () => {
+    const rates = new Map<string, ModelRates>([
+      ["openai/gpt-4o", { input: 2.5, output: 10, cacheRead: 1, cacheWrite: 1 }],
+    ])
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({
+              id: "W1",
+              usage: { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+              cost: 0.25,
+              sessionModel: "openai/gpt-4o",
+            }),
+            order({
+              id: "W2",
+              usage: { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+              sessionModel: "openai/gpt-4o",
+            }),
+            order({ id: "W3" }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates,
+    })
+    expect(timeline.totals.usageKnown).toBe(2)
+    expect(timeline.totals.usageUnknown).toBe(1)
+    expect(timeline.totals.costKnown).toBe(2)
+    expect(timeline.totals.costUnknown).toBe(1)
+    expect(timeline.totals.costEstimated).toBe(1)
+    expect(timeline.runs[0]!.orders[0]!.costSource).toBe("host")
+    expect(timeline.runs[0]!.orders[1]!.costSource).toBe("estimated")
+    expect(timeline.totals.cost).toBeCloseTo(0.25 + 0.0025, 6)
+  })
+
+  test("legacy records without new timestamps omit the keys", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [run({ orders: [order({ startedAt: undefined, returnedAt: undefined })] })],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect("verifiedAt" in timeline.runs[0]!).toBe(false)
+    expect("verdict" in timeline.runs[0]!).toBe(false)
+    expect("resumedAt" in timeline).toBe(false)
+    expect("startedAt" in timeline.runs[0]!.orders[0]!).toBe(false)
+    expect("returnedAt" in timeline.runs[0]!.orders[0]!).toBe(false)
+  })
+
+  test("stored run verdict and verification time are reported", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [run({ verdict: "verified", verifiedAt: 555 })],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.runs[0]!.verdict).toBe("verified")
+    expect(timeline.runs[0]!.verifiedAt).toBe(555)
+  })
+
+  test("the session model is only the stored one, never a requested model", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({ model: "requested/model", sessionModel: undefined }),
+            order({ id: "W2", model: "requested/model", sessionModel: "actual/model#v2" }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect("model" in timeline.runs[0]!.orders[0]!).toBe(false)
+    expect(timeline.runs[0]!.orders[1]!.model).toBe("actual/model#v2")
+  })
+
+  test("decisions, final, notices and resume times are projected without prose", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord({
+        state: "done",
+        decisions: [
+          {
+            id: "dec_1",
+            question: "Which account?",
+            options: ["one", "two"],
+            status: "superseded",
+            delivery: "delivered",
+            at: 10,
+          },
+        ],
+        final: {
+          outcome: "verified",
+          summary: "secret summary",
+          evidence: ["secret evidence"],
+          delivery: "delivered",
+          at: 30,
+        },
+        notices: {
+          stalled: { at: 20, delivery: "delivered", reason: "secret reason" },
+        },
+        resumedAt: [15],
+      }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.decisions[0]).toMatchObject({
+      id: "dec_1",
+      status: "superseded",
+      askedAt: 10,
+    })
+    expect("answeredAt" in timeline.decisions[0]!).toBe(false)
+    expect(timeline.final).toEqual({ outcome: "verified", at: 30 })
+    expect(timeline.notices).toEqual([{ kind: "stalled", at: 20 }])
+    expect(timeline.resumedAt).toEqual([15])
+    const serialized = JSON.stringify(timeline)
+    expect(serialized).not.toContain("secret")
+    expect(serialized).not.toContain('"one"')
+  })
+
+  test("model provenance is only reported when the read produced it", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const seen: string[] = []
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: ledgerFor({}),
+        readModel: async (sessionID) => {
+          seen.push(sessionID)
+          return sessionID === "ses_main" ? "provider/main" : undefined
+        },
+      },
+      "ses_main",
+    )
+    expect(seen.sort()).toEqual(["ses_coord", "ses_main"])
+    expect(output.missions[0]!.mainModel).toBe("provider/main")
+    expect("coordinatorModel" in output.missions[0]!).toBe(false)
+  })
+})
+
+describe("missions timeline schema lockstep", () => {
+  test("a full built output validates with no extra keys", () => {
+    const rates = new Map<string, ModelRates>([
+      ["openai/gpt-4o", { input: 1, output: 1 }],
+    ])
+    const mission = missionRecord({
+      decisions: [
+        {
+          id: "dec_1",
+          question: "q",
+          options: ["o"],
+          status: "answered",
+          delivery: "delivered",
+          answerDelivery: "delivered",
+          at: 1,
+          answeredAt: 2,
+        },
+      ],
+      final: { outcome: "unverified", summary: "s", delivery: "delivered", at: 3 },
+      notices: { failed: { at: 4, delivery: "delivered" } },
+      resumedAt: [5],
+    })
+    const timeline = buildMissionTimeline({
+      mission,
+      runs: [
+        run({
+          verdict: "unverified",
+          verifiedAt: 6,
+          orders: [
+            order({
+              usage: { input: 1, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+              sessionModel: "openai/gpt-4o",
+              startedAt: 7,
+              returnedAt: 8,
+            }),
+          ],
+        }),
+      ],
+      runsTruncated: true,
+      rates,
+      coordinatorModel: "provider/coordinator",
+      mainModel: "provider/main",
+    })
+    const output = { missions: [timeline], missionsTruncated: true, partial: true }
+    assertSchema(missionsOutputSchema, output)
+    expect(() =>
+      assertSchema(missionsOutputSchema, {
+        missions: [{ ...timeline, unexpected: true }],
+      }),
+    ).toThrow()
+    expect(() =>
+      assertSchema(missionsOutputSchema, {
+        missions: [{ ...timeline, runs: [{ ...timeline.runs[0], extra: 1 }] }],
+      }),
+    ).toThrow()
+  })
+
+  test("optional keys are absent rather than present as undefined", () => {
+    const output = { missions: [buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [run()],
+      runsTruncated: false,
+      rates: new Map(),
+    })] }
+    assertSchema(missionsOutputSchema, output)
+    expect(JSON.stringify(output)).not.toContain("undefined")
+  })
+})
+
+describe("missions timeline read-only", () => {
+  test("no storage writes happen during a missions read", async () => {
+    const values = new Map<string, unknown>()
+    const writes: string[] = []
+    const storage = {
+      async get(key: string) {
+        return values.get(key)
+      },
+      async set(key: string, value: unknown) {
+        writes.push(key)
+        values.set(key, value)
+      },
+      async remove(key: string) {
+        writes.push(key)
+        values.delete(key)
+      },
+    }
+    const missions = new MissionStore(storage)
+    await missions.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_coord",
+      goal: "goal",
+    })
+    writes.length = 0
+
+    const output = await readMissionsTimeline(
+      { missions, ledger: ledgerFor({ ses_coord: { runs: [run()], indexedRuns: 1, truncated: false, unreadable: 0 } }) },
+      "ses_main",
+    )
+    expect(output.missions).toHaveLength(1)
+    expect(writes).toEqual([])
+  })
+})
+
+describe("missions input schema", () => {
+  test("rejects extra keys and a non-string main session id", async () => {
+    const { Orca } = await import("../src/rpc.ts")
+    const input = Orca.methods.missions.input
+    assertSchema(input, { mainSessionID: "ses_main" })
+    expect(() => assertSchema(input, { mainSessionID: 7 })).toThrow()
+    expect(() => assertSchema(input, { mainSessionID: "ses_main", extra: true })).toThrow()
+    expect(() => assertSchema(input, {})).toThrow()
+  })
+})
+
+describe("missions bounded listing", () => {
+  test("many missions with a slow store return what was read, not an empty list", async () => {
+    const records = Array.from({ length: 100 }, (_, index) =>
+      missionRecord({
+        id: `mis_slow_${String(index).padStart(3, "0")}`,
+        coordinatorSessionID: `ses_slow_${index}`,
+        updatedAt: 1000 + index,
+      }),
+    )
+    const byID = new Map(records.map((record) => [record.id, record]))
+    const store: TimelineMissionStore = {
+      async listByMain() {
+        throw new Error("bounded path should be used")
+      },
+      async listMainIndex() {
+        return { ids: records.map((record) => record.id), refs: [] }
+      },
+      async get(id: string) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        return byID.get(id)
+      },
+    }
+    const started = Date.now()
+    const output = await readMissionsTimeline(
+      { missions: store, ledger: ledgerFor({}), deadlineMs: 90 },
+      "ses_main",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(output.missions.length).toBeGreaterThan(0)
+    expect(output.missions.length).toBeLessThanOrEqual(20)
+    // Newest-created ids are read first.
+    expect(output.missions[0]!.id).toBe("mis_slow_099")
+    expect(output.missionsTruncated).toBe(true)
+    expect(output.partial).toBe(true)
+  })
+
+  test("the run budget is shared across several missions", async () => {
+    const store = new FakeMissionStore()
+    for (let index = 0; index < 3; index += 1) {
+      store.add(
+        missionRecord({
+          id: `mis_budget_${index}`,
+          coordinatorSessionID: `ses_budget_${index}`,
+          updatedAt: 100 - index,
+        }),
+      )
+    }
+    const requested: number[] = []
+    const ledger = {
+      async listForStatus(_root: string, limit = 20): Promise<StatusLedgerSnapshot> {
+        requested.push(limit)
+        const runs = Array.from({ length: limit }, (_, index) =>
+          run({ id: `run_${requested.length}_${index}` }),
+        )
+        return { runs, indexedRuns: limit + 5, truncated: true, unreadable: 0 }
+      },
+    }
+    const output = await readMissionsTimeline({ missions: store, ledger }, "ses_main")
+    expect(output.missions).toHaveLength(3)
+    expect(requested.reduce((sum, value) => sum + value, 0)).toBe(20)
+    expect(requested.every((value) => value >= 1)).toBe(true)
+    expect(output.missions.every((mission) => mission.runsTruncated)).toBe(true)
+  })
+})
+
+describe("missions decisions and clipping", () => {
+  test("keeps every open decision and the newest closed ones", () => {
+    const decisions: MissionDecision[] = Array.from({ length: 60 }, (_, index) => ({
+      id: `dec_${index + 2}`,
+      question: `q${index + 2}`,
+      options: [],
+      status: "answered" as const,
+      delivery: "delivered" as const,
+      at: index + 2,
+    }))
+    decisions.unshift({
+      id: "dec_open",
+      question: "still open",
+      options: [],
+      status: "open" as const,
+      delivery: "delivered" as const,
+      at: 1,
+    })
+    const timeline = buildMissionTimeline({
+      mission: missionRecord({ decisions }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.decisions).toHaveLength(TIMELINE_MAX_DECISIONS)
+    expect(timeline.decisions.some((decision) => decision.id === "dec_open")).toBe(true)
+    expect(timeline.decisions.some((decision) => decision.id === "dec_61")).toBe(true)
+    expect(timeline.decisions.some((decision) => decision.id === "dec_2")).toBe(false)
+    expect(timeline.decisionsTruncated).toBe(true)
+    expect(timeline.partial).toBe(true)
+  })
+
+  test("clipping a goal marks the mission partial", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord({ goal: "g".repeat(TIMELINE_MAX_GOAL_CHARS + 20) }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.partial).toBe(true)
+  })
+
+  test("agent text is clipped", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [run({ orders: [order({ agent: "a".repeat(400) })] })],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.runs[0]!.orders[0]!.agent.length).toBeLessThanOrEqual(80)
+  })
+
+  test("resume times are bounded in the projection", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord({
+        resumedAt: Array.from({ length: 40 }, (_, index) => index + 1),
+      }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.resumedAt).toHaveLength(20)
+    expect(timeline.resumedAt![0]).toBe(21)
+    expect(timeline.resumedAt!.at(-1)).toBe(40)
+  })
+})
+
+describe("missions deadline and totals", () => {
+  test("a slow model catalog falls back to unknown costs within the deadline", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const started = Date.now()
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: ledgerFor({
+          ses_coord: {
+            runs: [
+              run({
+                orders: [
+                  order({
+                    usage: { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+                    sessionModel: "openai/gpt-4o",
+                  }),
+                ],
+              }),
+            ],
+            indexedRuns: 1,
+            truncated: false,
+            unreadable: 0,
+          },
+        }),
+        rates: new Promise(() => {}),
+        deadlineMs: 120,
+      },
+      "ses_main",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(output.missions).toHaveLength(1)
+    const totals = output.missions[0]!.totals
+    expect(totals.costKnown).toBe(0)
+    expect(totals.costUnknown).toBe(1)
+    expect("cost" in totals).toBe(false)
+    expect("cost" in output.missions[0]!.runs[0]!.orders[0]!).toBe(false)
+  })
+
+  test("totals agree with orca_status for the same run and rates", async () => {
+    const { buildStatusOutput } = await import("../src/orca/status.ts")
+    const rates = new Map<string, ModelRates>([
+      ["openai/gpt-4o", { input: 2, output: 8, cacheRead: 1, cacheWrite: 1 }],
+    ])
+    const sample = run({
+      orders: [
+        order({
+          id: "W1",
+          usage: { input: 100, output: 20, reasoning: 0, cacheRead: 5, cacheWrite: 0 },
+          cost: 0.5,
+          sessionModel: "openai/gpt-4o",
+        }),
+        order({
+          id: "W2",
+          usage: { input: 200, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+          sessionModel: "openai/gpt-4o",
+        }),
+        order({ id: "W3" }),
+      ],
+    })
+    const status = buildStatusOutput(
+      "ses_coord",
+      { runs: [sample], indexedRuns: 1, truncated: false, unreadable: 0 },
+      false,
+      rates,
+    )
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [sample],
+      runsTruncated: false,
+      rates,
+    })
+    expect(timeline.totals.usageKnown).toBe(status.summary.usage.known)
+    expect(timeline.totals.usageUnknown).toBe(status.summary.usage.unknown)
+    expect(timeline.totals.usage).toEqual({
+      input: status.summary.usage.input,
+      output: status.summary.usage.output,
+      reasoning: status.summary.usage.reasoning,
+      cacheRead: status.summary.usage.cacheRead,
+      cacheWrite: status.summary.usage.cacheWrite,
+    })
+    expect(timeline.totals.costKnown).toBe(status.summary.cost.known)
+    expect(timeline.totals.costUnknown).toBe(status.summary.cost.unknown)
+    expect(timeline.totals.costEstimated).toBe(status.summary.cost.estimated)
+    expect(timeline.totals.cost).toBeCloseTo(status.summary.cost.total, 10)
+  })
+})
+
+describe("missions stale run verdict", () => {
+  test("resuming a verified order clears the run verdict until re-verified", async () => {
+    const { StorageLedger } = await import("../src/orca/ledger.ts")
+    const values = new Map<string, unknown>()
+    const storage = {
+      async get(key: string) {
+        return values.get(key)
+      },
+      async set(key: string, value: unknown) {
+        values.set(key, value)
+      },
+      async remove(key: string) {
+        values.delete(key)
+      },
+    }
+    const ledger = new StorageLedger(storage)
+    const created = await ledger.create({
+      rootSessionID: "ses_coord",
+      orders: [order({ stage: "queued" })],
+    })
+    await ledger.update(created.id, (record) => {
+      const target = record.orders[0]!
+      target.stage = "verified"
+      target.verify = {
+        verdict: "verified",
+        reasons: [],
+        checks: [],
+        attributed: [],
+        unattributed: [],
+        at: 10,
+      }
+      record.verdict = "verified"
+      record.verifiedAt = 10
+    })
+    const verified = await ledger.get(created.id)
+    expect(verified?.verdict).toBe("verified")
+    expect(verified?.verifiedAt).toBe(10)
+
+    await ledger.setStage(created.id, "W1", "running")
+    const resumed = await ledger.get(created.id)
+    expect(resumed?.orders[0]!.verify).toBeUndefined()
+    expect("verdict" in (resumed as object)).toBe(false)
+    expect("verifiedAt" in (resumed as object)).toBe(false)
+
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [resumed!],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect("verdict" in timeline.runs[0]!).toBe(false)
+    expect("verifiedAt" in timeline.runs[0]!).toBe(false)
+  })
+})

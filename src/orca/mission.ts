@@ -43,6 +43,8 @@ const MAX_EVIDENCE = 8
 const MAX_EVIDENCE_ITEM = 300
 const MAX_OPEN_DECISIONS_IN_REF = 5
 const MAX_OPTIONS_IN_REF = 5
+/** Most revival timestamps kept on a mission record. */
+const MAX_RESUMES = 20
 const COORDINATOR_AGENT_ID = "orca-coordinator"
 
 export type MissionState = "running" | "needs-decision" | "done" | "failed" | "stalled"
@@ -131,6 +133,8 @@ export interface MissionRecord {
   createdAt: number
   updatedAt: number
   revision: number
+  /** Times a stalled mission was revived, newest last. Additive, bounded. */
+  resumedAt?: number[]
 }
 
 export interface MissionRef {
@@ -399,6 +403,14 @@ function readMission(value: unknown): MissionRecord | undefined {
     createdAt: typeof value.createdAt === "number" ? value.createdAt : 0,
     updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : 0,
     revision: typeof value.revision === "number" ? value.revision : 0,
+    ...(Array.isArray(value.resumedAt)
+      ? {
+          resumedAt: value.resumedAt.filter(
+            (entry): entry is number =>
+              typeof entry === "number" && Number.isFinite(entry) && entry >= 0,
+          ).slice(-MAX_RESUMES),
+        }
+      : {}),
   }
 }
 
@@ -542,13 +554,15 @@ function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
  */
 export class MissionStore implements MissionLookup {
   private readonly storage: StorageLike
+  private readonly onChange?: (mission: MissionRecord) => void
   private shared: SharedStoreState
   private sharedResolved = false
   private sharedResolving?: Promise<void>
   private tokenClaimed = false
 
-  constructor(storage: StorageLike) {
+  constructor(storage: StorageLike, onChange?: (mission: MissionRecord) => void) {
     this.storage = storage
+    this.onChange = onChange
     // Provisional state: adopted by the process token on first use, so two
     // wrappers over one backing store converge on the same queues/generation.
     this.shared = createSharedState()
@@ -662,6 +676,27 @@ export class MissionStore implements MissionLookup {
     }
   }
 
+  /**
+   * Persist one mutated record and notify the process observer. The observer is
+   * presentation only: a throwing or slow callback must never fail the mutation,
+   * so it runs after the durable write and its errors are swallowed.
+   */
+  private async persistRecord(id: string, mission: MissionRecord): Promise<void> {
+    await this.storage.set(recordKey(id), mission)
+    this.remember(mission)
+    this.announce(mission)
+  }
+
+  /** Best-effort change notification for the read-model event stream. */
+  private announce(mission: MissionRecord): void {
+    if (!this.onChange) return
+    try {
+      this.onChange(mission)
+    } catch {
+      // A presentation observer must never fail a mission mutation.
+    }
+  }
+
   private rememberCoordinatorMiss(sessionID: string): void {
     if (this.shared.coordinatorMisses.has(sessionID)) return
     this.shared.coordinatorMisses.set(sessionID, true)
@@ -728,6 +763,7 @@ export class MissionStore implements MissionLookup {
       }
     })
     this.remember(mission)
+    this.announce(mission)
     return mission
   }
 
@@ -742,7 +778,10 @@ export class MissionStore implements MissionLookup {
    * caches both hits and misses, so repeated unknown-session idles stay
    * zero-read. It never writes.
    */
-  async findByCoordinator(sessionID: string): Promise<MissionRef | undefined> {
+  async findByCoordinator(
+    sessionID: string,
+    options?: { fresh?: boolean },
+  ): Promise<MissionRef | undefined> {
     await this.ensureShared()
     const cached = this.shared.coordinators.get(sessionID)
     if (cached !== undefined) {
@@ -751,7 +790,9 @@ export class MissionStore implements MissionLookup {
       // A stale in-memory binding is not a hit; drop it and try one keyed read.
       this.shared.coordinators.delete(sessionID)
     }
-    if (this.shared.coordinatorMisses.has(sessionID)) return undefined
+    // A caller that knows the map may simply be cold (`fresh`) must not accept
+    // a negative cache entry written before the mission existed.
+    if (!options?.fresh && this.shared.coordinatorMisses.has(sessionID)) return undefined
     let bound: unknown
     try {
       bound = await this.read<unknown>(coordinatorKey(sessionID))
@@ -766,13 +807,35 @@ export class MissionStore implements MissionLookup {
         return toRef(mission)
       }
     }
-    this.rememberCoordinatorMiss(sessionID)
+    if (!options?.fresh) this.rememberCoordinatorMiss(sessionID)
     return undefined
   }
 
   /** Cheap in-memory coordinator check for read-only consumers (summary). */
   isCoordinatorSession(sessionID: string): boolean {
     return this.shared.coordinators.has(sessionID)
+  }
+
+  /**
+   * The cheap part of a main-session listing: the persisted index plus the refs
+   * this process already knows. No mission body is opened and nothing is
+   * written, so a caller can bound its own body reads.
+   */
+  async listMainIndex(mainSessionID: string): Promise<{
+    ids: string[]
+    refs: MissionRef[]
+  }> {
+    await this.ensureShared()
+    let ids: string[] = []
+    try {
+      ids = readIDs(await this.read(mainKey(mainSessionID)))
+    } catch {
+      ids = []
+    }
+    const refs = [...this.shared.missions.values()].filter(
+      (ref) => ref.mainSessionID === mainSessionID,
+    )
+    return { ids, refs }
   }
 
   /**
@@ -882,8 +945,7 @@ export class MissionStore implements MissionLookup {
       mutate(mission)
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return mission
     })
   }
@@ -898,6 +960,7 @@ export class MissionStore implements MissionLookup {
     }
     if (mission.state === "stalled") {
       mission.state = "running"
+      mission.resumedAt = [...(mission.resumedAt ?? []), Date.now()].slice(-MAX_RESUMES)
       // A revival answers the stall: an undelivered notice must never arrive
       // after the coordinator is working again.
       const stalled = mission.notices.stalled
@@ -934,8 +997,7 @@ export class MissionStore implements MissionLookup {
           mission.state = "needs-decision"
           mission.updatedAt = Date.now()
           mission.revision += 1
-          await this.storage.set(recordKey(id), mission)
-          this.remember(mission)
+          await this.persistRecord(id, mission)
         }
         return { mission, decision: duplicate, created: false }
       }
@@ -956,8 +1018,7 @@ export class MissionStore implements MissionLookup {
       mission.state = "needs-decision"
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, decision, created: true }
     })
   }
@@ -991,8 +1052,7 @@ export class MissionStore implements MissionLookup {
       }
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, decision, deliver: true }
     })
   }
@@ -1038,8 +1098,7 @@ export class MissionStore implements MissionLookup {
         if (changed) {
           mission.updatedAt = Date.now()
           mission.revision += 1
-          await this.storage.set(recordKey(id), mission)
-          this.remember(mission)
+          await this.persistRecord(id, mission)
         }
         return { mission, decision, changed: false }
       }
@@ -1060,8 +1119,7 @@ export class MissionStore implements MissionLookup {
         : "running"
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, decision, changed: true }
     })
   }
@@ -1093,8 +1151,7 @@ export class MissionStore implements MissionLookup {
       }
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, decision, deliver: true }
     })
   }
@@ -1152,8 +1209,7 @@ export class MissionStore implements MissionLookup {
       }
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, created: true }
     })
   }
@@ -1169,8 +1225,7 @@ export class MissionStore implements MissionLookup {
       }
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, deliver: true }
     })
   }
@@ -1220,8 +1275,7 @@ export class MissionStore implements MissionLookup {
       mission.nudgeDelivery = undefined
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, notify: true }
     })
   }
@@ -1249,8 +1303,7 @@ export class MissionStore implements MissionLookup {
       }
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, deliver: true }
     })
   }
@@ -1298,8 +1351,7 @@ export class MissionStore implements MissionLookup {
         mission.nudgeDelivery = undefined
         mission.updatedAt = Date.now()
         mission.revision += 1
-        await this.storage.set(recordKey(id), mission)
-        this.remember(mission)
+        await this.persistRecord(id, mission)
         return { mission, action: "stalled" }
       }
 
@@ -1307,8 +1359,7 @@ export class MissionStore implements MissionLookup {
       mission.nudgeDelivery = "pending"
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, action: "nudge" }
     })
   }
@@ -1338,8 +1389,7 @@ export class MissionStore implements MissionLookup {
       mission.nudgeDelivery = "pending"
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return { mission, action: "nudge" }
     })
   }
@@ -1370,8 +1420,7 @@ export class MissionStore implements MissionLookup {
       if (!this.progress(mission)) return mission
       mission.updatedAt = Date.now()
       mission.revision += 1
-      await this.storage.set(recordKey(id), mission)
-      this.remember(mission)
+      await this.persistRecord(id, mission)
       return mission
     })
   }
@@ -1416,8 +1465,12 @@ export class MissionStore implements MissionLookup {
     const generation = this.shared.generation
     for (const id of [...this.shared.missions.keys()]) {
       try {
-        await this.update(id, (mission) => {
-          for (const decision of mission.decisions) {
+        // Shutdown must not rewrite and announce every mission: only a record
+        // that actually holds a claim owned by this generation needs a write.
+        const mission = await this.get(id)
+        if (!mission || !this.hasSendingClaim(mission, generation)) continue
+        await this.update(id, (next) => {
+          for (const decision of next.decisions) {
             if (decision.delivery === "sending" && decision.deliveryOwner === generation) {
               settleDelivery(decision, "pending")
             }
@@ -1429,14 +1482,14 @@ export class MissionStore implements MissionLookup {
             }
           }
           if (
-            mission.final !== undefined &&
-            mission.final.delivery === "sending" &&
-            mission.final.deliveryOwner === generation
+            next.final !== undefined &&
+            next.final.delivery === "sending" &&
+            next.final.deliveryOwner === generation
           ) {
-            settleDelivery(mission.final, "pending")
+            settleDelivery(next.final, "pending")
           }
           for (const kind of ["stalled", "failed"] as const) {
-            const notice = mission.notices[kind]
+            const notice = next.notices[kind]
             if (
               notice !== undefined &&
               notice.delivery === "sending" &&
@@ -1450,6 +1503,30 @@ export class MissionStore implements MissionLookup {
         // A storage failure during shutdown must not hang stop().
       }
     }
+  }
+
+  /** True when this generation owns an in-flight delivery on the record. */
+  private hasSendingClaim(mission: MissionRecord, generation: string): boolean {
+    const held = (fields: {
+      delivery?: string
+      deliveryOwner?: string
+    }): boolean =>
+      fields.delivery === "sending" && fields.deliveryOwner === generation
+    for (const decision of mission.decisions) {
+      if (held(decision)) return true
+      if (
+        decision.answerDelivery === "sending" &&
+        decision.answerDeliveryOwner === generation
+      ) {
+        return true
+      }
+    }
+    if (mission.final !== undefined && held(mission.final)) return true
+    for (const kind of ["stalled", "failed"] as const) {
+      const notice = mission.notices[kind]
+      if (notice !== undefined && held(notice)) return true
+    }
+    return false
   }
 
   /**

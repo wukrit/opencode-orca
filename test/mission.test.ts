@@ -2644,3 +2644,126 @@ describe("liveness not-found matching", () => {
     }
   })
 })
+
+describe("mission change observer", () => {
+  function memory(): { storage: any; values: Map<string, unknown> } {
+    const values = new Map<string, unknown>()
+    return {
+      values,
+      storage: {
+        async get(key: string) {
+          return values.get(key)
+        },
+        async set(key: string, value: unknown) {
+          values.set(key, value)
+        },
+        async remove(key: string) {
+          values.delete(key)
+        },
+      },
+    }
+  }
+
+  test("fires on create, decision, answer, final and resume", async () => {
+    const { storage } = memory()
+    const changes: string[] = []
+    const store = new MissionStore(storage, (mission) => {
+      changes.push(`${mission.id}:${mission.state}:${mission.revision}`)
+    })
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_coord",
+      goal: "goal",
+    })
+    const decision = await store.addDecision(mission.id, {
+      question: "Ship?",
+      options: ["yes", "no"],
+    })
+    await store.answerDecision(mission.id, decision!.decision.id, "yes")
+    await store.update(mission.id, (record) => {
+      record.state = "stalled"
+    })
+    await store.recordProgress(mission.id)
+    await store.escalateFinal(mission.id, { outcome: "verified", summary: "done" })
+
+    expect(changes.length).toBeGreaterThanOrEqual(5)
+    expect(changes[0]).toBe(`${mission.id}:running:0`)
+    expect(changes.at(-1)).toContain(":done:")
+  })
+
+  test("a throwing observer never fails the mutation", async () => {
+    const { storage } = memory()
+    const store = new MissionStore(storage, () => {
+      throw new Error("observer down")
+    })
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_coord",
+      goal: "goal",
+    })
+    expect(mission.id).toBeString()
+    expect((await store.get(mission.id))?.goal).toBe("goal")
+  })
+
+  test("a resume timestamp is persisted and read back", async () => {
+    const { storage } = memory()
+    const store = new MissionStore(storage)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_coord",
+      goal: "goal",
+    })
+    await store.update(mission.id, (record) => {
+      record.state = "stalled"
+    })
+    await store.recordProgress(mission.id)
+
+    const reopened = new MissionStore(storage)
+    const stored = await reopened.get(mission.id)
+    expect(stored?.state).toBe("running")
+    expect(stored?.resumedAt).toHaveLength(1)
+    expect(typeof stored?.resumedAt?.[0]).toBe("number")
+  })
+})
+
+describe("releaseSendingClaims", () => {
+  test("only rewrites and announces missions that hold a sending claim", async () => {
+    const values = new Map<string, unknown>()
+    const storage = {
+      async get(key: string) {
+        return values.get(key)
+      },
+      async set(key: string, value: unknown) {
+        values.set(key, value)
+      },
+      async remove(key: string) {
+        values.delete(key)
+      },
+    }
+    const changes: string[] = []
+    const store = new MissionStore(storage, (mission) => changes.push(mission.id))
+    const claimed = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_coord_a",
+      goal: "claimed",
+    })
+    const quiet = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_coord_b",
+      goal: "quiet",
+    })
+    const decision = await store.addDecision(claimed.id, {
+      question: "Ship?",
+      options: ["yes"],
+    })
+    await store.claimDecisionDelivery(claimed.id, decision!.decision.id)
+    changes.length = 0
+    const quietRevision = (await store.get(quiet.id))!.revision
+
+    await store.releaseSendingClaims()
+
+    expect(changes).toEqual([claimed.id])
+    expect((await store.get(claimed.id))!.decisions[0]!.delivery).toBe("pending")
+    expect((await store.get(quiet.id))!.revision).toBe(quietRevision)
+  })
+})

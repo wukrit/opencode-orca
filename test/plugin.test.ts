@@ -5,6 +5,7 @@ import {
   diagnosticEventSchema,
   diagnosticsExportSchema,
   doctorReportSchema,
+  missionsOutputSchema,
   runViewSchema,
 } from "../src/rpc.ts"
 import { DOCTOR_CHECK_NAMES } from "../src/orca/doctor.ts"
@@ -1348,6 +1349,199 @@ describe("changed event", () => {
       )
       const report = error.mock.calls.find((call) => String(call[0]).includes("changed"))
       expect(report).toBeDefined()
+      expect(String(report?.[1])).toContain("event bus down")
+    } finally {
+      error.mockRestore()
+      await cleanup()
+    }
+  })
+})
+
+describe("missions rpc and missionChanged event", () => {
+  test("missions returns only the main session's missions and their coordinator runs", async () => {
+    const harness = createHarness()
+    harness.setTree(async () => [], async () => [])
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const missions = new MissionStore(harness.ctx.storage)
+      const created = await missions.create({
+        mainSessionID: "ses_main",
+        coordinatorSessionID: "ses_root",
+        goal: "timeline mission",
+      })
+      registerRun(harness, makeRun({ id: "run_mission" }))
+      const legacy = makeRun({ id: "run_legacy" })
+      legacy.rootSessionID = "ses_main"
+      registerRun(harness, legacy)
+
+      const handlers = harness.rpcRegistrations[0]!.handlers
+      const output = await handlers.missions({ mainSessionID: "ses_main" }, {} as any)
+      assertSchema(missionsOutputSchema, output)
+      expect(output.missions.map((entry: any) => entry.id)).toEqual([created.id])
+      expect(output.missions[0].runs.map((entry: any) => entry.id)).toEqual(["run_mission"])
+
+      const coordinator = await handlers.missions({ mainSessionID: "ses_root" }, {} as any)
+      expect(coordinator).toEqual({ missions: [] })
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("creating a mission emits missionChanged for its main session", async () => {
+    const harness = createHarness()
+    harness.setTree(async () => [], async () => [])
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const delegate = harness.tools.get("orca_delegate")
+      const result = await delegate.execute(
+        { goal: "goal", brief: "brief" },
+        { agent: "orca", sessionID: "ses_main" },
+      )
+      const missionID = result.output.missionID
+      await waitFor(
+        () =>
+          harness.emissions.some(
+            (item) =>
+              item.event === "missionChanged" &&
+              item.payload.missionID === missionID,
+          ),
+        "missionChanged after create",
+      )
+      const event = harness.emissions.find(
+        (item) =>
+          item.event === "missionChanged" && item.payload.missionID === missionID,
+      )!
+      expect(Object.keys(event.payload).sort()).toEqual(["mainSessionID", "missionID"])
+      expect(event.payload.mainSessionID).toBe("ses_main")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("run changes under a mission coordinator emit missionChanged, legacy roots do not", async () => {
+    const harness = createHarness()
+    const missions = new MissionStore(harness.ctx.storage)
+    const mission = await missions.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_root",
+      goal: "mission",
+    })
+    const missionRun = makeRun({ id: "run_mission_change", stage: "running" })
+    missionRun.orders[0]!.childSessionID = "ses_child_mission"
+    registerRun(harness, missionRun)
+    const legacyRun = makeRun({ id: "run_legacy_change", stage: "running" })
+    legacyRun.rootSessionID = "ses_legacy"
+    legacyRun.orders[0]!.childSessionID = "ses_child_legacy"
+    registerRun(harness, legacyRun)
+
+    harness.ctx.session.get = async ({ sessionID }: { sessionID: string }) =>
+      sessionID.startsWith("ses_child_")
+        ? { id: sessionID, outcome: "succeeded", time: { busy: 1, idle: 2 } }
+        : { id: sessionID }
+    harness.ctx.session.context = async () => [
+      { type: "assistant", content: [{ type: "text", text: "finished\n\nstatus: done" }] },
+    ]
+
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      await waitFor(
+        () =>
+          harness.emissions.some(
+            (item) =>
+              item.event === "missionChanged" && item.payload.missionID === mission.id,
+          ),
+        "missionChanged for a coordinator-rooted run",
+      )
+      expect(
+        harness.emissions.some(
+          (item) =>
+            item.event === "missionChanged" &&
+            item.payload.mainSessionID === "ses_main" &&
+            item.payload.missionID !== mission.id,
+        ),
+      ).toBe(false)
+      expect(
+        harness.emissions.some(
+          (item) => item.event === "changed" && item.payload.runID === "run_legacy_change",
+        ),
+      ).toBe(true)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("a run change under a cold coordinator map still emits missionChanged", async () => {
+    const harness = createHarness()
+    harness.setTree(async () => [], async () => [])
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      // The plugin store did not create this mission in-process; its coordinator
+      // map is cold until the run change falls back to the keyed lookup.
+      const result = await dispatch(harness)
+      expect(result.output.runID).toBeString()
+      const missions = new MissionStore(harness.ctx.storage)
+      const listed = await missions.listByMain("ses_main")
+      expect(listed).toHaveLength(1)
+      await waitFor(
+        () =>
+          harness.emissions.some(
+            (item) =>
+              item.event === "missionChanged" &&
+              item.payload.mainSessionID === "ses_main" &&
+              item.payload.missionID === listed[0]!.id,
+          ),
+        "missionChanged from a cold coordinator map",
+      )
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("the missions handler tags its diagnostics with the method", async () => {
+    const harness = createHarness()
+    const { cleanup, handlers } = await setupWithDiagnostics(harness, { enabled: true })
+    try {
+      await handlers.missions({ mainSessionID: "ses_main" }, {} as any)
+      const exported = await handlers.diagnosticsExport({})
+      const request = exported.events.find(
+        (event: any) => event.event === "rpc.request" && event.data?.method === "missions",
+      )
+      expect(request).toBeDefined()
+      expect(request?.outcome).toBe("ok")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("a rejected missionChanged emit is reported and never fails the mutation", async () => {
+    const harness = createHarness()
+    harness.setTree(async () => [], async () => [])
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    const error = spyOn(console, "error").mockImplementation(() => {})
+    try {
+      harness.setEmit(async (event: string) => {
+        if (event === "missionChanged") throw new Error("event bus down")
+      })
+      const delegate = harness.tools.get("orca_delegate")
+      const result = await delegate.execute(
+        { goal: "goal", brief: "brief" },
+        { agent: "orca", sessionID: "ses_main" },
+      )
+      const missionID = result.output.missionID
+      expect(missionID).toBeString()
+      await waitFor(
+        () =>
+          error.mock.calls.some((call) => String(call[0]).includes("missionChanged")),
+        "missionChanged emit failure to be reported",
+      )
+      const report = error.mock.calls.find((call) =>
+        String(call[0]).includes("missionChanged"),
+      )
       expect(String(report?.[1])).toContain("event bus down")
     } finally {
       error.mockRestore()

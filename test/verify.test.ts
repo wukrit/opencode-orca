@@ -355,6 +355,8 @@ describe("orca_verify evidence", () => {
     expect(harness.run!.orders[0]!.verify?.checks.map((check) => check.name)).toEqual([
       "bun test",
     ])
+    expect(harness.run!.verdict).toBe("verified")
+    expect(typeof harness.run!.verifiedAt).toBe("number")
     expect(harness.calls.setStage).toBe(0)
   })
 
@@ -375,6 +377,8 @@ describe("orca_verify evidence", () => {
     expect(output.checks[0]).toMatchObject({ name: "bun test", passed: false, outputTail: "boom" })
     expect(harness.run!.orders[0]!.stage).toBe("failed")
     expect(harness.run!.orders[0]!.verify?.verdict).toBe("failed")
+    expect(harness.run!.verdict).toBe("failed")
+    expect(typeof harness.run!.verifiedAt).toBe("number")
   })
 
   test("reports a changed path no order declared as unattributed", async () => {

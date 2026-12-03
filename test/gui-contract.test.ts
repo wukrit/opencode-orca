@@ -1,0 +1,115 @@
+import { describe, expect, test } from "bun:test"
+import * as contract from "../src/gui/contract.ts"
+import type {
+  MissionTimeline,
+  MissionsOutput,
+  TimelineDecision,
+  TimelineNotice,
+  TimelineOrder,
+  TimelineRun,
+  TimelineTotals,
+  TimelineUsage,
+} from "../src/gui/contract.ts"
+import type {
+  MissionTimeline as BackendMissionTimeline,
+  MissionsOutput as BackendMissionsOutput,
+  TimelineOrder as BackendTimelineOrder,
+  TimelineRun as BackendTimelineRun,
+} from "../src/orca/timeline.ts"
+import { Orca, missionsOutputSchema } from "../src/rpc.ts"
+
+type Equal<Left, Right> =
+  (<Value>() => Value extends Left ? 1 : 2) extends <Value>() => Value extends Right ? 1 : 2
+    ? true
+    : false
+
+type Assert<Value extends true> = Value
+type Properties<Schema> = Schema extends { properties: infer Value } ? Value : never
+type Keys<Schema> = keyof Properties<Schema>
+type EnumValues<Schema> = Schema extends { enum: readonly (infer Value)[] } ? Value : never
+
+type MissionSchema = typeof missionsOutputSchema["properties"]["missions"]["items"]
+type TotalsSchema = MissionSchema["properties"]["totals"]
+type UsageSchema = TotalsSchema["properties"]["usage"]
+type DecisionSchema = MissionSchema["properties"]["decisions"]["items"]
+type NoticeSchema = MissionSchema["properties"]["notices"]["items"]
+type FinalSchema = MissionSchema["properties"]["final"]
+type OrderSchema = MissionSchema["properties"]["runs"]["items"]["properties"]["orders"]["items"]
+type RunSchema = MissionSchema["properties"]["runs"]["items"]
+
+/** The contract is the backend's type, not a hand-copied approximation. */
+type _MissionsOutputMatchesBackend = Assert<Equal<MissionsOutput, BackendMissionsOutput>>
+type _MissionTimelineMatchesBackend = Assert<Equal<MissionTimeline, BackendMissionTimeline>>
+type _OrderMatchesBackend = Assert<Equal<TimelineOrder, BackendTimelineOrder>>
+type _RunMatchesBackend = Assert<Equal<TimelineRun, BackendTimelineRun>>
+
+/** Every type field has a schema field and every schema field has a type field. */
+type _OutputFields = Assert<Equal<Exclude<keyof MissionsOutput, Keys<typeof missionsOutputSchema>>, never>>
+type _OutputSchemaFields = Assert<Equal<Exclude<Keys<typeof missionsOutputSchema>, keyof MissionsOutput>, never>>
+type _MissionFields = Assert<Equal<Exclude<keyof MissionTimeline, Keys<MissionSchema>>, never>>
+type _MissionSchemaFields = Assert<Equal<Exclude<Keys<MissionSchema>, keyof MissionTimeline>, never>>
+type _OrderFields = Assert<Equal<Exclude<keyof TimelineOrder, Keys<OrderSchema>>, never>>
+type _OrderSchemaFields = Assert<Equal<Exclude<Keys<OrderSchema>, keyof TimelineOrder>, never>>
+type _RunFields = Assert<Equal<Exclude<keyof TimelineRun, Keys<RunSchema>>, never>>
+type _RunSchemaFields = Assert<Equal<Exclude<Keys<RunSchema>, keyof TimelineRun>, never>>
+type _TotalsFields = Assert<Equal<Exclude<keyof TimelineTotals, Keys<TotalsSchema>>, never>>
+type _TotalsSchemaFields = Assert<Equal<Exclude<Keys<TotalsSchema>, keyof TimelineTotals>, never>>
+type _UsageFields = Assert<Equal<Exclude<keyof TimelineUsage, Keys<UsageSchema>>, never>>
+type _UsageSchemaFields = Assert<Equal<Exclude<Keys<UsageSchema>, keyof TimelineUsage>, never>>
+type _DecisionFields = Assert<Equal<Exclude<keyof TimelineDecision, Keys<DecisionSchema>>, never>>
+type _DecisionSchemaFields = Assert<Equal<Exclude<Keys<DecisionSchema>, keyof TimelineDecision>, never>>
+type _NoticeFields = Assert<Equal<Exclude<keyof TimelineNotice, Keys<NoticeSchema>>, never>>
+type _NoticeSchemaFields = Assert<Equal<Exclude<Keys<NoticeSchema>, keyof TimelineNotice>, never>>
+
+/** Enum values stay in lockstep with the published schema. */
+type _MissionState = Assert<Equal<MissionTimeline["state"], EnumValues<MissionSchema["properties"]["state"]>>>
+type _OrderStage = Assert<Equal<TimelineOrder["stage"], EnumValues<OrderSchema["properties"]["stage"]>>>
+type _RunVerdict = Assert<
+  Equal<NonNullable<TimelineRun["verdict"]>, EnumValues<RunSchema["properties"]["verdict"]>>
+>
+type _DecisionStatus = Assert<
+  Equal<TimelineDecision["status"], EnumValues<DecisionSchema["properties"]["status"]>>
+>
+type _NoticeKind = Assert<Equal<TimelineNotice["kind"], EnumValues<NoticeSchema["properties"]["kind"]>>>
+type _FinalOutcome = Assert<
+  Equal<NonNullable<MissionTimeline["final"]>["outcome"], EnumValues<FinalSchema["properties"]["outcome"]>>
+>
+type _CostSource = Assert<
+  Equal<NonNullable<TimelineOrder["costSource"]>, EnumValues<OrderSchema["properties"]["costSource"]>>
+>
+
+/** The RPC still exposes the method and both change events the panel follows. */
+type _MissionsMethod = Assert<Equal<Extract<"missions", keyof typeof Orca["methods"]>, "missions">>
+type _MissionEvents = Assert<
+  Equal<
+    Extract<"missionChanged" | "changed", keyof typeof Orca["events"]>,
+    "missionChanged" | "changed"
+  >
+>
+
+describe("GUI mission contract", () => {
+  test("is a type-only re-export, so the window imports no backend module", () => {
+    expect(Object.keys(contract)).toEqual([])
+  })
+
+  test("exposes the missions method and change events the panel subscribes to", () => {
+    expect(Orca.id).toBe("orca")
+    expect(Orca.methods.missions.output).toBe(missionsOutputSchema)
+    expect(Object.keys(Orca.events).sort()).toEqual(["changed", "missionChanged"])
+    expect(Orca.events.missionChanged.schema.required).toEqual(["mainSessionID", "missionID"])
+    expect(Orca.events.changed.schema.required).toEqual([
+      "rootSessionID",
+      "runID",
+      "revision",
+    ])
+  })
+
+  test("the missions input only names the main session", () => {
+    expect(Orca.methods.missions.input).toEqual({
+      type: "object",
+      properties: { mainSessionID: { type: "string" } },
+      required: ["mainSessionID"],
+      additionalProperties: false,
+    })
+  })
+})

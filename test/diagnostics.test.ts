@@ -172,6 +172,26 @@ describe("levels", () => {
   })
 })
 
+describe("rpc method allowlist", () => {
+  test("records both the state and missions method tags on request and error", () => {
+    const ctx = context()
+    configureDiagnostics(ctx, { enabled: true })
+
+    for (const method of ["state", "missions"] as const) {
+      expect(emitDiagnostic(ctx, { event: "rpc.request", data: { method } })?.data).toEqual({
+        method,
+      })
+      expect(emitDiagnostic(ctx, { event: "rpc.error", data: { method } })?.data).toEqual({
+        method,
+      })
+    }
+
+    // Unknown methods are still dropped rather than stored as free-form text.
+    expect(emitRaw(ctx, { event: "rpc.request", data: { method: "shell" } })?.data).toBeUndefined()
+    expect(emitRaw(ctx, { event: "rpc.error", data: { method: "shell" } })?.data).toBeUndefined()
+  })
+})
+
 describe("ring buffer", () => {
   test("drops the oldest event and counts it", () => {
     const ctx = context()

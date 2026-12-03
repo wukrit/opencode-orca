@@ -8,13 +8,16 @@ import type { DiagnosticsExportFilter } from "./orca/diagnostics.ts"
 import { runDoctor } from "./orca/doctor.ts"
 import { StorageLedger } from "./orca/ledger.ts"
 import { MissionStore, registerMissions } from "./orca/mission.ts"
+import type { MissionRecord } from "./orca/mission.ts"
 import { registerDispatch } from "./orca/dispatch.ts"
 import { registerStatus } from "./orca/status.ts"
 import { registerVerify } from "./orca/verify.ts"
 import { displayTreeFingerprint, needsCurrentFingerprint } from "./orca/verify.ts"
 import { syncRunSummary, warmRunContext } from "./orca/summary.ts"
 import { trackSessions } from "./orca/track.ts"
-import { hydrateMissingUsage } from "./orca/usage.ts"
+import { hydrateMissingUsage, usageFromSession } from "./orca/usage.ts"
+import { loadRates } from "./orca/pricing.ts"
+import { readMissionsTimeline, TIMELINE_BUDGET_MS } from "./orca/timeline.ts"
 import type { OrcaOptions, Run, StorageLike } from "./orca/types.ts"
 import { toView } from "./orca/types.ts"
 
@@ -27,6 +30,7 @@ export default Plugin.define({
     const options = (ctx.options ?? {}) as OrcaOptions
     const orca = ctx as OrcaContext
     let changed: ((run: Run) => void) | undefined
+    let missionChanged: ((mission: MissionRecord) => void) | undefined
     let missionRuntime: { stop: () => Promise<void> } | undefined
     let phase: SetupPhase = "agents"
     let registeredAgents = 0
@@ -45,7 +49,9 @@ export default Plugin.define({
       const store = new StorageLedger(ctx.storage as unknown as StorageLike, (run) => {
         changed?.(run)
       })
-      const missions = new MissionStore(ctx.storage as unknown as StorageLike)
+      const missions = new MissionStore(ctx.storage as unknown as StorageLike, (mission) => {
+        missionChanged?.(mission)
+      })
 
       registeredAgents = await registerAgents(orca, options, registrations)
 
@@ -117,9 +123,79 @@ export default Plugin.define({
           // disabled shape; diagnostics stay a passive reader here.
           return exportDiagnostics(orca, (input ?? {}) as DiagnosticsExportFilter)
         },
+        missions: async (input) => {
+          // Trust model: like `state({rootSessionID})`, `mainSessionID` is
+          // caller-supplied over the local host RPC and is not an authorization
+          // boundary. This method only returns less-sensitive bounded
+          // projections (no prompts, briefs, answers, evidence or check output).
+          const requestStartedAt = Date.now()
+          const deadlineAt = requestStartedAt + TIMELINE_BUDGET_MS
+          const { mainSessionID } = input as { mainSessionID: string }
+          try {
+            // Start the catalog read, but let the timeline clock own the whole
+            // call: if rates do not arrive in time, costs stay unknown.
+            const output = await readMissionsTimeline(
+              {
+                missions,
+                ledger: store,
+                rates: loadRates(orca),
+                deadlineAt,
+                // The desktop timeline shows provenance for the human-facing
+                // sessions. Only an actually stored model is reported; an absent
+                // or slow read leaves the field out and the UI shows unknown.
+                readModel: async (sessionID: string) => {
+                  const session = await orca.session.get({ sessionID })
+                  return usageFromSession(session).model
+                },
+              },
+              mainSessionID,
+            )
+            emitDiagnostic(orca, {
+              event: "rpc.request",
+              rootSessionID: mainSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "ok",
+              data: { method: "missions" },
+            })
+            return output
+          } catch (error) {
+            emitDiagnostic(orca, {
+              event: "rpc.error",
+              rootSessionID: mainSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "error",
+              errorKind: "unknown",
+              errorCode: "missions_failed",
+              data: { method: "missions" },
+            })
+            console.error("[orca] failed to read mission timelines", error)
+            throw error
+          }
+        },
         doctor: async () => runDoctor(orca),
       })
       registrations.push(rpc)
+
+      const emitMissionChanged = (mainSessionID: string, missionID: string): void => {
+        const emitStartedAt = Date.now()
+        void rpc.events
+          .emit("missionChanged", { mainSessionID, missionID })
+          .catch((error) => {
+            emitDiagnostic(orca, {
+              event: "rpc.error",
+              rootSessionID: mainSessionID,
+              durationMs: Date.now() - emitStartedAt,
+              outcome: "error",
+              errorKind: "unavailable",
+              errorCode: "mission_changed_emit_failed",
+            })
+            console.error("[orca] failed to emit missionChanged event", error)
+          })
+      }
+
+      missionChanged = (mission) => {
+        emitMissionChanged(mission.mainSessionID, mission.id)
+      }
 
       changed = (run) => {
         const emitStartedAt = Date.now()
@@ -144,6 +220,26 @@ export default Plugin.define({
             })
             console.error("[orca] failed to emit changed event", error)
           })
+        // A panel mounted on the main session cannot match the coordinator
+        // root carried by `changed`. Resolve the owning mission and notify that
+        // main session; legacy/non-mission roots resolve to nothing and emit
+        // nothing. The lookup is best-effort and never fails the mutation.
+        void (async () => {
+          try {
+            // The in-memory coordinator map is primed by create and startup
+            // reconciliation, but reconciliation is deferred rather than
+            // awaited. A map miss may simply be a cold map, so fall back to the
+            // store's keyed lookup (bypassing its negative cache) before
+            // deciding this is not a mission root. Legacy roots resolve to
+            // nothing and emit nothing. Best-effort: never fails the mutation.
+            const ref = await missions.findByCoordinator(run.rootSessionID, {
+              fresh: !missions.isCoordinatorSession(run.rootSessionID),
+            })
+            if (ref) emitMissionChanged(ref.mainSessionID, ref.id)
+          } catch {
+            // A failed lookup must not turn a committed ledger write into an error.
+          }
+        })()
       }
 
       phase = "tracking"
