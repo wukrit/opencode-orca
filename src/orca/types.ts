@@ -167,6 +167,13 @@ export interface Run {
   verdict?: Verdict
   /** When the run-level `verdict` was recorded. Absent when never verified. */
   verifiedAt?: number
+  /**
+   * True when this run was started by the read-only `orca_fanout` tool rather
+   * than `orca_dispatch`. Additive and optional: old records parse as a normal
+   * write run. A fan-out run has no declared files or acceptance checks, so it is
+   * never verification evidence for a mission's verified final.
+   */
+  fanout?: boolean
 }
 
 export interface OrderView {
@@ -303,6 +310,12 @@ export interface OrcaOptions {
    * false; native children auto-report idles, so this is host-testing only.
    */
   coordinatorParent?: boolean
+  /**
+   * Default maximum wait for `orca_fanout({ collect })` while unfinished
+   * children report. Clamped to the tool's hard maximum; default 0 reads the
+   * ledger without waiting.
+   */
+  fanoutWaitMs?: number
   /** Opt-in, redacted, bounded diagnostics. Disabled by default. */
   diagnostics?: DiagnosticsOptions
 }
@@ -311,6 +324,8 @@ export interface CreateRunInput {
   rootSessionID: string
   orders: Order[]
   baseline?: Baseline
+  /** Mark a read-only fan-out run. See `Run.fanout`. */
+  fanout?: boolean
 }
 
 /** The subset of ctx.storage the ledger needs; keeps the ledger unit-testable. */

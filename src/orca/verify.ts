@@ -40,11 +40,9 @@ const TAIL_CHARS = 1_000
 const MODEL_SUCCESS_TAIL_CHARS = 240
 
 const VERIFY_DESCRIPTION = [
-  "Check a Orca run against its baseline and acceptance checks.",
-  "Captures the working tree, subtracts the run baseline, attributes changed paths to orders",
-  "by their declared files, and runs the acceptance commands. Returns verified, unverified,",
-  "or failed with reasons. Never call an order done without this.",
-  "Pass the runID returned by orca_dispatch; omit it only when exactly one run is active.",
+  "Check a Orca run against its baseline and acceptance checks; returns verified, unverified,",
+  "or failed with reasons. Never call an order done without it.",
+  "Pass the runID from orca_dispatch; omit it only when exactly one run is active.",
 ].join(" ")
 
 const verdictSchema = {
@@ -1184,6 +1182,28 @@ export async function registerVerify(
           rootSessionID,
           data: { orders: run.orders.length },
         })
+
+        // A fan-out run is read-only by construction: its orders declare no
+        // files and carry no acceptance checks, so there is nothing to verify.
+        // Return the verdict without persisting it: the run may still be
+        // running, and a fan-out ledger is never verification evidence.
+        if (run.fanout === true) {
+          const reason =
+            "fan-out runs are read-only and carry no acceptance checks; nothing to verify"
+          const output: VerifyOutput = {
+            runID: run.id,
+            verdict: "unverified",
+            orders: run.orders.map((order) => ({
+              id: order.id,
+              verdict: "unverified",
+              reasons: [reason],
+            })),
+            unattributed: [],
+            checks: [],
+          }
+          emitVerdict(output)
+          return { output }
+        }
 
         // Do not run checks while children are still writing.
         const openOrders = run.orders.filter((order) => isOpenStage(order.stage))

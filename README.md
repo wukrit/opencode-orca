@@ -32,9 +32,11 @@ report.
   parent.
 - **Inspection.** The desktop **Orca Run** panel shows one mission as a three-rail
   timeline. `orca_status` gives a compact read of the missions and runs the current session
-  may see in Code Mode. The `orca.state` RPC remains available for desktop tooling.
+  may see in Code Mode, and `orca_fanout` starts and collects read-only research/review
+  waves from a coordinator script. The `orca.state` RPC remains available for desktop
+  tooling.
 
-There are seven Orca tools:
+There are eight Orca tools:
 
 - `orca_delegate` — main only; creates the coordinator session for one mission and returns
   `{ missionID, coordinatorSessionID }` immediately.
@@ -53,11 +55,63 @@ There are seven Orca tools:
 - `orca_status` — Code Mode read; discovered with `search('orca_status')`, then called as
   `tools.orca.status({})` with no input. The main session sees its missions and legacy runs;
   the coordinator sees its own runs. It never starts, resumes, or steers a worker.
+- `orca_fanout` — coordinator-only, read-only Code Mode; start a bounded researcher/reviewer
+  wave with `tools.orca.fanout({ orders })`, then read its reports with
+  `tools.orca.fanout({ collect: runID, waitMs? })`. It never accepts files, acceptance checks,
+  a model override or a writable agent. See [Fan-out](#fan-out).
+
+## Fan-out
+
+`orca_fanout` lets one coordinator Code Mode script start several read-only workers and
+collect their reports. It is the batched-read companion to `orca_dispatch`, not a
+replacement: anything that writes, declares files, runs acceptance checks or needs a model
+override stays on `orca_dispatch`.
+
+```js
+const wave = await tools.orca.fanout({
+  orders: [
+    { goal: "Review the auth diff", agent: "orca-reviewer", prompt: "..." },
+    { goal: "Research the SDK wait API", agent: "orca-researcher", prompt: "..." },
+  ],
+})
+const reports = await tools.orca.fanout({ collect: wave.runID, waitMs: 30000 })
+```
+
+- **Authority.** Only a coordinator bound to a live (non-terminal) mission may call it. The
+  main session, workers, unbound coordinators and coordinators of finished missions are
+  rejected; lookup failures fail closed. The run root is always the calling coordinator.
+  `collect` re-resolves the caller after any wait and re-checks the live binding, run
+  ownership and the fan-out marker before returning reports. Read-only trust is re-read
+  immediately before each spawn.
+- **Input.** 1 to `min(maxOrders, 16)` orders of `{ goal, agent, prompt, id? }`. `agent`
+  must be in the plugin-trusted read-only set (`orca-reviewer`, `orca-researcher` by
+  default). `files`, `acceptance`, `model` and any other extra field are rejected, not
+  ignored; so are top-level `agent`/`sessionID` identity fields. An empty trust set rejects
+  every order. `collect` accepts only a safe ledger run id of the form `run_<token>`.
+- **Reports.** The start call returns the run id and per-order child ids immediately: a
+  native subagent is background work, so the call does not wait for completion. `collect`
+  reads the tracked orders and optionally waits up to `waitMs` (default 0, hard maximum
+  120 s; `fanoutWaitMs` sets the default). Every report carries `{ id, agent,
+  childSessionID, status, summary, timedOut }`. The summary comes from the durable tracked
+  report note, and the status prefers the child's reported footer token
+  (`done`/`blocked`/`needs-decision`/…) over its stage. Summaries are capped at 1200
+  characters, statuses and child session ids are clipped, and the whole result is capped at
+  30,000 JSON characters; `truncated` marks a partial view. `waitMs` bounds only the polling
+  wait for unfinished children: the initial and post-wait ledger reads each get their own
+  fixed 1 s budget, and every read is also raced against the abort signal. Total collect time
+  is therefore at most `waitMs` plus two read budgets (about 2 s), so a tiny `waitMs` cannot
+  turn a healthy store into a read timeout, and a hung store cannot hold the call open.
+  Children that miss the deadline stay normally tracked and report through the usual channel.
+- **Not verification evidence.** A fan-out run has no declared files or acceptance checks,
+  so it is never proof for a mission's `verified` final and never blocks one. A verified
+  final still needs at least one non-fan-out run rooted at the coordinator with every order
+  verified. `orca_verify` always reports a fan-out run as unverified and never runs checks
+  for it.
 
 ## Status
 
 The current release candidate has the three-layer mission flow implemented and unit-tested:
-the seven tools above, the hidden coordinator agent, coordinator-bound dispatch and verify,
+the eight tools above, the hidden coordinator agent, coordinator-bound dispatch and verify,
 escalation, resume and answer, stall nudging, and mission-aware status. The existing ledger,
 diagnostics, doctor, and read-only trust machinery are retained.
 
@@ -206,9 +260,11 @@ one `[orca-diag]` JSON line:
 
 `maxEvents` defaults to 1000 and clamps to the hard cap of 5000. The other implemented
 options are `maxOrders` (default 8), `defaultChecks`, `defaultAgent` (default
-`orca-general`), and `reviewerAgent` (default `orca-reviewer`). A dispatch with more orders
-than `maxOrders` is rejected, so a larger ready set is sent in further batches at that
-limit; Orca never raises or bypasses the option itself.
+`orca-general`), `reviewerAgent` (default `orca-reviewer`), and `fanoutWaitMs` (default 0,
+clamped to 120000 for `orca_fanout` collect). A dispatch with more orders than `maxOrders`
+is rejected, so a larger ready set is sent in further batches at that limit; `orca_fanout`
+uses the same option plus a hard ceiling of 16. Orca never raises or bypasses the option
+itself.
 
 Orca registers a custom `defaultAgent`/`reviewerAgent` alias only when that id does not
 already exist. A custom `reviewerAgent` counts as read-only only when Orca created the
@@ -276,7 +332,8 @@ mission finishes, the main session reports the outcome and summary without ids.
 To ask about progress, use the main session; only then does it read `orca_status` through
 Code Mode with `search('orca_status')`, then `tools.orca.status({})` with no input. Do not
 invent a namespace, syntax, or filter. Start or steer workers from the coordinator only;
-Code Mode never does either and never runs arbitrary scripts.
+Code Mode never does either for writing work, never runs arbitrary scripts, and its
+`orca_fanout` path is read-only.
 
 Mission and run ids are internal tokens.
 
@@ -428,7 +485,7 @@ token `code`:
 - `agents` — `orca`, `orca-coordinator`, and the four roster ids registered
 - `tools` — `orca_delegate`, `orca_resume`, `orca_escalate`, and `orca_answer` present
   direct-only; `orca_dispatch` and `orca_verify` present direct-only; and the read-only
-  `orca_status` present with Code Mode enabled
+  `orca_status` and `orca_fanout` present with Code Mode enabled (exactly those two)
 - `skill` — the `orca` skill registered and readable
 - `vcs` — a provider and readable tree-fingerprint evidence
 - `worktree` — a coherent location, and a linked worktree listed in the project inventory
@@ -571,7 +628,9 @@ GitHub CI run and not a complete release sign-off.
 - [x] Guardrails prove `orca_dispatch` and `orca_verify` are registered `codemode: false`
       and coordinator-bound, the main agent cannot launch subagents, and the roster stays
       read-only restricted.
-- [x] `orca_status` is the one read-only Code Mode tool; it never starts or steers a worker.
+- [x] `orca_status` and `orca_fanout` are the only read-only Code Mode tools. Status never
+      starts or steers a worker; fanout starts only trusted read-only workers and has no
+      write or verification path.
 - [x] Policy tests cover direct small work, delegated multi-part missions, and plan-only
       requests that use neither.
 - [x] `doctor` reports healthy on an isolated no-provider host, including storage, agents,
@@ -654,6 +713,7 @@ src/orca/verify.ts       orca_verify: baselines, checks, attribution, fingerprin
 src/orca/diagnostics.ts  opt-in bounded redacted events + export
 src/orca/doctor.ts       no-model health checks
 src/orca/status.ts       read-only orca_status Code Mode tool
+src/orca/fanout.ts       read-only orca_fanout Code Mode tool
 src/orca/track.ts        subagent report correlation
 src/orca/summary.ts      bounded per-root instructions.entry context
 skill/SKILL.md           the doctrine

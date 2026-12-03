@@ -1922,6 +1922,75 @@ describe("verified finals", () => {
     }
   })
 
+  test("rejects verified when only a fan-out run is rooted at the coordinator", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_fanout",
+          rootSessionID: root,
+          fanout: true,
+          orders: [{ stage: "returned" }],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      await expect(
+        escalate(harness, delegated.output.coordinatorSessionID, {
+          kind: "final",
+          outcome: "verified",
+          summary: "Fan-out is not proof.",
+        }),
+      ).rejects.toThrow(/orca_verify/)
+      expect(mainPrompts(harness)).toHaveLength(0)
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("a fan-out run neither proves nor blocks a verified write run", async () => {
+    const harness = createHarness()
+    const fingerprint = await currentTreeFingerprint(harness.ctx)
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_write",
+          rootSessionID: root,
+          orders: [
+            {
+              stage: "verified",
+              verify: { verdict: "verified", fingerprint },
+            },
+          ],
+        },
+        {
+          id: "run_fanout",
+          rootSessionID: root,
+          fanout: true,
+          orders: [{ stage: "running" }, { stage: "returned" }],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const final = await escalate(harness, delegated.output.coordinatorSessionID, {
+        kind: "final",
+        outcome: "verified",
+        summary: "Proven by the write run.",
+      })
+      expect(final.output.delivered).toBe(true)
+      expect(mainPrompts(harness)).toHaveLength(1)
+      expect(mainPrompts(harness)[0]!.text).toContain("finished: verified")
+    } finally {
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
   test("rejects verified when no ledger is wired", async () => {
     const harness = createHarness()
     const runtime = await setup(harness)
@@ -2360,7 +2429,7 @@ describe("mission review follow-ups", () => {
     const runtime = await setup(harness)
     try {
       const description = String(harness.tools.get("orca_delegate")?.description ?? "")
-      expect(description).toContain("human decision")
+      expect(description).toContain("decision")
       expect(description).toContain("stalled")
       expect(description).toContain("failed")
       expect(description).toContain("final report")

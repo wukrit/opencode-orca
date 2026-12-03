@@ -77,9 +77,9 @@ const REQUIRED_AGENTS = [
 
 /**
  * The tool registry Orca commits to. Dispatch, verify, delegate, escalate,
- * answer and resume are direct-only because they have side effects; status is
- * the one read-only Code Mode tool. Any other enabled tool is a regression the
- * guardrails catch against the real registrations.
+ * answer and resume are direct-only because they have side effects; status and
+ * fanout are the only two read-only Code Mode tools. Any other enabled tool is a
+ * regression the guardrails catch against the real registrations.
  */
 const REQUIRED_TOOLS = [
   { name: "orca_dispatch", codemode: false },
@@ -89,6 +89,7 @@ const REQUIRED_TOOLS = [
   { name: "orca_answer", codemode: false },
   { name: "orca_resume", codemode: false },
   { name: "orca_status", codemode: true },
+  { name: "orca_fanout", codemode: true },
 ] as const
 
 type RequiredTool = (typeof REQUIRED_TOOLS)[number]
@@ -283,9 +284,9 @@ async function checkAgents(ctx: OrcaContext): Promise<DoctorCheckCode | undefine
 }
 
 /**
- * Every committed tool must be present with its exact Code Mode posture: dispatch and
- * verify direct-only, status enabled as the read-only batched-read surface. A missing
- * tool and a wrong posture are distinct codes so the report never hides which broke.
+ * Every committed tool must be present with its exact Code Mode posture: control tools
+ * direct-only, with status and fanout enabled as the two read-only Code Mode surfaces. A
+ * missing tool and a wrong posture are distinct codes so the report never hides which broke.
  */
 async function checkTools(ctx: OrcaContext): Promise<DoctorCheckCode | undefined> {
   const tool = (ctx as { tool?: any }).tool

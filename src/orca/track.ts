@@ -167,6 +167,19 @@ function hasNeedsInputStatus(text: string): boolean {
 }
 
 /**
+ * The footer status a stored child report carries, or undefined when the note
+ * has no recognized `status:` line. `Order.note` keeps the last 500 characters
+ * of the child body, so the footer is normally present; readers such as
+ * `orca_fanout` use this without changing what the tracker writes.
+ */
+export function reportStatusFromNote(note: string | undefined): ReportStatus | undefined {
+  const status = finalStatus(note ?? "")
+  return status !== undefined && REPORT_STATUSES.has(status)
+    ? (status as ReportStatus)
+    : undefined
+}
+
+/**
  * The report status token for diagnostics. A report with no recognizable token
  * is `done` when it returned and `unknown` otherwise; no text leaves this layer.
  */

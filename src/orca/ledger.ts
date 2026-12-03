@@ -219,6 +219,7 @@ export class StorageLedger implements PanelLedgerStore {
         })),
         decisions: [],
         notified: {},
+        ...(input.fanout === true ? { fanout: true } : {}),
       }
 
       const previousIndex = await this.readIndex(run.rootSessionID)
@@ -1122,6 +1123,9 @@ function normalizeRun(run: Run): Run {
   if (typeof run.verifiedAt !== "number" || !Number.isFinite(run.verifiedAt)) {
     delete run.verifiedAt
   }
+  // Additive fan-out marker: anything other than an explicit `true` is a
+  // normal write run, so old records and malformed values stay write runs.
+  if (run.fanout !== true) delete run.fanout
   for (const order of run.orders) {
     if (!Array.isArray(order.files)) order.files = []
     if (!Array.isArray(order.acceptance)) order.acceptance = []

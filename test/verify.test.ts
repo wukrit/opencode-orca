@@ -36,11 +36,9 @@ interface ShellResult {
 }
 
 const VERIFY_DESCRIPTION = [
-  "Check a Orca run against its baseline and acceptance checks.",
-  "Captures the working tree, subtracts the run baseline, attributes changed paths to orders",
-  "by their declared files, and runs the acceptance commands. Returns verified, unverified,",
-  "or failed with reasons. Never call an order done without this.",
-  "Pass the runID returned by orca_dispatch; omit it only when exactly one run is active.",
+  "Check a Orca run against its baseline and acceptance checks; returns verified, unverified,",
+  "or failed with reasons. Never call an order done without it.",
+  "Pass the runID from orca_dispatch; omit it only when exactly one run is active.",
 ].join(" ")
 
 function diffEntry(file: string, patch = `@@ ${file} @@`): DiffEntry {
@@ -501,6 +499,74 @@ describe("orca_verify evidence", () => {
     })
     expect(output.checks).toEqual([])
     expect(tool.shellCalls).toEqual([])
+  })
+
+  test("reports a fan-out run as unverified without running checks", async () => {
+    const reason =
+      "fan-out runs are read-only and carry no acceptance checks; nothing to verify"
+    const run = makeRun([makeOrder("F1", { files: [], acceptance: [], stage: "returned" })], {
+      fanout: true,
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {}, { defaultChecks: [] })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([{ id: "F1", verdict: "unverified", reasons: [reason] }])
+    expect(output.checks).toEqual([])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).not.toBe("verified")
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
+    expect(harness.run!.verdict).toBeUndefined()
+    expect(harness.calls.update).toEqual([])
+  })
+
+  test("does not persist a verdict for a running fan-out run", async () => {
+    const reason =
+      "fan-out runs are read-only and carry no acceptance checks; nothing to verify"
+    const run = makeRun([makeOrder("F1", { files: [], acceptance: [], stage: "running" })], {
+      fanout: true,
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(harness.store, {}, { defaultChecks: ["bun test default"] })
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([{ id: "F1", verdict: "unverified", reasons: [reason] }])
+    expect(output.checks).toEqual([])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).toBe("running")
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
+    expect(harness.run!.verdict).toBeUndefined()
+    expect(harness.run!.verifiedAt).toBeUndefined()
+    expect(harness.calls.update).toEqual([])
+  })
+
+  test("never runs defaultChecks for a fan-out run", async () => {
+    const reason =
+      "fan-out runs are read-only and carry no acceptance checks; nothing to verify"
+    const run = makeRun([makeOrder("F1", { files: [], acceptance: [], stage: "returned" })], {
+      fanout: true,
+    })
+    const harness = makeStore(run)
+    const tool = await captureTool(
+      harness.store,
+      { shell: () => shellFail("default should not run") },
+      { defaultChecks: ["bun test default"] },
+    )
+
+    const output = await runVerify(tool)
+
+    expect(output.verdict).toBe("unverified")
+    expect(output.orders).toEqual([{ id: "F1", verdict: "unverified", reasons: [reason] }])
+    expect(output.checks).toEqual([])
+    expect(tool.shellCalls).toEqual([])
+    expect(harness.run!.orders[0]!.stage).not.toBe("verified")
+    expect(harness.run!.orders[0]!.verify).toBeUndefined()
+    expect(harness.run!.verdict).toBeUndefined()
+    expect(harness.calls.update).toEqual([])
   })
 
   test("runs options.defaultChecks for an order without acceptance checks", async () => {

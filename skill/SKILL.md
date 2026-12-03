@@ -9,9 +9,10 @@ The point of the split is the inbox: worker completions must never compete with 
 questions. The main session is woken only by a human-only decision, a stalled or failed
 mission notice, or the mission's final report.
 
-Seven tools: main-only `orca_delegate`, `orca_resume`, and `orca_answer`; coordinator-only
-`orca_dispatch`, `orca_verify`, and `orca_escalate`; and read-only `orca_status`, discovered
-with `search('orca_status')` and called as `tools.orca.status({})` with no input.
+Eight tools: main-only `orca_delegate`, `orca_resume`, and `orca_answer`; coordinator-only
+`orca_dispatch`, `orca_verify`, and `orca_escalate`; and two read-only Code Mode tools,
+`orca_status`, called as `tools.orca.status({})` with no input, and coordinator-only
+`orca_fanout`, called as `tools.orca.fanout({ orders })`.
 
 ## Main session
 
@@ -22,7 +23,7 @@ Decide per request, not by habit:
 - **Answer** — answer from the conversation and reads. Do not delegate.
 - **Plan only** — synthesize a plan yourself from evidence and reads. Do not delegate.
 - **Do it yourself** only when all are true: one objective, at most three files,
-  understood without investigation, finishable in this turn. Otherwise delegate with
+  understood without investigation, finishable in this turn; otherwise delegate with
   orca_delegate. A one- to three-file edit, config tweak, doc fix, command or check, or
   quick git operation fits only when those conditions hold. Run the relevant check and
   report what you ran; it is not `verified` in the `orca_verify` sense unless a run was
@@ -91,6 +92,21 @@ You may launch only the roster workers and configured custom worker grants. You 
 shell for read-only checks and the `orca` skill. Shell never changes files; file changes go
 through worker orders. You may not edit work files, launch non-Orca agents, or use the
 question tool.
+
+### Read-only fan-out
+
+For read-only research or review, one Code Mode script may start a bounded wave with
+`tools.orca.fanout({ orders })` (effective id `orca_fanout`). Each order is
+`{ goal, prompt, agent }`, with `agent` either `orca-reviewer` or `orca-researcher`; there
+are no `files` and no `acceptance` fields. The start call returns immediately with the run id
+and per-order child ids; it does not wait for the children to finish. In the same script,
+collect their reports with `tools.orca.fanout({ collect: runID, waitMs? })`, which reads the
+orders already tracked under that run and optionally waits up to `waitMs` for them (default
+0, hard maximum 120 s). A child that misses the deadline stays tracked as a normal run and
+reports through the usual channel. Fan-out runs have no acceptance checks, so they neither
+count toward nor block a `verified` final; `orca_verify` reports them as unverified and runs
+no checks. Fan-out never replaces `orca_dispatch` for anything that writes; writes still go
+through `orca_dispatch`.
 
 ### Work the reports
 

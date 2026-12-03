@@ -10,6 +10,7 @@ import { StorageLedger } from "./orca/ledger.ts"
 import { MissionStore, registerMissions } from "./orca/mission.ts"
 import type { MissionRecord } from "./orca/mission.ts"
 import { registerDispatch } from "./orca/dispatch.ts"
+import { registerFanout } from "./orca/fanout.ts"
 import { registerStatus } from "./orca/status.ts"
 import { registerVerify } from "./orca/verify.ts"
 import { displayTreeFingerprint, needsCurrentFingerprint } from "./orca/verify.ts"
@@ -62,6 +63,7 @@ export default Plugin.define({
       await registerDispatch(orca, store, options, registrations, missions)
       await registerVerify(orca, store, options, registrations, missions)
       await registerStatus(orca, store, registrations, missions)
+      await registerFanout(orca, store, options, registrations, missions)
       missionRuntime = await registerMissions(orca, missions, registrations, {
         ledger: store,
         coordinatorParent: options.coordinatorParent,
@@ -249,7 +251,7 @@ export default Plugin.define({
         event: "setup.ok",
         durationMs: Date.now() - startedAt,
         outcome: "ok",
-        data: { agents: registeredAgents, skills: 1, tools: 7 },
+        data: { agents: registeredAgents, skills: 1, tools: 8 },
       })
 
       return async () => {

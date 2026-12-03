@@ -568,6 +568,7 @@ describe("plugin setup", () => {
       "orca_delegate",
       "orca_dispatch",
       "orca_escalate",
+      "orca_fanout",
       "orca_resume",
       "orca_status",
       "orca_verify",
@@ -589,6 +590,10 @@ describe("plugin setup", () => {
     expect(status).toBeDefined()
     expect(status.options).toEqual({ namespace: "orca", codemode: true })
     expect(typeof status.execute).toBe("function")
+    const fanout = harness.tools.get("orca_fanout")
+    expect(fanout).toBeDefined()
+    expect(fanout.options).toEqual({ namespace: "orca", codemode: true })
+    expect(typeof fanout.execute).toBe("function")
 
     expect(harness.rpcRegistrations).toHaveLength(1)
     const registration = harness.rpcRegistrations[0]!
@@ -630,11 +635,12 @@ describe("plugin setup", () => {
       "tool",
       "tool",
       "tool",
+      "tool",
     ])
 
     // A second unload is a no-op rather than a second disposal.
     await cleanup()
-    expect(harness.disposals).toHaveLength(9)
+    expect(harness.disposals).toHaveLength(10)
   })
 
   test("releases earlier registrations when a later setup phase fails", async () => {
@@ -650,6 +656,7 @@ describe("plugin setup", () => {
         "agent",
         "session-hook",
         "skill",
+        "tool",
         "tool",
         "tool",
         "tool",
@@ -1565,7 +1572,7 @@ describe("diagnostics setup events", () => {
 
       const ok = exported.events.find((event: any) => event.event === "setup.ok")
       expect(ok?.outcome).toBe("ok")
-      expect(ok?.data).toEqual({ agents: 6, skills: 1, tools: 7 })
+      expect(ok?.data).toEqual({ agents: 6, skills: 1, tools: 8 })
       expect(JSON.stringify(exported)).not.toContain(process.cwd())
     } finally {
       await cleanup()

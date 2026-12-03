@@ -5,9 +5,10 @@
  * host. They pin three boundaries:
  *
  * 1. Every control tool stays direct-only (`options.codemode === false`), while the
- *    separate read-only `orca_status` is the one tool enabled in Code Mode. Batched
- *    reads of existing run and child state go through status; it never starts or
- *    steers a worker, and dispatch/verify must not be folded into it.
+ *    separate read-only `orca_status` and `orca_fanout` are the only tools enabled in
+ *    Code Mode. Status reads existing run and child state; fanout starts only trusted
+ *    read-only workers and collects their reports. Neither steers a writing worker,
+ *    and dispatch/verify must not be folded into them.
  * 2. Dispatch and verify are coordinator-only and require a live mission binding;
  *    the main `orca` agent is rejected with the `orca_delegate` hint, and roster
  *    workers are rejected before any run is created or modified.
@@ -30,6 +31,7 @@ import type { MissionLookup, MissionRef } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
 import { configureDiagnostics } from "../src/orca/diagnostics.ts"
 import { registerDispatch } from "../src/orca/dispatch.ts"
+import { registerFanout } from "../src/orca/fanout.ts"
 import { StorageLedger } from "../src/orca/ledger.ts"
 import { MissionStore, registerMissions } from "../src/orca/mission.ts"
 import { registerStatus } from "../src/orca/status.ts"
@@ -295,6 +297,7 @@ async function registerAll(
   await registerDispatch(harness.ctx, store, options, [], harness.missions)
   await registerVerify(harness.ctx, store, options, [], harness.missions)
   await registerStatus(harness.ctx, store, [], harness.missions)
+  await registerFanout(harness.ctx, store, options, [], harness.missions)
   await registerMissionTools(harness, store)
   return harness
 }
@@ -394,6 +397,7 @@ const ORCA_TOOLS = [
   "orca_answer",
   "orca_resume",
   "orca_status",
+  "orca_fanout",
 ]
 const DIRECT_TOOLS = [
   "orca_dispatch",
@@ -403,7 +407,7 @@ const DIRECT_TOOLS = [
   "orca_answer",
   "orca_resume",
 ]
-const CODEMODE_TOOLS = ["orca_status"]
+const CODEMODE_TOOLS = ["orca_status", "orca_fanout"]
 const READ_ONLY_IDS = ["orca-reviewer", "orca-researcher"]
 const WRITER_IDS = ["orca-builder", "orca-general"]
 const SAFE_READ_ONLY_ACTIONS = ["glob", "grep", "read", "webfetch", "websearch"]
@@ -425,7 +429,7 @@ const WORKER_AGENTS: unknown[] = [
 ]
 
 describe("Code Mode tool boundary", () => {
-  test("registers direct control tools plus the enabled status read tool", async () => {
+  test("registers direct control tools plus the two Code Mode read tools", async () => {
     const harness = await registerAll()
 
     expect([...harness.tools.keys()].sort()).toEqual([...ORCA_TOOLS].sort())
@@ -435,13 +439,15 @@ describe("Code Mode tool boundary", () => {
       expect(tool?.options).toEqual({ codemode: false })
       expect(tool?.options?.codemode).toBe(false)
     }
-    const status = harness.tools.get("orca_status")
-    expect(status).toBeDefined()
-    expect(status?.options).toEqual({ namespace: "orca", codemode: true })
-    expect(status?.options?.codemode).toBe(true)
+    for (const name of CODEMODE_TOOLS) {
+      const tool = harness.tools.get(name)
+      expect(tool).toBeDefined()
+      expect(tool?.options).toEqual({ namespace: "orca", codemode: true })
+      expect(tool?.options?.codemode).toBe(true)
+    }
   })
 
-  test("enables exactly the one read tool in Code Mode", async () => {
+  test("enables exactly the two read tools in Code Mode", async () => {
     const harness = await registerAll()
     const codemodeTools = [...harness.tools.entries()]
       .filter(([, tool]) => tool.options?.codemode !== false)
@@ -475,6 +481,38 @@ describe("Code Mode tool boundary", () => {
       "orca_status is only available to the Orca agent.",
     )
     expect([...harness.storage.values.keys()]).toEqual([])
+  })
+
+  test("fanout is coordinator-only and accepts only trusted read-only agents", async () => {
+    const harness = await registerAll()
+    const fanout = harness.tools.get("orca_fanout")
+    expect(fanout).toBeDefined()
+    if (!fanout) return
+
+    const orders = [{ goal: "read", agent: "orca-researcher", prompt: "Read it." }]
+    await expect(fanout.execute({ orders }, execution("orca"))).rejects.toThrow(
+      "orca_fanout is only available to the Orca coordinator",
+    )
+    for (const agent of WORKER_AGENTS) {
+      await expect(fanout.execute({ orders }, execution(agent))).rejects.toThrow(
+        "orca_fanout is only available to the Orca coordinator agent",
+      )
+    }
+    await expect(
+      fanout.execute({ orders }, execution("orca-coordinator")),
+    ).rejects.toThrow(
+      "orca_fanout requires an active Orca mission bound to this coordinator session.",
+    )
+
+    bindMission(harness)
+    await expect(
+      fanout.execute(
+        {
+          orders: [{ goal: "write", agent: "orca-builder", prompt: "Change it." }],
+        },
+        execution("orca-coordinator"),
+      ),
+    ).rejects.toThrow("is not a trusted read-only agent")
   })
 
   test("status returns the current root snapshot without writing", async () => {

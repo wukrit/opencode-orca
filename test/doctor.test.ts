@@ -20,6 +20,7 @@ const TOOLS = [
   { name: "orca_answer", options: { codemode: false } },
   { name: "orca_resume", options: { codemode: false } },
   { name: "orca_status", options: { codemode: true } },
+  { name: "orca_fanout", options: { codemode: true } },
 ]
 
 interface HarnessOptions {
@@ -226,7 +227,7 @@ describe("doctor tool Code Mode contract", () => {
     options: { codemode },
   })
 
-  test("accepts exactly status in Code Mode and the control tools direct", async () => {
+  test("accepts exactly status and fanout in Code Mode and the control tools direct", async () => {
     const harness = makeHarness({
       tools: [
         tool("orca_dispatch", false),
@@ -236,6 +237,7 @@ describe("doctor tool Code Mode contract", () => {
         tool("orca_answer", false),
         tool("orca_resume", false),
         tool("orca_status", true),
+        tool("orca_fanout", true),
       ],
     })
     const report = await runDoctor(harness.ctx)
@@ -254,6 +256,7 @@ describe("doctor tool Code Mode contract", () => {
         tool("orca_answer", false),
         tool("orca_resume", false),
         tool("orca_status", { pinned: true }),
+        tool("orca_fanout", true),
       ],
     })
     const report = await runDoctor(harness.ctx)
@@ -270,6 +273,7 @@ describe("doctor tool Code Mode contract", () => {
         tool("orca_escalate", false),
         tool("orca_answer", false),
         tool("orca_resume", false),
+        tool("orca_fanout", true),
       ],
     })
     const report = await runDoctor(harness.ctx)
@@ -288,6 +292,7 @@ describe("doctor tool Code Mode contract", () => {
         tool("orca_answer", false),
         tool("orca_resume", false),
         tool("orca_status", false),
+        tool("orca_fanout", true),
       ],
     })
     const report = await runDoctor(harness.ctx)
@@ -311,6 +316,7 @@ describe("doctor tool Code Mode contract", () => {
           tool("orca_answer", false),
           tool("orca_resume", false),
           tool("orca_status", true),
+          tool("orca_fanout", true),
         ],
       })
       const report = await runDoctor(harness.ctx)
@@ -321,6 +327,28 @@ describe("doctor tool Code Mode contract", () => {
         code: "tool_codemode_enabled",
       })
     }
+  })
+
+  test("reports tool_codemode_disabled when fanout is not enabled in Code Mode", async () => {
+    const harness = makeHarness({
+      tools: [
+        tool("orca_dispatch", false),
+        tool("orca_verify", false),
+        tool("orca_delegate", false),
+        tool("orca_escalate", false),
+        tool("orca_answer", false),
+        tool("orca_resume", false),
+        tool("orca_status", true),
+        tool("orca_fanout", false),
+      ],
+    })
+    const report = await runDoctor(harness.ctx)
+
+    expect(check(report, "tools")).toEqual({
+      name: "tools",
+      ok: false,
+      code: "tool_codemode_disabled",
+    })
   })
 })
 

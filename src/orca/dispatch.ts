@@ -23,6 +23,7 @@ import type {
   OrcaOptions,
   LedgerStore,
   Order,
+  Run,
 } from "./types.ts"
 
 /** Shape of one `vcs.status()` entry we rely on. */
@@ -127,7 +128,7 @@ function isCount(value: unknown): value is number {
 
 const TOOL_NAME = "orca_dispatch"
 const DEFAULT_AGENT = "orca-general"
-const DEFAULT_MAX_ORDERS = 8
+export const DEFAULT_MAX_ORDERS = 8
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 /**
  * Order ids are used in ledger lookups and in dedupe keys such as
@@ -514,13 +515,248 @@ export function childSessionIDFrom(result: unknown): string | undefined {
   return undefined
 }
 
+/** Dispatch error phases shared by the direct tool and the shared wave runner. */
+export type DispatchErrorPhase = "validate" | "create" | "spawn" | "bind"
+export type DispatchErrorKind = "validation" | "storage" | "unavailable" | "unknown"
+
+/** Input to the shared "create one run and spawn one child per order" path. */
+export interface RunWaveInput {
+  rootSessionID: string
+  /** The caller agent, exactly as the tool context reports it. */
+  agent: string | undefined
+  /** Already-validated orders. Spawn behaviour is identical to a dispatch wave. */
+  orders: Order[]
+  /** Mark the created run as a read-only fan-out run. */
+  fanout?: boolean
+  /** Tool name used in authority errors (kept identical for orca_dispatch). */
+  toolName: string
+  /** Spawn a child through the caller's tool context (`context.tool.call`). */
+  callTool: (name: string, input: unknown) => Promise<unknown>
+  /**
+   * Read-only fan-out trust, re-checked immediately before each spawn. Required
+   * when `fanout` is true so a revoked or emptied trust set fails closed.
+   */
+  trustedAgent?: (agent: string) => boolean
+  onError?: (phase: DispatchErrorPhase, errorKind: DispatchErrorKind, errorCode: string) => void
+  /** Called once the run exists, before children are spawned. */
+  onCreated?: (runID: string) => void
+}
+
+export interface RunWaveResult {
+  runID: string
+  orders: DispatchOutput["orders"]
+  /** The run re-read after spawning, so callers can shape reports without another read. */
+  run: Run | undefined
+}
+
+/**
+ * The one path that creates a run and spawns its children.
+ *
+ * `orca_dispatch` and the read-only `orca_fanout` tool both call this, so a
+ * fan-out child is attributable, tracked, costed, reconciled and displayed
+ * exactly like a dispatched child. Validation stays with each caller because
+ * their accepted inputs differ.
+ */
+export async function runWave(
+  ctx: OrcaContext,
+  store: LedgerStore,
+  missions: MissionLookup | undefined,
+  input: RunWaveInput,
+): Promise<RunWaveResult> {
+  const rootSessionID = input.rootSessionID
+  const emitError = (
+    phase: DispatchErrorPhase,
+    errorKind: DispatchErrorKind,
+    errorCode: string,
+  ): void => input.onError?.(phase, errorKind, errorCode)
+
+  if (input.fanout === true) {
+    if (typeof input.trustedAgent !== "function") {
+      throw new Error("orca_fanout invariant: a trusted-agent predicate is required.")
+    }
+    for (const order of input.orders) {
+      if (order.files.length > 0) {
+        throw new Error(
+          `orca_fanout invariant: order ${order.id} declares files; fan-out is read-only.`,
+        )
+      }
+      if (order.acceptance.length > 0) {
+        throw new Error(
+          `orca_fanout invariant: order ${order.id} declares acceptance checks; fan-out is read-only.`,
+        )
+      }
+      if (!input.trustedAgent(order.agent)) {
+        throw new Error(
+          `orca_fanout invariant: order ${order.id} uses an untrusted read-only agent.`,
+        )
+      }
+    }
+  }
+
+  const captureBaseline = async (): Promise<Baseline> => {
+    const status = await ctx.vcs.status()
+    const diff = await ctx.vcs.diff({ mode: "working", context: 3, untracked: "files" })
+    return makeBaseline(status, diff)
+  }
+  const baseline = await captureBaseline().catch((error) => {
+    emitError("create", "unavailable", "baseline")
+    throw error
+  })
+
+  // Baseline capture can be slow. The mission may have been finalized or
+  // failed while it ran, so re-check the binding immediately before the
+  // side effect: a doomed wave must not create a run.
+  const rechecked = await resolveCaller(missions, input.agent, rootSessionID)
+  if (rechecked.role !== "coordinator" || rechecked.terminal) {
+    emitError("create", "validation", "authority_changed")
+    throw controlAuthorityError(input.toolName, rechecked)
+  }
+
+  const run = await store
+    .create({
+      rootSessionID,
+      orders: input.orders,
+      baseline,
+      ...(input.fanout === true ? { fanout: true } : {}),
+    })
+    .catch((error) => {
+      emitError("create", "storage", "create")
+      throw error
+    })
+  input.onCreated?.(run.id)
+  // Real work exists now. Clear the mission's nudge state best-effort; a
+  // mission-store hiccup must never fail an accepted wave.
+  try {
+    await missions?.noteProgress?.(rootSessionID)
+  } catch {
+    // Best effort only.
+  }
+
+  await Promise.allSettled(
+    input.orders.map(async (order) => {
+      const orderStartedAt = Date.now()
+      let bound = false
+      try {
+        // Trust can be revoked between validation and this spawn. A fan-out
+        // order never runs on an agent we can no longer vouch for.
+        if (input.trustedAgent && !input.trustedAgent(order.agent)) {
+          emitDiagnostic(ctx, {
+            event: "order.stage",
+            runID: run.id,
+            orderID: order.id,
+            rootSessionID,
+            durationMs: Math.max(0, Date.now() - orderStartedAt),
+            outcome: "error",
+            errorKind: "validation",
+            errorCode: "untrusted_agent",
+            data: { stage: "failed" },
+          })
+          await store.setStage(run.id, order.id, "failed", {
+            note: "agent is not a trusted read-only agent",
+          })
+          return
+        }
+        const result = await input.callTool("subagent", {
+          agent: order.agent,
+          description: order.goal.slice(0, 80),
+          prompt: composeChildPrompt(order),
+          ...(order.model ? { model: order.model } : {}),
+        })
+        const childSessionID = childSessionIDFrom(result)
+        if (!childSessionID) {
+          emitDiagnostic(ctx, {
+            event: "order.stage",
+            runID: run.id,
+            orderID: order.id,
+            rootSessionID,
+            durationMs: Math.max(0, Date.now() - orderStartedAt),
+            outcome: "error",
+            errorKind: "unavailable",
+            errorCode: "no_session_id",
+            data: { stage: "failed" },
+          })
+          await store.setStage(run.id, order.id, "failed", {
+            note: "subagent returned no session id",
+          })
+          return
+        }
+        await store.setStage(run.id, order.id, "running", { childSessionID })
+        bound = true
+        emitDiagnostic(ctx, {
+          event: "order.stage",
+          runID: run.id,
+          orderID: order.id,
+          rootSessionID,
+          childSessionID,
+          durationMs: Math.max(0, Date.now() - orderStartedAt),
+          outcome: "ok",
+          data: { stage: "running" },
+        })
+        // A fast child can report before the ledger binds the id; replay any
+        // report that arrived while the order had no child. Replay comes
+        // first so optional metadata can never delay a real report.
+        try {
+          await flushPendingReports(childSessionID, store)
+        } catch (error) {
+          console.warn("[orca] failed to flush pending reports", error)
+        }
+        // Seed the actual model and totals once binding lands. This is
+        // what catches the implicit default model and any usage event
+        // that raced the bind. It is deadline-bound and cancelled on
+        // timeout, so a hung metadata read cannot hold the wave open.
+        await seedSessionUsage(
+          ctx,
+          store,
+          run.id,
+          order.id,
+          childSessionID,
+          USAGE_DISPATCH_TIMEOUT_MS,
+        )
+      } catch (error) {
+        emitDiagnostic(ctx, {
+          event: "order.stage",
+          runID: run.id,
+          orderID: order.id,
+          rootSessionID,
+          durationMs: Math.max(0, Date.now() - orderStartedAt),
+          outcome: "error",
+          errorKind: "unknown",
+          errorCode: bound ? "bind_failed" : "spawn_failed",
+          data: { stage: "failed" },
+        })
+        await store.setStage(run.id, order.id, "failed", {
+          note: String(error).slice(0, 500),
+        })
+      }
+    }),
+  )
+
+  const latest = await store.get(run.id).catch((error) => {
+    emitError("bind", "unknown", "bind")
+    throw error
+  })
+  const current = new Map((latest?.orders ?? []).map((order) => [order.id, order]))
+  const spawned: DispatchOutput["orders"] = input.orders.map((order) => {
+    const live = current.get(order.id) ?? order
+    return {
+      id: live.id,
+      agent: live.agent,
+      stage: live.stage,
+      ...(live.childSessionID ? { childSessionID: live.childSessionID } : {}),
+    }
+  })
+
+  return { runID: run.id, orders: spawned, run: latest }
+}
+
 /**
  * Register the `orca_dispatch` tool. It is direct-only (`codemode: false`) because it
  * has side effects: a run is created and children are spawned.
  *
  * Code Mode boundary: do not enable Code Mode on this tool. Batched reads of existing run
- * and child state belong to the separate `orca_status` Code Mode tool; starting or steering
- * a worker stays direct here, so every child stays attributable and verifiable.
+ * and child state belong to `orca_status`; read-only research/review waves belong to
+ * `orca_fanout`. Starting or steering a writing worker stays direct here, so every child
+ * stays attributable and verifiable.
  */
 export async function registerDispatch(
   ctx: OrcaContext,
@@ -592,158 +828,32 @@ export async function registerDispatch(
           throw new Error(`orca_dispatch rejected:\n${errors.join("\n")}`)
         }
 
-        const captureBaseline = async (): Promise<Baseline> => {
-          const status = await ctx.vcs.status()
-          const diff = await ctx.vcs.diff({ mode: "working", context: 3, untracked: "files" })
-          return makeBaseline(status, diff)
-        }
-        const baseline = await captureBaseline().catch((error) => {
-          emitError("create", "unavailable", "baseline")
-          throw error
-        })
-
-        // Baseline capture can be slow. The mission may have been finalized or
-        // failed while it ran, so re-check the binding immediately before the
-        // side effect: a doomed dispatch must not create a run.
-        const rechecked = await resolveCaller(
-          missions,
-          context.agent === undefined ? undefined : String(context.agent),
-          context.sessionID,
-        )
-        if (rechecked.role !== "coordinator" || rechecked.terminal) {
-          emitError("create", "validation", "authority_changed")
-          throw controlAuthorityError("orca_dispatch", rechecked)
-        }
-
-        const run = await store
-          .create({
-            rootSessionID: context.sessionID,
-            orders,
-            baseline,
-          })
-          .catch((error) => {
-            emitError("create", "storage", "create")
-            throw error
-          })
-        runID = run.id
-        // Real work exists now. Clear the mission's nudge state best-effort; a
-        // mission-store hiccup must never fail an accepted dispatch.
-        try {
-          await missions?.noteProgress?.(context.sessionID)
-        } catch {
-          // Best effort only.
-        }
-
-        await Promise.allSettled(
-          orders.map(async (order) => {
-            const orderStartedAt = Date.now()
-            let bound = false
-            try {
-              const result = await Effect.runPromise(
-                context.tool.call("subagent", {
-                  agent: order.agent,
-                  description: order.goal.slice(0, 80),
-                  prompt: composeChildPrompt(order),
-                  ...(order.model ? { model: order.model } : {}),
-                }) as any,
-              )
-              const childSessionID = childSessionIDFrom(result)
-              if (!childSessionID) {
-                emitDiagnostic(ctx, {
-                  event: "order.stage",
-                  runID: run.id,
-                  orderID: order.id,
-                  rootSessionID,
-                  durationMs: Math.max(0, Date.now() - orderStartedAt),
-                  outcome: "error",
-                  errorKind: "unavailable",
-                  errorCode: "no_session_id",
-                  data: { stage: "failed" },
-                })
-                await store.setStage(run.id, order.id, "failed", {
-                  note: "subagent returned no session id",
-                })
-                return
-              }
-              await store.setStage(run.id, order.id, "running", { childSessionID })
-              bound = true
-              emitDiagnostic(ctx, {
-                event: "order.stage",
-                runID: run.id,
-                orderID: order.id,
-                rootSessionID,
-                childSessionID,
-                durationMs: Math.max(0, Date.now() - orderStartedAt),
-                outcome: "ok",
-                data: { stage: "running" },
-              })
-              // A fast child can report before the ledger binds the id; replay any
-              // report that arrived while the order had no child. Replay comes
-              // first so optional metadata can never delay a real report.
-              try {
-                await flushPendingReports(childSessionID, store)
-              } catch (error) {
-                console.warn("[orca] failed to flush pending reports", error)
-              }
-              // Seed the actual model and totals once binding lands. This is
-              // what catches the implicit default model and any usage event
-              // that raced the bind. It is deadline-bound and cancelled on
-              // timeout, so a hung metadata read cannot hold the dispatch open.
-              await seedSessionUsage(
-                ctx,
-                store,
-                run.id,
-                order.id,
-                childSessionID,
-                USAGE_DISPATCH_TIMEOUT_MS,
-              )
-            } catch (error) {
-              emitDiagnostic(ctx, {
-                event: "order.stage",
-                runID: run.id,
-                orderID: order.id,
-                rootSessionID,
-                durationMs: Math.max(0, Date.now() - orderStartedAt),
-                outcome: "error",
-                errorKind: "unknown",
-                errorCode: bound ? "bind_failed" : "spawn_failed",
-                data: { stage: "failed" },
-              })
-              await store.setStage(run.id, order.id, "failed", {
-                note: String(error).slice(0, 500),
-              })
-            }
-          }),
-        )
-
-        const latest = await store.get(run.id).catch((error) => {
-          emitError("bind", "unknown", "bind")
-          throw error
-        })
-        const current = new Map((latest?.orders ?? []).map((order) => [order.id, order]))
-        const spawned: DispatchOutput["orders"] = orders.map((order) => {
-          const live = current.get(order.id) ?? order
-          return {
-            id: live.id,
-            agent: live.agent,
-            stage: live.stage,
-            ...(live.childSessionID ? { childSessionID: live.childSessionID } : {}),
-          }
+        const result = await runWave(ctx, store, missions, {
+          rootSessionID,
+          agent: context.agent === undefined ? undefined : String(context.agent),
+          orders,
+          toolName: "orca_dispatch",
+          callTool: (name, toolInput) =>
+            Effect.runPromise(context.tool.call(name, toolInput) as any),
+          onError: emitError,
+          onCreated: (createdID) => {
+            runID = createdID
+          },
         })
 
         emitDiagnostic(ctx, {
           event: "dispatch.ok",
-          runID: run.id,
+          runID: result.runID,
           rootSessionID,
           durationMs: Math.max(0, Date.now() - startedAt),
           outcome: "ok",
           data: {
             orders: orders.length,
-            spawned: spawned.filter((order) => order.childSessionID !== undefined).length,
+            spawned: result.orders.filter((order) => order.childSessionID !== undefined).length,
           },
         })
 
-        const output: DispatchOutput = { runID: run.id, orders: spawned }
+        const output: DispatchOutput = { runID: result.runID, orders: result.orders }
         return { output }
       },
     })
