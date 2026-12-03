@@ -7,7 +7,7 @@
  * removed in `afterEach`; no test touches the source checkout.
  */
 
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -15,7 +15,14 @@ import { join } from "node:path"
 import { disposeRegistrations } from "../src/orca/context.ts"
 import { MissionStore, registerMissions } from "../src/orca/mission.ts"
 import type { MissionIsolation, MissionWorktree } from "../src/orca/mission.ts"
-import { createMissionWorktree, defaultGitRunner, shellQuote } from "../src/orca/mission/worktree.ts"
+import {
+  createMissionWorktree,
+  defaultGitRunner,
+  readWorktreeState,
+  readWorktreeStateAsync,
+  shellQuote,
+} from "../src/orca/mission/worktree.ts"
+import type { AsyncGitRunner } from "../src/orca/mission/worktree.ts"
 import { treeFingerprint } from "../src/orca/verify.ts"
 
 const scratchDirs: string[] = []
@@ -1256,5 +1263,219 @@ describe("worktree failure paths", () => {
       await runtime.stop()
       await disposeRegistrations(runtime.registrations)
     }
+  })
+})
+
+interface FakeGitState {
+  branch?: string
+  ancestor?: boolean
+  commitsAhead?: number
+  status?: string
+}
+
+interface FakeGitCall {
+  args: string[]
+  cwd: string
+  timeoutMs: number
+}
+
+function fakeAsyncGit(state: FakeGitState, calls: FakeGitCall[] = []): AsyncGitRunner {
+  return async (args, cwd, options) => {
+    calls.push({ args: [...args], cwd, timeoutMs: options.timeoutMs })
+    const first = args[0]
+    if (first === "symbolic-ref") {
+      if (state.branch === undefined) throw new Error("detached HEAD")
+      return state.branch
+    }
+    if (first === "merge-base") {
+      if (state.ancestor === false) throw new Error("not an ancestor")
+      return ""
+    }
+    if (first === "rev-list") return String(state.commitsAhead ?? 0)
+    if (first === "--no-optional-locks" && args[1] === "status") return state.status ?? ""
+    throw new Error(`unexpected git command: ${args.join(" ")}`)
+  }
+}
+
+const FAKE_BASE = "a".repeat(40)
+
+function worktreeRecord(
+  directory: string,
+  overrides: Partial<MissionWorktree> = {},
+): MissionWorktree {
+  return { directory, branch: "orca/test", baseHead: FAKE_BASE, ...overrides }
+}
+
+describe("async worktree state reader", () => {
+  test("reads commits ahead and status through an injected async runner", async () => {
+    const directory = newScratch()
+    const calls: FakeGitCall[] = []
+    const clean = await readWorktreeStateAsync(worktreeRecord(directory), {
+      timeoutMs: 250,
+      run: fakeAsyncGit(
+        { branch: "orca/test", ancestor: true, commitsAhead: 3 },
+        calls,
+      ),
+    })
+    expect(clean).toMatchObject({
+      commitsAhead: 3,
+      uncommitted: 0,
+      currentBranch: "orca/test",
+      branchMatches: true,
+      baseAncestor: true,
+    })
+    // Exactly the sync reader's read-only commands, as an argv array.
+    expect(calls.map((call) => call.args.join(" "))).toEqual([
+      "symbolic-ref --quiet --short HEAD",
+      `merge-base --is-ancestor ${FAKE_BASE} HEAD`,
+      `rev-list --count ${FAKE_BASE}..HEAD`,
+      "--no-optional-locks status --porcelain",
+    ])
+    expect(calls.every((call) => call.cwd === directory)).toBe(true)
+    expect(calls.every((call) => call.timeoutMs > 0 && call.timeoutMs <= 250)).toBe(true)
+
+    const dirty = await readWorktreeStateAsync(worktreeRecord(directory), {
+      timeoutMs: 250,
+      run: fakeAsyncGit({
+        branch: "orca/test",
+        ancestor: true,
+        commitsAhead: 3,
+        status: " M a.txt\n?? b.txt\n",
+      }),
+    })
+    expect(dirty?.uncommitted).toBe(2)
+  })
+
+  test("withholds commits ahead on a branch mismatch but still reads status", async () => {
+    const state = await readWorktreeStateAsync(worktreeRecord(newScratch()), {
+      timeoutMs: 250,
+      run: fakeAsyncGit({ branch: "other", ancestor: true, commitsAhead: 5 }),
+    })
+    expect(state?.branchMatches).toBe(false)
+    expect(state?.baseAncestor).toBe(true)
+    expect(state?.commitsAhead).toBeUndefined()
+    expect(state?.uncommitted).toBe(0)
+  })
+
+  test("withholds commits ahead when the recorded base is not an ancestor", async () => {
+    const state = await readWorktreeStateAsync(worktreeRecord(newScratch()), {
+      timeoutMs: 250,
+      run: fakeAsyncGit({
+        branch: "orca/test",
+        ancestor: false,
+        commitsAhead: 4,
+        status: " M x.txt\n",
+      }),
+    })
+    expect(state?.baseAncestor).toBe(false)
+    expect(state?.branchMatches).toBe(true)
+    expect(state?.commitsAhead).toBeUndefined()
+    expect(state?.uncommitted).toBe(1)
+  })
+
+  test("resolves undefined for a missing directory without running git", async () => {
+    const missing = join("/var/tmp", `orca-missing-${process.pid}-${Date.now()}`)
+    let called = false
+    const state = await readWorktreeStateAsync(worktreeRecord(missing), {
+      timeoutMs: 250,
+      run: async () => {
+        called = true
+        return ""
+      },
+    })
+    expect(state).toBeUndefined()
+    expect(called).toBe(false)
+  })
+
+  test("resolves undefined within the cap when the runner hangs", async () => {
+    const started = Date.now()
+    const state = await readWorktreeStateAsync(worktreeRecord(newScratch()), {
+      timeoutMs: 50,
+      run: () => new Promise<string>(() => {}),
+    })
+    expect(state).toBeUndefined()
+    expect(Date.now() - started).toBeLessThan(500)
+  })
+
+  test("never throws when every git read fails", async () => {
+    const state = await readWorktreeStateAsync(worktreeRecord(newScratch()), {
+      timeoutMs: 250,
+      run: async () => {
+        throw new Error("git exploded")
+      },
+    })
+    expect(state).toBeUndefined()
+  })
+})
+
+describe("async worktree state reader against a real repository", () => {
+  let scratch = ""
+  let directory = ""
+  let baseHead = ""
+  const branch = "orca/async-reader"
+
+  beforeAll(() => {
+    scratch = mkdtempSync(join("/var/tmp", "orca-mission-wt-async-"))
+    directory = join(scratch, "repo")
+    mkdirSync(directory)
+    git(["init", "-b", "main", directory], scratch)
+    writeFileSync(join(directory, "README.md"), "base\n")
+    git(["add", "."], directory)
+    commit(directory, "init")
+    baseHead = git(["rev-parse", "HEAD"], directory)
+    git(["switch", "-c", branch], directory)
+    writeFileSync(join(directory, "work.txt"), "done\n")
+    git(["add", "work.txt"], directory)
+    commit(directory, "mission work")
+  })
+
+  afterAll(() => {
+    try {
+      rmSync(scratch, { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup of the test's own scratch repository.
+    }
+  })
+
+  function record(): MissionWorktree {
+    return { directory, branch, baseHead }
+  }
+
+  test("counts commits ahead and reports a clean tree", async () => {
+    const state = await readWorktreeStateAsync(record(), { timeoutMs: 5_000 })
+    expect(state).toMatchObject({
+      commitsAhead: 1,
+      uncommitted: 0,
+      currentBranch: branch,
+      branchMatches: true,
+      baseAncestor: true,
+    })
+  })
+
+  test("reports uncommitted work and agrees with the synchronous reader", async () => {
+    const loose = join(directory, "loose.txt")
+    writeFileSync(loose, "not committed\n")
+    try {
+      const asyncState = await readWorktreeStateAsync(record(), { timeoutMs: 5_000 })
+      const syncState = readWorktreeState(record())
+      expect(asyncState?.commitsAhead).toBe(1)
+      expect(asyncState?.uncommitted).toBe(1)
+      expect(asyncState?.commitsAhead).toBe(syncState.commitsAhead)
+      expect(asyncState?.uncommitted).toBe(syncState.uncommitted)
+      expect(asyncState?.branchMatches).toBe(syncState.branchMatches)
+      expect(asyncState?.baseAncestor).toBe(syncState.baseAncestor)
+      expect(asyncState?.currentBranch).toBe(syncState.currentBranch)
+    } finally {
+      rmSync(loose, { force: true })
+    }
+  })
+
+  test("does not move HEAD or change the worktree while reading", async () => {
+    const headBefore = git(["rev-parse", "HEAD"], directory)
+    const statusBefore = git(["--no-optional-locks", "status", "--porcelain"], directory)
+    await readWorktreeStateAsync(record(), { timeoutMs: 5_000 })
+    expect(git(["rev-parse", "HEAD"], directory)).toBe(headBefore)
+    expect(git(["symbolic-ref", "--short", "HEAD"], directory)).toBe(branch)
+    expect(git(["--no-optional-locks", "status", "--porcelain"], directory)).toBe(statusBefore)
   })
 })

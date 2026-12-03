@@ -4,6 +4,7 @@ import type { MissionDecision, MissionRecord, MissionRef } from "../src/orca/mis
 import type { StatusLedgerSnapshot } from "../src/orca/ledger.ts"
 import type { ModelRates } from "../src/orca/pricing.ts"
 import { missionsOutputSchema } from "../src/rpc.ts"
+import { resolveCoordinatorCost } from "../src/orca/final-usage.ts"
 import {
   buildMissionTimeline,
   readMissionsTimeline,
@@ -402,6 +403,7 @@ describe("missions timeline values", () => {
       costKnown: 0,
       costUnknown: 2,
       costEstimated: 0,
+      costListPrice: 0,
     })
     expect("usage" in timeline.totals).toBe(false)
     expect("cost" in timeline.totals).toBe(false)
@@ -480,9 +482,9 @@ describe("missions timeline values", () => {
     const listed = timeline.runs[0]!.orders[0]!
     expect(listed.cost).toBeCloseTo(8, 10)
     expect(listed.costSource).toBe("estimated")
-    expect("costBasis" in listed).toBe(false)
+    expect(listed.costBasis).toBe("list-price")
     expect("costReason" in listed).toBe(false)
-    expect("costEstimatedListPrice" in timeline.totals).toBe(false)
+    expect(timeline.totals.costListPrice).toBe(1)
     expect(timeline.totals.costEstimated).toBe(1)
 
     const unknown = timeline.runs[0]!.orders[1]!
@@ -604,6 +606,8 @@ describe("missions timeline schema lockstep", () => {
       ["openai/gpt-4o", { input: 1, output: 1 }],
     ])
     const mission = missionRecord({
+      isolation: "worktree",
+      worktree: validWorktree(),
       decisions: [
         {
           id: "dec_1",
@@ -626,12 +630,21 @@ describe("missions timeline schema lockstep", () => {
         run({
           verdict: "unverified",
           verifiedAt: 6,
+          fanout: true,
           orders: [
             order({
               usage: { input: 1, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
               sessionModel: "openai/gpt-4o",
               startedAt: 7,
               returnedAt: 8,
+              verify: {
+                verdict: "reviewed",
+                reasons: [],
+                checks: [],
+                attributed: [],
+                unattributed: [],
+                at: 6,
+              },
             }),
           ],
         }),
@@ -640,6 +653,10 @@ describe("missions timeline schema lockstep", () => {
       rates,
       coordinatorModel: "provider/coordinator",
       mainModel: "provider/main",
+      coordinatorCost: resolveCoordinatorCost(
+        { model: "openai/gpt-4o", cost: 0.5 },
+        rates,
+      ),
     })
     const output = { missions: [timeline], missionsTruncated: true, partial: true }
     assertSchema(missionsOutputSchema, output)
@@ -984,5 +1001,412 @@ describe("missions stale run verdict", () => {
     })
     expect("verdict" in timeline.runs[0]!).toBe(false)
     expect("verifiedAt" in timeline.runs[0]!).toBe(false)
+  })
+})
+
+function validWorktree() {
+  return {
+    directory: "/tmp/orca-mission-worktree",
+    branch: "orca/mis12345",
+    baseDirectory: "/tmp/base-checkout",
+    baseBranch: "main",
+    baseHead: "a".repeat(40),
+  }
+}
+
+function reviewedOrder(id = "R1"): Order {
+  return order({
+    id,
+    files: [],
+    stage: "returned",
+    verify: {
+      verdict: "reviewed",
+      reasons: [],
+      checks: [],
+      attributed: [],
+      unattributed: [],
+      at: 5,
+    },
+  })
+}
+
+describe("missions timeline verdicts and fan-out", () => {
+  test("a stored reviewed run verdict is passed through", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [run({ verdict: "reviewed", verifiedAt: 9 })],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.runs[0]!.verdict).toBe("reviewed")
+    expect(timeline.runs[0]!.verifiedAt).toBe(9)
+  })
+
+  test("legacy report-only runs derive reviewed from the shared helpers", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [run({ orders: [reviewedOrder("R1"), reviewedOrder("R2")] })],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.runs[0]!.verdict).toBe("reviewed")
+    for (const entry of timeline.runs[0]!.orders) {
+      expect(entry.reportOnly).toBe(true)
+      expect(entry.verdict).toBe("reviewed")
+    }
+  })
+
+  test("a fan-out run is flagged and never presents a proof verdict", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({ id: "run_fanout_proof", fanout: true, verdict: "verified" }),
+        run({ id: "run_fanout_review", fanout: true, orders: [reviewedOrder("R1")] }),
+      ],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    const proof = timeline.runs[0]!
+    expect(proof.fanout).toBe(true)
+    expect("verdict" in proof).toBe(false)
+    const review = timeline.runs[1]!
+    expect(review.fanout).toBe(true)
+    expect(review.verdict).toBe("reviewed")
+  })
+
+  test("a write order is not report-only and keeps its stored proof verdict", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({
+              files: ["src/a.ts"],
+              stage: "verified",
+              verify: {
+                verdict: "verified",
+                reasons: [],
+                checks: [],
+                attributed: ["src/a.ts"],
+                unattributed: [],
+                at: 3,
+              },
+            }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    const entry = timeline.runs[0]!.orders[0]!
+    expect("reportOnly" in entry).toBe(false)
+    expect(entry.verdict).toBe("verified")
+  })
+})
+
+describe("missions timeline isolation", () => {
+  test("a valid worktree mission projects branch, directory and base branch", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord({ isolation: "worktree", worktree: validWorktree() }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.isolation).toBe("worktree")
+    expect(timeline.worktree).toEqual({
+      branch: "orca/mis12345",
+      directory: "/tmp/orca-mission-worktree",
+      baseBranch: "main",
+    })
+  })
+
+  test("an invalid worktree record is omitted but isolation is kept", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord({
+        isolation: "worktree",
+        worktree: { directory: "relative", branch: "x", baseHead: "no" } as never,
+      }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(timeline.isolation).toBe("worktree")
+    expect("worktree" in timeline).toBe(false)
+  })
+
+  test("shared and legacy missions omit worktree and legacy omits isolation", () => {
+    const shared = buildMissionTimeline({
+      mission: missionRecord({ isolation: "shared" }),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect(shared.isolation).toBe("shared")
+    expect("worktree" in shared).toBe(false)
+    const legacy = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [],
+      runsTruncated: false,
+      rates: new Map(),
+    })
+    expect("isolation" in legacy).toBe(false)
+    expect("worktree" in legacy).toBe(false)
+  })
+
+  test("an injected async reader adds bounded state only for live worktree missions", async () => {
+    const store = new FakeMissionStore()
+    store.add(
+      missionRecord({
+        id: "mis_live",
+        isolation: "worktree",
+        worktree: validWorktree(),
+        updatedAt: 200,
+      }),
+    )
+    store.add(
+      missionRecord({
+        id: "mis_final",
+        coordinatorSessionID: "ses_final",
+        isolation: "worktree",
+        worktree: validWorktree(),
+        final: { outcome: "verified", summary: "s", delivery: "delivered", at: 5 },
+        updatedAt: 100,
+      }),
+    )
+    const seen: string[] = []
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: ledgerFor({}),
+        readWorktreeState: async (mission) => {
+          seen.push(mission.id)
+          return { commitsAhead: 3, uncommitted: 2 }
+        },
+      },
+      "ses_main",
+    )
+    expect(seen).toEqual(["mis_live"])
+    const live = output.missions.find((entry) => entry.id === "mis_live")!
+    expect(live.worktree).toMatchObject({ commitsAhead: 3, uncommitted: true })
+    const final = output.missions.find((entry) => entry.id === "mis_final")!
+    expect("commitsAhead" in final.worktree!).toBe(false)
+    expect("uncommitted" in final.worktree!).toBe(false)
+  })
+
+  test("a hung worktree reader cannot hold the missions read past its cap", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ isolation: "worktree", worktree: validWorktree() }))
+    const started = Date.now()
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: ledgerFor({}),
+        readWorktreeState: () => new Promise(() => {}),
+        deadlineMs: 600,
+      },
+      "ses_main",
+    )
+    expect(Date.now() - started).toBeLessThan(600)
+    expect(output.missions).toHaveLength(1)
+    expect("commitsAhead" in output.missions[0]!.worktree!).toBe(false)
+  })
+})
+
+describe("missions timeline coordinator and total", () => {
+  const rates = new Map<string, ModelRates>([
+    ["openai/gpt-4o", { input: 2, output: 10 }],
+  ])
+
+  test("a host coordinator cost is added to the worker total", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({
+              usage: { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+              cost: 0.1,
+              sessionModel: "openai/gpt-4o",
+            }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates,
+      coordinatorCost: resolveCoordinatorCost(
+        { model: "openai/gpt-4o", cost: 0.5 },
+        rates,
+      ),
+    })
+    expect(timeline.coordinator).toMatchObject({
+      model: "openai/gpt-4o",
+      cost: 0.5,
+      costSource: "host",
+    })
+    expect(timeline.total).toEqual({
+      cost: 0.6,
+      includesCoordinator: true,
+      estimated: false,
+      listPrice: false,
+      partial: false,
+    })
+  })
+
+  test("an estimated coordinator cost is labelled and counted", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [],
+      runsTruncated: false,
+      rates,
+      coordinatorCost: resolveCoordinatorCost(
+        {
+          model: "openai/gpt-4o",
+          cost: 0,
+          tokens: 1_000_000,
+          usage: {
+            input: 1_000_000,
+            output: 0,
+            reasoning: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+          },
+        },
+        rates,
+      ),
+    })
+    expect(timeline.coordinator?.costSource).toBe("estimated")
+    expect(timeline.coordinator?.cost).toBeCloseTo(2, 10)
+    expect(timeline.total).toMatchObject({
+      includesCoordinator: true,
+      estimated: true,
+      listPrice: false,
+    })
+  })
+
+  test("a list-priced coordinator estimate sets total.listPrice", () => {
+    const listRates = new Map<string, ModelRates>([
+      [
+        "claude-agent/fable",
+        {
+          input: 8,
+          output: 40,
+          cacheRead: 0.2,
+          cacheWrite: 10,
+          listPriceFrom: "amazon-bedrock/claude-fable",
+        },
+      ],
+    ])
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [],
+      runsTruncated: false,
+      rates: listRates,
+      coordinatorCost: resolveCoordinatorCost(
+        {
+          model: "claude-agent/fable#medium",
+          cost: 0,
+          tokens: 1_000_000,
+          usage: {
+            input: 1_000_000,
+            output: 0,
+            reasoning: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+          },
+        },
+        listRates,
+      ),
+    })
+    expect(timeline.coordinator?.costBasis).toBe("list-price")
+    expect(timeline.coordinator?.costSource).toBe("estimated")
+    expect(timeline.total.listPrice).toBe(true)
+  })
+
+  test("an unknown coordinator cost is omitted with a reason, never zero", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({
+              usage: { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+              cost: 0.25,
+              sessionModel: "openai/gpt-4o",
+            }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates,
+      coordinatorCost: resolveCoordinatorCost({ tokens: 500 }, rates),
+    })
+    expect("cost" in timeline.coordinator!).toBe(false)
+    expect(timeline.coordinator?.costReason).toContain("no token breakdown")
+    expect(timeline.total.cost).toBe(0.25)
+    expect(timeline.total.includesCoordinator).toBe(false)
+    expect(timeline.total.partial).toBe(true)
+  })
+
+  test("a workers-only total says it excludes the coordinator", () => {
+    const timeline = buildMissionTimeline({
+      mission: missionRecord(),
+      runs: [
+        run({
+          orders: [
+            order({
+              usage: { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+              cost: 0.25,
+              sessionModel: "openai/gpt-4o",
+            }),
+          ],
+        }),
+      ],
+      runsTruncated: false,
+      rates,
+    })
+    expect("coordinator" in timeline).toBe(false)
+    expect(timeline.total.cost).toBe(0.25)
+    expect(timeline.total.includesCoordinator).toBe(false)
+    expect(timeline.total.partial).toBe(true)
+  })
+
+  test("a hung coordinator reader is cut at the deadline with a reason", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const started = Date.now()
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: ledgerFor({}),
+        readCoordinatorUsage: () => new Promise(() => {}),
+        deadlineMs: 150,
+      },
+      "ses_main",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(output.missions).toHaveLength(1)
+    const coordinator = output.missions[0]!.coordinator!
+    expect(coordinator.costReason).toBe("coordinator session not read (deadline)")
+    expect("cost" in coordinator).toBe(false)
+    expect(output.missions[0]!.total.includesCoordinator).toBe(false)
+  })
+
+  test("a failing coordinator reader is reported as unreadable", async () => {
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    const output = await readMissionsTimeline(
+      {
+        missions: store,
+        ledger: ledgerFor({}),
+        readCoordinatorUsage: async () => {
+          throw new Error("host unavailable")
+        },
+      },
+      "ses_main",
+    )
+    expect(output.missions[0]!.coordinator?.costReason).toBe(
+      "coordinator session unreadable",
+    )
+    expect(output.missions[0]!.total.includesCoordinator).toBe(false)
   })
 })

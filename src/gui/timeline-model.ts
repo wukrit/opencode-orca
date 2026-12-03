@@ -4,6 +4,9 @@ import { shortModel } from "./format.ts"
 /** The three rails: the human's main session, the coordinator, and its workers. */
 export type TimelineLane = "main" | "coordinator" | "workers"
 
+/** Stored verification outcomes, including the non-proof `reviewed` outcome. */
+export type TimelineVerdict = NonNullable<TimelineOrder["verdict"]>
+
 export type TimelineEventKind =
   | "delegated"
   | "dispatched"
@@ -29,8 +32,10 @@ export interface TimelineEvent {
   orderID?: string
   decisionID?: string
   noticeKind?: "stalled" | "failed"
-  verdict?: "verified" | "unverified" | "failed"
+  verdict?: TimelineVerdict
   outcome?: "verified" | "unverified" | "failed"
+  /** A read-only `orca_fanout` run: it carries no proof verdict. */
+  fanout?: true
   count?: number
   role?: string
   mixedRoles?: boolean
@@ -55,6 +60,11 @@ export interface TimelineWorkerBar {
   usage?: TimelineUsage
   cost?: number
   costSource?: "host" | "estimated"
+  costBasis?: "list-price"
+  /** Stored per-order outcome; `reviewed` is not a proof verdict. */
+  verdict?: TimelineVerdict
+  /** The order declared no files, so its report was reviewed rather than proven. */
+  reportOnly?: boolean
   childSessionID?: string
   model?: string
   stale?: boolean
@@ -556,6 +566,32 @@ function orderStatusExtends(order: TimelineOrder): boolean {
   return order.stage === "running" || order.stage === "verifying" || order.stage === "needs-input"
 }
 
+/** The visible worker state, including the report-only and reviewed outcomes. */
+export type WorkerOutcome =
+  | "stale"
+  | "queued"
+  | "running"
+  | "report"
+  | "returned"
+  | "verifying"
+  | "verified"
+  | "reviewed"
+  | "failed"
+  | "needs-input"
+
+/**
+ * A reviewed report is its own outcome, never unverified proof. A report-only
+ * order that has returned but is not reviewed reads as a report awaiting review.
+ */
+export function workerOutcome(
+  bar: Pick<TimelineWorkerBar, "stale" | "status" | "verdict" | "reportOnly">,
+): WorkerOutcome {
+  if (bar.stale) return "stale"
+  if (bar.verdict === "reviewed") return "reviewed"
+  if (bar.reportOnly && bar.status === "returned") return "report"
+  return bar.status
+}
+
 /** Build one mission's deterministic, presentation-ready timeline. */
 export function buildTimeline(
   mission: MissionTimeline,
@@ -634,7 +670,15 @@ export function buildTimeline(
       }
     }
 
-    if (finite(run.verifiedAt) || run.verdict !== undefined) {
+    // A fan-out run is read-only, so it is shown as its own event even when it
+    // has no proof verdict, and it never borrows an unverified outcome.
+    const fanout = run.fanout === true
+    const verdict: TimelineVerdict | undefined = fanout
+      ? run.verdict === "reviewed"
+        ? "reviewed"
+        : undefined
+      : run.verdict
+    if (fanout || finite(run.verifiedAt) || verdict !== undefined) {
       const at = timeAt(run.verifiedAt, latestReturn ?? runCreated)
       push({
         id: `run:${run.id}:verify`,
@@ -643,7 +687,8 @@ export function buildTimeline(
         lane: "coordinator",
         wakeup: false,
         runID: run.id,
-        verdict: run.verdict,
+        ...(verdict !== undefined ? { verdict } : {}),
+        ...(fanout ? { fanout: true as const } : {}),
       })
     }
   }
@@ -770,6 +815,9 @@ export function buildTimeline(
       ...(interval.order.usage !== undefined ? { usage: interval.order.usage } : {}),
       ...(interval.order.cost !== undefined ? { cost: interval.order.cost } : {}),
       ...(interval.order.costSource !== undefined ? { costSource: interval.order.costSource } : {}),
+      ...(interval.order.costBasis !== undefined ? { costBasis: interval.order.costBasis } : {}),
+      ...(interval.order.verdict !== undefined ? { verdict: interval.order.verdict } : {}),
+      ...(interval.order.reportOnly === true ? { reportOnly: true } : {}),
       ...(interval.order.childSessionID !== undefined
         ? { childSessionID: interval.order.childSessionID }
         : {}),

@@ -45,7 +45,15 @@ function mission(id = "mis_1", state: MissionTimeline["state"] = "running"): Mis
     updatedAt: 2,
     decisions: [],
     notices: [],
-    totals: { usageKnown: 0, usageUnknown: 0, costKnown: 0, costUnknown: 0, costEstimated: 0 },
+    totals: {
+      usageKnown: 0,
+      usageUnknown: 0,
+      costKnown: 0,
+      costUnknown: 0,
+      costEstimated: 0,
+      costListPrice: 0,
+    },
+    total: { includesCoordinator: false, estimated: false, listPrice: false, partial: true },
     runs: [],
   }
 }

@@ -216,7 +216,7 @@ export interface OrderView {
   /** Host-reported cumulative USD cost of the bound child. A real `0` is kept. */
   cost?: number
   childSessionID?: string
-  verdict?: Verdict
+  verdict?: VerificationVerdict
   note?: string
   checks?: CheckResult[]
   reasons?: string[]
@@ -473,10 +473,9 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
           ? { childSessionID: order.childSessionID }
           : {}),
         // `reviewed` is a report-only outcome, not a proof verdict. The RPC
-        // contract for this view publishes only the three proof verdicts, so a
-        // reviewed order is shown without a verdict; its `verify` evidence (and
-        // status.ts's `recorded` marker) still carries the review.
-        ...(!stale && order.verify !== undefined && order.verify.verdict !== "reviewed"
+        // contract publishes it alongside the proof verdicts so the panel can
+        // show a reviewed report rather than silently dropping its evidence.
+        ...(!stale && order.verify !== undefined
           ? { verdict: order.verify.verdict }
           : {}),
         ...(order.note !== undefined ? { note: order.note } : {}),

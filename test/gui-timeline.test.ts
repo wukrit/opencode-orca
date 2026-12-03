@@ -29,6 +29,7 @@ import {
   timelineLayout,
   wakeupConnector,
   workerBarLeft,
+  workerOutcome,
 } from "../src/gui/timeline-model.ts"
 
 function order(id: string, stage: TimelineOrder["stage"], extra: Partial<TimelineOrder> = {}): TimelineOrder {
@@ -56,7 +57,15 @@ function mission(overrides: Partial<MissionTimeline> = {}): MissionTimeline {
     updatedAt: 100_000,
     decisions: [],
     notices: [],
-    totals: { usageKnown: 0, usageUnknown: 0, costKnown: 0, costUnknown: 0, costEstimated: 0 },
+    totals: {
+      usageKnown: 0,
+      usageUnknown: 0,
+      costKnown: 0,
+      costUnknown: 0,
+      costEstimated: 0,
+      costListPrice: 0,
+    },
+    total: { includesCoordinator: false, estimated: false, listPrice: false, partial: true },
     runs: [],
     ...overrides,
   }
@@ -598,6 +607,112 @@ describe("buildTimeline", () => {
     expect(timeline.overflowCount).toBe(3)
     expect(timeline.columns).toBe(4)
     expect(timeline.bars.filter((bar) => bar.overflow)).toHaveLength(3)
+  })
+})
+
+describe("reviewed and fan-out runs", () => {
+  test("a reviewed run gets a reviewed coordinator event, not unverified", () => {
+    const timeline = buildTimeline(
+      mission({
+        runs: [
+          run(
+            "run_1",
+            1_000,
+            [
+              order("r1", "returned", {
+                reportOnly: true,
+                verdict: "reviewed",
+                startedAt: 2_000,
+                returnedAt: 5_000,
+              }),
+            ],
+            { verdict: "reviewed", verifiedAt: 6_000 },
+          ),
+        ],
+      }),
+      { now: 10_000 },
+    )
+    const verify = timeline.events.find((event) => event.kind === "verify")!
+    expect(verify.verdict).toBe("reviewed")
+    expect(verify.lane).toBe("coordinator")
+    expect(verify.wakeup).toBe(false)
+    expect(verify.fanout).toBeUndefined()
+  })
+
+  test("report-only worker bars read as Reviewed or Report, never Unverified", () => {
+    const timeline = buildTimeline(
+      mission({
+        runs: [
+          run("run_1", 1_000, [
+            order("reviewed", "returned", {
+              reportOnly: true,
+              verdict: "reviewed",
+              startedAt: 2_000,
+              returnedAt: 5_000,
+            }),
+            order("awaiting", "returned", {
+              reportOnly: true,
+              startedAt: 2_000,
+              returnedAt: 5_000,
+            }),
+            order("returned", "returned", { startedAt: 2_000, returnedAt: 5_000 }),
+            order("verified", "verified", {
+              startedAt: 2_000,
+              returnedAt: 5_000,
+              verdict: "verified",
+            }),
+          ]),
+        ],
+      }),
+      { now: 10_000 },
+    )
+    const byID = new Map(timeline.bars.map((bar) => [bar.orderID, bar]))
+    expect(workerOutcome(byID.get("reviewed")!)).toBe("reviewed")
+    expect(workerOutcome(byID.get("awaiting")!)).toBe("report")
+    expect(workerOutcome(byID.get("returned")!)).toBe("returned")
+    expect(workerOutcome(byID.get("verified")!)).toBe("verified")
+    expect(byID.get("reviewed")!.verdict).toBe("reviewed")
+    expect(byID.get("awaiting")!.reportOnly).toBe(true)
+    // A run without proof evidence still produces no verify event.
+    expect(timeline.events.some((event) => event.kind === "verify")).toBe(false)
+  })
+
+  test("a fan-out run is its own event and never unverified proof", () => {
+    const timeline = buildTimeline(
+      mission({
+        runs: [
+          run("run_1", 1_000, [
+            order("f1", "returned", { startedAt: 2_000, returnedAt: 5_000 }),
+            order("f2", "running", { startedAt: 2_000 }),
+          ], { fanout: true }),
+        ],
+      }),
+      { now: 10_000 },
+    )
+    const verify = timeline.events.find((event) => event.kind === "verify")!
+    expect(verify.fanout).toBe(true)
+    expect(verify.verdict).toBeUndefined()
+    expect(timeline.events.some((event) => event.verdict === "unverified")).toBe(false)
+
+    const reviewed = buildTimeline(
+      mission({
+        runs: [
+          run("run_1", 1_000, [order("f1", "returned", { returnedAt: 5_000 })], {
+            fanout: true,
+            verdict: "reviewed",
+            verifiedAt: 6_000,
+          }),
+        ],
+      }),
+      { now: 10_000 },
+    )
+    expect(reviewed.events.find((event) => event.kind === "verify")!.verdict).toBe("reviewed")
+  })
+
+  test("stale still wins over a stored reviewed verdict", () => {
+    expect(
+      workerOutcome({ stale: true, status: "returned", verdict: "reviewed", reportOnly: true }),
+    ).toBe("stale")
   })
 })
 

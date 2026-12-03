@@ -9,11 +9,14 @@
 export type {
   MissionTimeline,
   MissionsOutput,
+  TimelineCoordinator,
   TimelineDecision,
   TimelineNotice,
   TimelineOrder,
   TimelineRun,
   TimelineStage,
+  TimelineTotal,
   TimelineTotals,
   TimelineUsage,
+  TimelineWorktree,
 } from "../orca/timeline.ts"

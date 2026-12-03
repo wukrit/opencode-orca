@@ -18,7 +18,7 @@ import type { MissionLookup, MissionRef } from "./authority.ts"
 import { resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import type { Decision, Order, Run, Stage, TokenBreakdown } from "./types.ts"
-import { STATUS_RUN_LIMIT } from "./ledger.ts"
+import { STATUS_RUN_HARD_CAP, STATUS_RUN_LIMIT } from "./ledger.ts"
 import type { StatusLedgerStore } from "./ledger.ts"
 import type { ModelRates } from "./pricing.ts"
 import { loadRates, resolveCost } from "./pricing.ts"
@@ -45,14 +45,23 @@ export const STATUS_MAX_MODEL_CHARS = 160
 /** Most mission entries one main-session status read may fan out to. */
 export const STATUS_MISSION_LIMIT = 20
 /**
- * Per-active-mission run-body cap. `listForStatus` clamps every call to
- * 1..`STATUS_RUN_LIMIT`, so this is the hard ceiling for one mission read.
- * An active mission is read with the full cap instead of a fair share.
+ * Hard ceiling for one active mission's run bodies. An opt-in
+ * `listForStatus` read may go past the default `STATUS_RUN_LIMIT` (20) up to
+ * this documented cap; an active mission is read with the full cap instead of
+ * a fair share.
  */
-export const STATUS_ACTIVE_MISSION_RUN_CAP = STATUS_RUN_LIMIT
+export const STATUS_ACTIVE_RUN_HARD_CAP = STATUS_RUN_HARD_CAP
+/**
+ * Per-active-mission run-body cap. Equal to the documented
+ * `STATUS_ACTIVE_RUN_HARD_CAP`; kept as a named alias because the bounds block
+ * and existing callers report the active cap under this name.
+ */
+export const STATUS_ACTIVE_MISSION_RUN_CAP = STATUS_ACTIVE_RUN_HARD_CAP
 /**
  * Total run bodies one main-session status read may open across all roots.
- * Kept above the per-active-mission cap so one full mission never starves.
+ * Equal to the active-mission hard cap: a single active mission may spend the
+ * whole read, and finished or legacy roots share only what it leaves. Raising
+ * the active cap above this would make the advertised bound a lie.
  */
 export const STATUS_TOTAL_RUN_BUDGET = 60
 /** Wall-clock bound for the whole main-session status read. */
@@ -339,9 +348,12 @@ export interface StatusSummary {
 }
 
 export interface StatusBounds {
+  /** Default per-root run cap for ordinary (non-active) reads. */
   maxRuns: number
   maxMissions: number
+  /** Hard ceiling for one active mission's run bodies. */
   maxActiveMissionRuns: number
+  /** Total run bodies one main-session read may open across all roots. */
   maxTotalRuns: number
   maxStatusMs: number
   maxOrdersPerRun: number
@@ -1235,8 +1247,9 @@ function raceDeadline<T>(task: Promise<T>, remainingMs: number): Promise<Deadlin
 
 /**
  * A main-session read selects EVERY active mission first, reads each with the
- * full per-mission cap, and only then spends what is left on finished missions
- * (newest first, fair share each) and finally on legacy main-rooted runs.
+ * full per-mission hard cap (`STATUS_ACTIVE_RUN_HARD_CAP`, currently 60), and
+ * only then spends what is left on finished missions (newest first, fair share
+ * each) and finally on legacy main-rooted runs.
  *
  * The whole read is bounded by a total run-body budget and a wall-clock
  * deadline. Every root not reached is counted in `omitted` with an honest
@@ -1340,13 +1353,17 @@ export async function buildMainStatusOutput(
   const readRoot = async (
     rootSessionID: string,
     take: number,
+    readOptions?: { maxLimit?: number },
   ): Promise<Awaited<ReturnType<StatusLedgerStore["listForStatus"]>> | undefined> => {
     const remainingMs = deadlineAt - now()
     if (remainingMs <= 0) {
       deadlineHit = true
       return undefined
     }
-    const raced = await raceStatusRead(store.listForStatus(rootSessionID, take), remainingMs)
+    const raced = await raceStatusRead(
+      store.listForStatus(rootSessionID, take, readOptions),
+      remainingMs,
+    )
     if (raced.kind === "deadline") {
       deadlineHit = true
       return undefined
@@ -1358,7 +1375,8 @@ export async function buildMainStatusOutput(
   }
 
   // Phase 1: every readable active mission, full per-mission cap, never a fair
-  // share.
+  // share. The opt-in `maxLimit` lets the ledger open past its default clamp
+  // while the total run budget still bounds the whole read.
   for (const mission of readableActive) {
     if (deadlineHit) break
     if (remaining <= 0) {
@@ -1366,7 +1384,7 @@ export async function buildMainStatusOutput(
       break
     }
     const take = Math.min(activeCap, remaining)
-    const snapshot = await readRoot(mission.coordinatorSessionID, take)
+    const snapshot = await readRoot(mission.coordinatorSessionID, take, { maxLimit: activeCap })
     if (!snapshot) break
     snapshots.set(mission.id, snapshot)
     // The cap hit is about the mission's own indexed run count, not about how

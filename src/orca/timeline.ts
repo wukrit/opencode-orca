@@ -15,8 +15,11 @@
  */
 
 import type { MissionRecord, MissionRef, MissionState } from "./mission.ts"
+import { isValidWorktreeRecord } from "./mission/worktree.ts"
 import type { StatusLedgerStore } from "./ledger.ts"
 import {
+  STATUS_COORDINATOR_READ_CONCURRENCY,
+  STATUS_COORDINATOR_READ_TIMEOUT_MS,
   STATUS_MAX_GOAL_CHARS,
   STATUS_MAX_MODEL_CHARS,
   STATUS_MAX_ORDERS_PER_RUN,
@@ -25,9 +28,13 @@ import {
   reportedUsage,
 } from "./status.ts"
 import { STATUS_RUN_LIMIT } from "./ledger.ts"
+import type { CoordinatorCost } from "./final-usage.ts"
+import { resolveCoordinatorCost } from "./final-usage.ts"
 import type { ModelRates } from "./pricing.ts"
 import { resolveCost } from "./pricing.ts"
-import type { Order, Run, Stage, TokenBreakdown, Verdict } from "./types.ts"
+import { isReportOnlyOrder, isReviewedOrder } from "./report-only.ts"
+import type { Order, Run, Stage, TokenBreakdown, VerificationVerdict } from "./types.ts"
+import type { SessionUsage } from "./usage.ts"
 
 export const TIMELINE_MISSION_LIMIT = STATUS_MISSION_LIMIT
 export const TIMELINE_RUN_LIMIT = STATUS_RUN_LIMIT
@@ -43,6 +50,14 @@ export const TIMELINE_BUDGET_MS = 1_500
 /** Most decision/notice rows one mission timeline carries. */
 export const TIMELINE_MAX_DECISIONS = 50
 export const TIMELINE_MAX_NOTICES = 2
+/** Longest worktree branch/directory/base-branch text projected onto a mission. */
+export const TIMELINE_MAX_WORKTREE_CHARS = 400
+/** Per-mission cap for the optional async worktree-state read. */
+export const TIMELINE_WORKTREE_STATE_TIMEOUT_MS = 250
+/** Per-coordinator usage cap, matching the status read. */
+export const TIMELINE_COORDINATOR_READ_TIMEOUT_MS = STATUS_COORDINATOR_READ_TIMEOUT_MS
+/** Most coordinator usage reads one missions read runs at once. */
+export const TIMELINE_COORDINATOR_READ_CONCURRENCY = STATUS_COORDINATOR_READ_CONCURRENCY
 
 export interface TimelineUsage {
   input: number
@@ -62,6 +77,8 @@ export interface TimelineTotals {
   costKnown: number
   costUnknown: number
   costEstimated: number
+  /** Known orders whose estimate came from another provider's list price. */
+  costListPrice: number
 }
 
 export type TimelineStage = Stage
@@ -81,6 +98,12 @@ export interface TimelineOrder {
   usage?: TimelineUsage
   cost?: number
   costSource?: "host" | "estimated"
+  /** `list-price` when the estimate borrowed another provider's catalog price. */
+  costBasis?: "list-price"
+  /** Stored per-order verification outcome; `reviewed` is not a proof verdict. */
+  verdict?: VerificationVerdict
+  /** The order declared no files, so its report was reviewed rather than proven. */
+  reportOnly?: true
   /**
    * The tree changed after verification. Declared for the contract but never
    * produced today: this read does not consult the VCS tree, so staleness is
@@ -93,9 +116,48 @@ export interface TimelineRun {
   id: string
   createdAt: number
   verifiedAt?: number
-  verdict?: Verdict
+  verdict?: VerificationVerdict
+  /** True for a read-only `orca_fanout` run; it carries no proof verdict. */
+  fanout?: true
   orders: TimelineOrder[]
   ordersTruncated?: boolean
+}
+
+/** The coordinator's own session model, usage and cost, when readable. */
+export interface TimelineCoordinator {
+  model?: string
+  usage?: TimelineUsage
+  /** Resolved USD cost; omitted when unknown, never a fabricated zero. */
+  cost?: number
+  costSource?: "host" | "estimated"
+  /** `list-price` when the estimate borrowed another provider's catalog price. */
+  costBasis?: "list-price"
+  /** Short reason the cost is unknown; omitted when the figure is known. */
+  costReason?: string
+}
+
+/**
+ * Worker cost plus the coordinator cost when it is known. `includesCoordinator`
+ * is false when the coordinator figure is missing, so a workers-only number is
+ * never presented as the whole mission total.
+ */
+export interface TimelineTotal {
+  cost?: number
+  includesCoordinator: boolean
+  estimated: boolean
+  listPrice: boolean
+  partial: boolean
+}
+
+/** The persisted mission worktree plus optional read-time state. */
+export interface TimelineWorktree {
+  branch: string
+  directory: string
+  baseBranch?: string
+  /** Only present when an injected async reader produced it in time. */
+  commitsAhead?: number
+  /** Only present when an injected async reader produced it in time. */
+  uncommitted?: boolean
 }
 
 export interface TimelineDecision {
@@ -120,6 +182,10 @@ export interface MissionTimeline {
   coordinatorSessionID: string
   coordinatorModel?: string
   mainModel?: string
+  /** Persisted isolation; omitted for legacy records that never stored it. */
+  isolation?: "shared" | "worktree"
+  /** Present only for a valid worktree-isolated mission record. */
+  worktree?: TimelineWorktree
   createdAt: number
   updatedAt: number
   decisions: TimelineDecision[]
@@ -128,7 +194,12 @@ export interface MissionTimeline {
   notices: TimelineNotice[]
   /** Resume times, newest last, when the store persists them. */
   resumedAt?: number[]
+  /** The coordinator's own session usage and cost, read separately. */
+  coordinator?: TimelineCoordinator
+  /** Worker totals only; never includes the coordinator. */
   totals: TimelineTotals
+  /** Worker cost plus coordinator cost when it is known. */
+  total: TimelineTotal
   /** Oldest first. */
   runs: TimelineRun[]
   runsTruncated?: boolean
@@ -163,6 +234,26 @@ export interface TimelineDeps {
    * host client the status tool uses. Absent or failing means unknown.
    */
   readModel?: (sessionID: string) => Promise<string | undefined>
+  /**
+   * Read the coordinator session's own usage within `timeoutMs`, using the same
+   * bounded host read `orca_status` uses. Absent or failing means unknown.
+   */
+  readCoordinatorUsage?: (
+    coordinatorSessionID: string,
+    timeoutMs: number,
+  ) => Promise<SessionUsage | undefined>
+  /**
+   * Optional async worktree-state read. It must not synchronously shell out on
+   * the RPC path; the caller wires a bounded async adapter. Absent means
+   * `commitsAhead`/`uncommitted` are simply omitted.
+   */
+  readWorktreeState?: (
+    mission: MissionRecord,
+    timeoutMs: number,
+  ) => Promise<
+    | { commitsAhead?: number; uncommitted?: boolean | number }
+    | undefined
+  >
   /** Absolute deadline shared with the caller (for example model catalog read). */
   deadlineAt?: number
   deadlineMs?: number
@@ -182,7 +273,12 @@ const STAGES: ReadonlySet<string> = new Set([
   "needs-input",
 ])
 
-const VERDICTS: ReadonlySet<string> = new Set(["verified", "unverified", "failed"])
+const VERDICTS: ReadonlySet<string> = new Set([
+  "verified",
+  "unverified",
+  "failed",
+  "reviewed",
+])
 
 function clip(value: unknown, max: number, flags: TextFlags): string {
   if (typeof value !== "string") return ""
@@ -242,6 +338,43 @@ function withinDeadline<T>(task: Promise<T>, ms: number): Promise<T | undefined>
   })
 }
 
+type CoordinatorRead =
+  | { kind: "absent" }
+  | { kind: "value"; value: SessionUsage | undefined }
+  | { kind: "deadline" }
+  | { kind: "error" }
+
+/** Race one coordinator usage read against its cap and the overall deadline. */
+function raceCoordinatorUsage(
+  read: Promise<SessionUsage | undefined>,
+  remainingMs: number,
+): Promise<CoordinatorRead> {
+  return new Promise((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      void read.catch(() => undefined)
+      resolve({ kind: "deadline" })
+    }, Math.max(0, remainingMs))
+
+    read.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ kind: "value", value })
+      },
+      () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ kind: "error" })
+      },
+    )
+  })
+}
+
 function emptyTotals(): TimelineTotals {
   return {
     usageKnown: 0,
@@ -249,6 +382,7 @@ function emptyTotals(): TimelineTotals {
     costKnown: 0,
     costUnknown: 0,
     costEstimated: 0,
+    costListPrice: 0,
   }
 }
 
@@ -284,6 +418,7 @@ function addOrderTotals(
     totals.costKnown += 1
     totals.cost = (totals.cost ?? 0) + resolved.cost
     if (resolved.source === "estimated") totals.costEstimated += 1
+    if (resolved.basis === "list-price") totals.costListPrice += 1
   }
 }
 
@@ -301,6 +436,10 @@ function orderView(
   const createdAt = finiteNumber(order.createdAt)
   const startedAt = finiteNumber(order.startedAt)
   const returnedAt = finiteNumber(order.returnedAt)
+  const storedVerdict: VerificationVerdict | undefined =
+    typeof order.verify?.verdict === "string" && VERDICTS.has(order.verify.verdict)
+      ? (order.verify.verdict as VerificationVerdict)
+      : undefined
   return {
     id: typeof order.id === "string" ? order.id : "",
     goal: clip(order.goal, TIMELINE_MAX_GOAL_CHARS, flags),
@@ -318,8 +457,11 @@ function orderView(
       ? {
           cost: resolved.cost,
           ...(resolved.source !== null ? { costSource: resolved.source } : {}),
+          ...(resolved.basis === "list-price" ? { costBasis: resolved.basis } : {}),
         }
       : {}),
+    ...(storedVerdict !== undefined ? { verdict: storedVerdict } : {}),
+    ...(isReportOnlyOrder(order) ? { reportOnly: true as const } : {}),
   }
 }
 
@@ -328,11 +470,23 @@ function orderView(
  * persist the run-level verdict on `orca_verify`; legacy records derive it from
  * the per-order verdicts they do have, and with no evidence at all it is
  * omitted rather than guessed.
+ *
+ * A report-only run whose orders are all reviewed derives `reviewed` (reusing
+ * the shared report-only helpers). A fan-out run is read-only and never shows a
+ * proof verdict: only the non-proof `reviewed` outcome is passed through.
  */
-function runVerdict(run: Run): Verdict | undefined {
-  if (typeof run.verdict === "string" && VERDICTS.has(run.verdict)) {
-    return run.verdict as Verdict
+function runVerdict(run: Run): VerificationVerdict | undefined {
+  const stored =
+    typeof run.verdict === "string" && VERDICTS.has(run.verdict)
+      ? (run.verdict as VerificationVerdict)
+      : undefined
+  if (run.fanout === true) {
+    if (stored === "reviewed") return "reviewed"
+    return isReviewedReportRun(run) ? "reviewed" : undefined
   }
+  if (stored !== undefined) return stored
+  if (isReviewedReportRun(run)) return "reviewed"
+
   const verifies = run.orders
     .map((order) => order.verify)
     .filter((verify): verify is NonNullable<Order["verify"]> => verify !== undefined)
@@ -343,6 +497,15 @@ function runVerdict(run: Run): Verdict | undefined {
     verifies.every((verify) => verify.verdict === "verified") &&
     verifies.every((verify) => (verify.unattributed ?? []).length === 0)
   return allVerified ? "verified" : "unverified"
+}
+
+/** A run made only of reviewed, report-only orders: the shared `reviewed` case. */
+function isReviewedReportRun(run: Run): boolean {
+  return (
+    run.orders.length > 0 &&
+    run.orders.every(isReportOnlyOrder) &&
+    run.orders.every(isReviewedOrder)
+  )
 }
 
 function runVerifiedAt(run: Run): number | undefined {
@@ -375,6 +538,7 @@ function runView(
       createdAt: criteria ?? 0,
       ...(verifiedAt !== undefined ? { verifiedAt } : {}),
       ...(verdict !== undefined ? { verdict } : {}),
+      ...(run.fanout === true ? { fanout: true as const } : {}),
       orders: selected.map((order) => orderView(order, flags, rates)),
       ...(run.orders.length > selected.length ? { ordersTruncated: true } : {}),
     },
@@ -388,6 +552,7 @@ function mergeTotals(target: TimelineTotals, source: TimelineTotals): void {
   target.costKnown += source.costKnown
   target.costUnknown += source.costUnknown
   target.costEstimated += source.costEstimated
+  target.costListPrice += source.costListPrice
   if (source.usage !== undefined) {
     const sum = target.usage ?? {
       input: 0,
@@ -478,6 +643,92 @@ function resumedView(mission: MissionRecord): number[] | undefined {
   return times.length > 0 ? times.slice(-TIMELINE_MAX_RESUMED_AT) : undefined
 }
 
+/**
+ * The persisted worktree record, projected only for a valid worktree mission.
+ * Read-time `commitsAhead`/`uncommitted` are attached separately by the caller
+ * when an injected async reader produced them within its cap.
+ */
+function worktreeView(
+  mission: MissionRecord,
+  flags: TextFlags,
+): TimelineWorktree | undefined {
+  if (mission.isolation !== "worktree") return undefined
+  const worktree = mission.worktree
+  if (!isValidWorktreeRecord(worktree)) return undefined
+  const branch = clip(worktree.branch, TIMELINE_MAX_WORKTREE_CHARS, flags)
+  const directory = clip(worktree.directory, TIMELINE_MAX_WORKTREE_CHARS, flags)
+  const baseBranch =
+    typeof worktree.baseBranch === "string" && worktree.baseBranch.trim() !== ""
+      ? clip(worktree.baseBranch, TIMELINE_MAX_WORKTREE_CHARS, flags)
+      : undefined
+  return {
+    branch,
+    directory,
+    ...(baseBranch !== undefined ? { baseBranch } : {}),
+  }
+}
+
+/** A coordinator that was never read, with the same reason vocabulary as status. */
+function unreadCoordinator(reason: string): CoordinatorCost {
+  return {
+    model: null,
+    usage: null,
+    cost: null,
+    costSource: null,
+    costBasis: null,
+    ratesFrom: null,
+    costReason: reason,
+  }
+}
+
+/** One coordinator's resolved cost as an additive, fully optional view. */
+function coordinatorView(cost: CoordinatorCost, flags: TextFlags): TimelineCoordinator {
+  const model =
+    cost.model === null ? "" : clip(cost.model, TIMELINE_MAX_MODEL_CHARS, flags)
+  const reason =
+    cost.costReason === null ? "" : clip(cost.costReason, TIMELINE_MAX_MODEL_CHARS, flags)
+  return {
+    ...(model.length > 0 ? { model } : {}),
+    ...(cost.usage !== null ? { usage: { ...cost.usage } } : {}),
+    ...(cost.cost !== null ? { cost: cost.cost } : {}),
+    ...(cost.costSource !== null ? { costSource: cost.costSource } : {}),
+    ...(cost.costBasis !== null ? { costBasis: cost.costBasis } : {}),
+    ...(reason.length > 0
+      ? { costReason: reason }
+      : cost.costReason !== null
+        ? { costReason: "cost unavailable" }
+        : {}),
+  }
+}
+
+/**
+ * Worker cost plus coordinator cost when known, mirroring `StatusTotalCost`.
+ * A workers-only figure is only returned with `includesCoordinator: false`.
+ */
+function missionTotal(
+  totals: TimelineTotals,
+  coordinator: TimelineCoordinator | undefined,
+  workerRunsComplete: boolean,
+): TimelineTotal {
+  const includesCoordinator = coordinator?.cost !== undefined
+  const cost = includesCoordinator
+    ? (totals.cost ?? 0) + (coordinator.cost as number)
+    : totals.costKnown > 0
+      ? totals.cost
+      : undefined
+  return {
+    ...(cost !== undefined ? { cost } : {}),
+    includesCoordinator,
+    estimated:
+      totals.costEstimated > 0 ||
+      (includesCoordinator && coordinator.costSource === "estimated"),
+    listPrice:
+      totals.costListPrice > 0 ||
+      (includesCoordinator && coordinator.costBasis === "list-price"),
+    partial: !includesCoordinator || totals.costUnknown > 0 || !workerRunsComplete,
+  }
+}
+
 export interface MissionTimelineInput {
   mission: MissionRecord
   runs: readonly Run[]
@@ -485,6 +736,10 @@ export interface MissionTimelineInput {
   rates: ReadonlyMap<string, ModelRates>
   coordinatorModel?: string
   mainModel?: string
+  /** Already-resolved coordinator cost, when the caller read it. */
+  coordinatorCost?: CoordinatorCost
+  /** Read-time worktree state, when an injected async reader produced it. */
+  worktreeState?: { commitsAhead?: number; uncommitted?: boolean | number }
 }
 
 /** Pure projection from an already-read mission and its root-scoped runs. */
@@ -511,8 +766,27 @@ export function buildMissionTimeline(input: MissionTimelineInput): MissionTimeli
   const notices = noticeViews(mission)
   const final = finalView(mission)
   const resumedAt = resumedView(mission)
+  const worktree = worktreeView(mission, flags)
+  if (worktree !== undefined && input.worktreeState !== undefined) {
+    const ahead = nonNegative(input.worktreeState.commitsAhead)
+    if (ahead !== undefined) worktree.commitsAhead = ahead
+    const uncommitted = input.worktreeState.uncommitted
+    if (typeof uncommitted === "boolean") worktree.uncommitted = uncommitted
+    else if (
+      typeof uncommitted === "number" &&
+      Number.isFinite(uncommitted) &&
+      uncommitted >= 0
+    ) {
+      worktree.uncommitted = uncommitted > 0
+    }
+  }
+  const coordinator =
+    input.coordinatorCost !== undefined
+      ? coordinatorView(input.coordinatorCost, flags)
+      : undefined
+  const total = missionTotal(totals, coordinator, !input.runsTruncated)
   // Compute partial only after every projection (run orders, decisions, goal,
-  // notices) has had a chance to clip or truncate something.
+  // notices, coordinator, worktree) has had a chance to clip or truncate.
   const partial =
     input.runsTruncated ||
     ordersTruncated ||
@@ -527,6 +801,10 @@ export function buildMissionTimeline(input: MissionTimelineInput): MissionTimeli
       ? { coordinatorModel: input.coordinatorModel }
       : {}),
     ...(input.mainModel !== undefined ? { mainModel: input.mainModel } : {}),
+    ...(mission.isolation === "shared" || mission.isolation === "worktree"
+      ? { isolation: mission.isolation }
+      : {}),
+    ...(worktree !== undefined ? { worktree } : {}),
     createdAt: finiteNumber(mission.createdAt) ?? 0,
     updatedAt: finiteNumber(mission.updatedAt) ?? 0,
     decisions: decisions.views,
@@ -534,7 +812,9 @@ export function buildMissionTimeline(input: MissionTimelineInput): MissionTimeli
     ...(final !== undefined ? { final } : {}),
     notices,
     ...(resumedAt !== undefined ? { resumedAt } : {}),
+    ...(coordinator !== undefined ? { coordinator } : {}),
     totals,
+    total,
     runs: runViews,
     ...(input.runsTruncated ? { runsTruncated: true } : {}),
     ...(partial ? { partial } : {}),
@@ -648,6 +928,7 @@ export async function readMissionsTimeline(
     runs: Run[]
     runsTruncated: boolean
     coordinatorModel?: string
+    worktreeState?: { commitsAhead?: number; uncommitted?: boolean | number }
   }> = []
 
   for (const candidate of candidates) {
@@ -687,6 +968,27 @@ export async function readMissionsTimeline(
     ) {
       partial = true
       continue
+    }
+
+    let worktreeState:
+      | { commitsAhead?: number; uncommitted?: boolean | number }
+      | undefined
+    // Read-time worktree state is optional, async and capped to a small slice of
+    // the remaining budget. It is only attempted for a live, valid worktree
+    // mission; failure is silent and leaves the optional fields out.
+    if (
+      deps.readWorktreeState !== undefined &&
+      mission.isolation === "worktree" &&
+      isValidWorktreeRecord(mission.worktree) &&
+      mission.final === undefined &&
+      remaining() > 0
+    ) {
+      const cap = Math.min(remaining(), TIMELINE_WORKTREE_STATE_TIMEOUT_MS)
+      const read = await withinDeadline(
+        deps.readWorktreeState(mission, cap),
+        cap,
+      )
+      if (read !== undefined) worktreeState = read
     }
 
     let coordinatorModel: string | undefined
@@ -734,6 +1036,7 @@ export async function readMissionsTimeline(
       runs,
       runsTruncated,
       ...(coordinatorModel !== undefined ? { coordinatorModel } : {}),
+      ...(worktreeState !== undefined ? { worktreeState } : {}),
     })
   }
 
@@ -762,8 +1065,60 @@ export async function readMissionsTimeline(
     }
   }
 
+  // Coordinator usage is read only when a reader was injected, with small
+  // concurrency, a per-coordinator cap and the same overall deadline status
+  // uses. An abandoned or failed read is unknown with a short reason.
+  const coordinatorReads = new Map<string, CoordinatorRead>()
+  if (deps.readCoordinatorUsage !== undefined && collected.length > 0) {
+    const readCoordinator = deps.readCoordinatorUsage
+    let cursor = 0
+    let coordinatorDeadlineHit = false
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const index = cursor
+        cursor += 1
+        if (index >= collected.length) return
+        const mission = collected[index]!.mission
+        if (coordinatorDeadlineHit) {
+          coordinatorReads.set(mission.id, { kind: "deadline" })
+          continue
+        }
+        const remainingMs = remaining()
+        if (remainingMs <= 0) {
+          coordinatorDeadlineHit = true
+          coordinatorReads.set(mission.id, { kind: "deadline" })
+          continue
+        }
+        const timeoutMs = Math.min(TIMELINE_COORDINATOR_READ_TIMEOUT_MS, remainingMs)
+        const raced = await raceCoordinatorUsage(
+          Promise.resolve().then(() =>
+            readCoordinator(mission.coordinatorSessionID, timeoutMs),
+          ),
+          timeoutMs,
+        )
+        if (raced.kind === "deadline") coordinatorDeadlineHit = true
+        coordinatorReads.set(mission.id, raced)
+      }
+    }
+    await Promise.all(
+      Array.from(
+        { length: Math.min(TIMELINE_COORDINATOR_READ_CONCURRENCY, collected.length) },
+        () => worker(),
+      ),
+    )
+  }
+
   const missions: MissionTimeline[] = []
   for (const entry of collected) {
+    const coordinatorRead = coordinatorReads.get(entry.mission.id) ?? { kind: "absent" }
+    const coordinatorCost =
+      coordinatorRead.kind === "absent"
+        ? undefined
+        : coordinatorRead.kind === "deadline"
+          ? unreadCoordinator("coordinator session not read (deadline)")
+          : coordinatorRead.kind === "error"
+            ? unreadCoordinator("coordinator session unreadable")
+            : resolveCoordinatorCost(coordinatorRead.value, rates)
     const timeline = buildMissionTimeline({
       mission: entry.mission,
       runs: entry.runs,
@@ -773,6 +1128,8 @@ export async function readMissionsTimeline(
         ? { coordinatorModel: entry.coordinatorModel }
         : {}),
       ...(mainModel !== undefined ? { mainModel } : {}),
+      ...(coordinatorCost !== undefined ? { coordinatorCost } : {}),
+      ...(entry.worktreeState !== undefined ? { worktreeState: entry.worktreeState } : {}),
     })
     if (timeline.partial) partial = true
     missions.push(timeline)

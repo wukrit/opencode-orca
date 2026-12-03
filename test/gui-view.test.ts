@@ -2,15 +2,45 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { AGENT_ROLES } from "../src/gui/timeline-model.ts"
 import {
+  formatCoordinatorCost,
   formatCostValue,
   formatDuration,
+  formatMissionTotalCost,
   formatOrderCost,
+  formatOrderCostLabel,
   formatTokenValue,
   formatTokens,
   formatUsage,
   shortModel,
   summarizeCost,
+  truncateMiddle,
 } from "../src/gui/format.ts"
+import type { TimelineCoordinator, TimelineTotal } from "../src/gui/contract.ts"
+
+const t = (key: string, params: Record<string, string | number | boolean> = {}) => {
+  const messages: Record<string, string> = {
+    "cost.unknown": "cost unknown",
+    "cost.unknownValue": "unknown",
+    "cost.approx": "~{{value}}",
+    "cost.estimated": "est.",
+    "cost.estimatedLong": "estimated",
+    "cost.listPrice": "estimated (list price)",
+    "cost.workersOnly": "workers only",
+    "cost.inclCoordinator": "incl. coordinator",
+    "cost.partial": "partial",
+  }
+  return (messages[key] ?? key).replace(/\{\{(\w+)\}\}/g, (_, name: string) =>
+    String(params[name] ?? ""),
+  )
+}
+
+function total(overrides: Partial<TimelineTotal> = {}): TimelineTotal {
+  return { includesCoordinator: false, estimated: false, listPrice: false, partial: false, ...overrides }
+}
+
+function coordinator(overrides: Partial<TimelineCoordinator> = {}): TimelineCoordinator {
+  return { ...overrides }
+}
 
 function totals(overrides: Partial<Parameters<typeof summarizeCost>[0]> = {}) {
   return {
@@ -19,6 +49,7 @@ function totals(overrides: Partial<Parameters<typeof summarizeCost>[0]> = {}) {
     costKnown: 0,
     costUnknown: 0,
     costEstimated: 0,
+    costListPrice: 0,
     ...overrides,
   }
 }
@@ -153,6 +184,80 @@ describe("cost", () => {
       unknown: false,
       value: "$0.04",
     })
+  })
+})
+
+describe("mission and coordinator cost copy", () => {
+  test("host, estimated, list-price and unknown coordinator cost wording", () => {
+    expect(formatCoordinatorCost(coordinator({ cost: 0.0432, costSource: "host" }), t)).toBe(
+      "$0.04",
+    )
+    expect(
+      formatCoordinatorCost(coordinator({ cost: 0.0432, costSource: "estimated" }), t),
+    ).toBe("~$0.04 estimated")
+    expect(
+      formatCoordinatorCost(
+        coordinator({ cost: 0.0432, costSource: "estimated", costBasis: "list-price" }),
+        t,
+      ),
+    ).toBe("~$0.04 estimated (list price)")
+    expect(
+      formatCoordinatorCost(
+        coordinator({ costReason: "coordinator session unreadable" }),
+        t,
+      ),
+    ).toBe("unknown (coordinator session unreadable)")
+    expect(formatCoordinatorCost(coordinator(), t)).toBe("unknown")
+    expect(formatCoordinatorCost(undefined, t)).toBe("unknown")
+  })
+
+  test("a mission total says whether the coordinator is included", () => {
+    expect(formatMissionTotalCost(total({ cost: 0.12, includesCoordinator: true }), t)).toBe(
+      "$0.12 · incl. coordinator",
+    )
+    expect(formatMissionTotalCost(total({ cost: 0.12 }), t)).toBe("$0.12 · workers only")
+    expect(
+      formatMissionTotalCost(
+        total({ cost: 0.12, includesCoordinator: true, estimated: true }),
+        t,
+      ),
+    ).toBe("~$0.12 estimated · incl. coordinator")
+    expect(
+      formatMissionTotalCost(
+        total({ cost: 0.12, includesCoordinator: true, estimated: true, listPrice: true }),
+        t,
+      ),
+    ).toBe("~$0.12 estimated (list price) · incl. coordinator")
+    expect(formatMissionTotalCost(total({ includesCoordinator: false }), t)).toBe(
+      "cost unknown · workers only",
+    )
+    expect(
+      formatMissionTotalCost(
+        total({ cost: 0.12, includesCoordinator: true, partial: true }),
+        t,
+      ),
+    ).toBe("$0.12 · incl. coordinator · partial")
+  })
+
+  test("a worker list-price estimate carries the same wording", () => {
+    const cost = formatOrderCost(0.0432, "estimated", "list-price")
+    expect(cost).toEqual({ value: "$0.04", estimated: true, listPrice: true })
+    expect(formatOrderCostLabel(cost, t)).toBe("~$0.04 estimated (list price)")
+    expect(formatOrderCostLabel(formatOrderCost(0.0432, "estimated"), t)).toBe("~$0.04 est.")
+    expect(formatOrderCostLabel(formatOrderCost(0.0432, "host"), t)).toBe("$0.04")
+  })
+})
+
+describe("truncateMiddle", () => {
+  test("keeps both ends of a path and leaves a short value untouched", () => {
+    expect(truncateMiddle("orca/a1b2c3d4", 40)).toBe("orca/a1b2c3d4")
+    const path = "/home/user/.local/share/opencode/worktree/1234567890abcdef/orca-a1b2c3d4"
+    const clipped = truncateMiddle(path, 32)
+    expect(clipped).toHaveLength(32)
+    expect(clipped).toContain("…")
+    expect(clipped.startsWith("/home/")).toBe(true)
+    expect(clipped.endsWith("orca-a1b2c3d4")).toBe(true)
+    expect(truncateMiddle("abcdef", 2)).toBe("…")
   })
 })
 

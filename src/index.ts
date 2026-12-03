@@ -18,6 +18,8 @@ import { syncRunSummary, warmRunContext } from "./orca/summary.ts"
 import { trackSessions } from "./orca/track.ts"
 import { hydrateMissingUsage, usageFromSession } from "./orca/usage.ts"
 import { loadRates } from "./orca/pricing.ts"
+import { readCoordinatorUsage } from "./orca/final-usage.ts"
+import { isValidWorktreeRecord, readWorktreeStateAsync } from "./orca/mission/worktree.ts"
 import { readMissionsTimeline, TIMELINE_BUDGET_MS } from "./orca/timeline.ts"
 import type { OrcaOptions, Run, StorageLike } from "./orca/types.ts"
 import { toView } from "./orca/types.ts"
@@ -154,6 +156,20 @@ export default Plugin.define({
                 readModel: async (sessionID: string) => {
                   const session = await orca.session.get({ sessionID })
                   return usageFromSession(session).model
+                },
+                // The coordinator's own bounded usage read, wired exactly like
+                // orca_status: one host read per coordinator, capped and raced
+                // against the shared timeline deadline by the reader itself.
+                readCoordinatorUsage: (sessionID: string, timeoutMs: number) =>
+                  readCoordinatorUsage(orca, sessionID, timeoutMs),
+                // Live worktree progress for the missions list: a cheap, async,
+                // deadline-bound git read. It runs off the event loop and is
+                // capped by the reader's own remaining budget, so a slow or
+                // missing checkout only leaves the fields out.
+                readWorktreeState: async (mission, timeoutMs: number) => {
+                  const worktree = mission.worktree
+                  if (!isValidWorktreeRecord(worktree)) return undefined
+                  return readWorktreeStateAsync(worktree, { timeoutMs })
                 },
               },
               mainSessionID,

@@ -3,6 +3,7 @@ import * as contract from "../src/gui/contract.ts"
 import type {
   MissionTimeline,
   MissionsOutput,
+  TimelineCoordinator,
   TimelineDecision,
   TimelineNotice,
   TimelineOrder,
@@ -15,6 +16,7 @@ import type {
   MissionsOutput as BackendMissionsOutput,
   TimelineOrder as BackendTimelineOrder,
   TimelineRun as BackendTimelineRun,
+  TimelineTotals as BackendTimelineTotals,
 } from "../src/orca/timeline.ts"
 import { Orca, missionsOutputSchema } from "../src/rpc.ts"
 
@@ -36,12 +38,16 @@ type NoticeSchema = MissionSchema["properties"]["notices"]["items"]
 type FinalSchema = MissionSchema["properties"]["final"]
 type OrderSchema = MissionSchema["properties"]["runs"]["items"]["properties"]["orders"]["items"]
 type RunSchema = MissionSchema["properties"]["runs"]["items"]
+type WorktreeSchema = MissionSchema["properties"]["worktree"]
+type CoordinatorSchema = MissionSchema["properties"]["coordinator"]
+type TotalSchema = MissionSchema["properties"]["total"]
 
-/** The contract is the backend's type, not a hand-copied approximation. */
+/** The contract is the backend's own exported type, with no GUI shims. */
 type _MissionsOutputMatchesBackend = Assert<Equal<MissionsOutput, BackendMissionsOutput>>
 type _MissionTimelineMatchesBackend = Assert<Equal<MissionTimeline, BackendMissionTimeline>>
 type _OrderMatchesBackend = Assert<Equal<TimelineOrder, BackendTimelineOrder>>
 type _RunMatchesBackend = Assert<Equal<TimelineRun, BackendTimelineRun>>
+type _TotalsMatchesBackend = Assert<Equal<TimelineTotals, BackendTimelineTotals>>
 
 /** Every type field has a schema field and every schema field has a type field. */
 type _OutputFields = Assert<Equal<Exclude<keyof MissionsOutput, Keys<typeof missionsOutputSchema>>, never>>
@@ -60,10 +66,34 @@ type _DecisionFields = Assert<Equal<Exclude<keyof TimelineDecision, Keys<Decisio
 type _DecisionSchemaFields = Assert<Equal<Exclude<Keys<DecisionSchema>, keyof TimelineDecision>, never>>
 type _NoticeFields = Assert<Equal<Exclude<keyof TimelineNotice, Keys<NoticeSchema>>, never>>
 type _NoticeSchemaFields = Assert<Equal<Exclude<Keys<NoticeSchema>, keyof TimelineNotice>, never>>
+type _WorktreeFields = Assert<
+  Equal<Exclude<keyof NonNullable<MissionTimeline["worktree"]>, Keys<WorktreeSchema>>, never>
+>
+type _WorktreeSchemaFields = Assert<
+  Equal<Exclude<Keys<WorktreeSchema>, keyof NonNullable<MissionTimeline["worktree"]>>, never>
+>
+type _CoordinatorFields = Assert<
+  Equal<Exclude<keyof NonNullable<MissionTimeline["coordinator"]>, Keys<CoordinatorSchema>>, never>
+>
+type _CoordinatorSchemaFields = Assert<
+  Equal<Exclude<Keys<CoordinatorSchema>, keyof NonNullable<MissionTimeline["coordinator"]>>, never>
+>
+type _TotalFields = Assert<
+  Equal<Exclude<keyof NonNullable<MissionTimeline["total"]>, Keys<TotalSchema>>, never>
+>
+type _TotalSchemaFields = Assert<
+  Equal<Exclude<Keys<TotalSchema>, keyof NonNullable<MissionTimeline["total"]>>, never>
+>
 
 /** Enum values stay in lockstep with the published schema. */
 type _MissionState = Assert<Equal<MissionTimeline["state"], EnumValues<MissionSchema["properties"]["state"]>>>
+type _Isolation = Assert<
+  Equal<NonNullable<MissionTimeline["isolation"]>, EnumValues<MissionSchema["properties"]["isolation"]>>
+>
 type _OrderStage = Assert<Equal<TimelineOrder["stage"], EnumValues<OrderSchema["properties"]["stage"]>>>
+type _OrderVerdict = Assert<
+  Equal<NonNullable<TimelineOrder["verdict"]>, EnumValues<OrderSchema["properties"]["verdict"]>>
+>
 type _RunVerdict = Assert<
   Equal<NonNullable<TimelineRun["verdict"]>, EnumValues<RunSchema["properties"]["verdict"]>>
 >
@@ -76,6 +106,24 @@ type _FinalOutcome = Assert<
 >
 type _CostSource = Assert<
   Equal<NonNullable<TimelineOrder["costSource"]>, EnumValues<OrderSchema["properties"]["costSource"]>>
+>
+type _OrderCostBasis = Assert<
+  Equal<
+    NonNullable<TimelineOrder["costBasis"]>,
+    EnumValues<OrderSchema["properties"]["costBasis"]>
+  >
+>
+type _CoordinatorCostSource = Assert<
+  Equal<
+    NonNullable<TimelineCoordinator["costSource"]>,
+    EnumValues<CoordinatorSchema["properties"]["costSource"]>
+  >
+>
+type _CoordinatorCostBasis = Assert<
+  Equal<
+    NonNullable<TimelineCoordinator["costBasis"]>,
+    EnumValues<CoordinatorSchema["properties"]["costBasis"]>
+  >
 >
 
 /** The RPC still exposes the method and both change events the panel follows. */

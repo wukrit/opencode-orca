@@ -158,18 +158,46 @@ export interface PanelLedgerStore extends LedgerStore {
   listForPanel(rootSessionID: string): Promise<Run[]>
 }
 
-/** Most run bodies one `orca_status` read may open. */
+/** Most run bodies a default `listForStatus` / `orca_status` read may open. */
 export const STATUS_RUN_LIMIT = 20
+
+/**
+ * Hard ceiling for an opt-in status read. Default calls stay at
+ * `STATUS_RUN_LIMIT`; a caller that explicitly raises `maxLimit` (the active
+ * mission read) may page up to this many bodies. Kept equal to the status
+ * total run budget so one read can never open more than the advertised total.
+ */
+export const STATUS_RUN_HARD_CAP = 60
+
+/**
+ * Bounded paging for a status read. Both fields are opt-in: omitting them keeps
+ * the historical `1..STATUS_RUN_LIMIT` clamp, so timeline and legacy callers
+ * are unchanged.
+ */
+export interface StatusReadPageOptions {
+  /**
+   * Candidates to skip, in the stable active, open-metadata, index order.
+   * Defaults to 0. Paging with `offset` is gap-free and duplicate-free because
+   * every page is a plain slice of the same candidate list.
+   */
+  offset?: number
+  /**
+   * Raise this read's ceiling above `STATUS_RUN_LIMIT`, up to
+   * `STATUS_RUN_HARD_CAP`. Values below 1 clamp to 1; non-finite values fall
+   * back to the default clamp rather than opening an unbounded read.
+   */
+  maxLimit?: number
+}
 
 /**
  * The bounded, read-only snapshot `orca_status` renders.
  *
- * `runs` contains at most the limit; `indexedRuns` is the exact root-index
- * length, so a caller can say "showing N of M" without reading the omitted
- * bodies. `truncated` is true when the candidate set (active, open metadata,
- * indexed runs) was larger than that slice. `unreadable` counts candidates that
- * were selected but were missing, malformed, or owned by another root; those
- * are never returned as this root's work.
+ * `runs` contains at most the per-page limit; `indexedRuns` is the exact
+ * root-index length, so a caller can say "showing N of M" without reading the
+ * omitted bodies. `truncated` is true when candidates remain after this page
+ * (not merely when earlier pages exist). `unreadable` counts candidates on this
+ * page that were missing, malformed, or owned by another root; those are never
+ * returned as this root's work and must be summed when pages are merged.
  */
 export interface StatusLedgerSnapshot {
   runs: Run[]
@@ -185,7 +213,11 @@ export interface StatusLedgerSnapshot {
  * use. Implementations must not rebuild or write derived indexes.
  */
 export interface StatusLedgerStore extends LedgerStore {
-  listForStatus(rootSessionID: string, limit?: number): Promise<StatusLedgerSnapshot>
+  listForStatus(
+    rootSessionID: string,
+    limit?: number,
+    options?: StatusReadPageOptions,
+  ): Promise<StatusLedgerSnapshot>
 }
 
 export class StorageLedger implements PanelLedgerStore {
@@ -376,12 +408,35 @@ export class StorageLedger implements PanelLedgerStore {
    * opened, and every body is checked against the requested root before it can
    * enter the result, so a corrupt index or active pointer cannot expose
    * another session's run.
+   *
+   * A default call clamps to `1..STATUS_RUN_LIMIT`. Passing
+   * `options.maxLimit` opts into a larger ceiling (hard-capped at
+   * `STATUS_RUN_HARD_CAP`), and `options.offset` reads a later page of the same
+   * stable candidate order. Both are read-only and bounded.
    */
-  async listForStatus(rootSessionID: string, limit = STATUS_RUN_LIMIT): Promise<StatusLedgerSnapshot> {
+  async listForStatus(
+    rootSessionID: string,
+    limit = STATUS_RUN_LIMIT,
+    options: StatusReadPageOptions = {},
+  ): Promise<StatusLedgerSnapshot> {
+    const ceiling =
+      options.maxLimit === undefined
+        ? STATUS_RUN_LIMIT
+        : Math.max(
+            1,
+            Math.min(
+              STATUS_RUN_HARD_CAP,
+              Number.isFinite(options.maxLimit) ? Math.floor(options.maxLimit) : STATUS_RUN_LIMIT,
+            ),
+          )
     const bounded = Math.max(
       1,
-      Math.min(STATUS_RUN_LIMIT, Number.isFinite(limit) ? Math.floor(limit) : STATUS_RUN_LIMIT),
+      Math.min(ceiling, Number.isFinite(limit) ? Math.floor(limit) : STATUS_RUN_LIMIT),
     )
+    const offset =
+      options.offset === undefined
+        ? 0
+        : Math.max(0, Number.isFinite(options.offset) ? Math.floor(options.offset) : 0)
     const ids = await this.readIndex(rootSessionID)
     const activeID = await this.readActiveID(rootSessionID)
     // Read-only: an invalid or legacy value is simply ignored, never rebuilt.
@@ -407,10 +462,10 @@ export class StorageLedger implements PanelLedgerStore {
     }
     for (const id of ids) add(id)
 
-    const truncated = candidates.length > bounded
+    const truncated = candidates.length > offset + bounded
     const runs: Run[] = []
     let unreadable = 0
-    for (const id of candidates.slice(0, bounded)) {
+    for (const id of candidates.slice(offset, offset + bounded)) {
       const run = await this.get(id)
       if (!run || run.rootSessionID !== rootSessionID) {
         // Missing, malformed, or foreign: count it, never return it.

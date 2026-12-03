@@ -233,7 +233,7 @@ describe("toView optional fields", () => {
 })
 
 describe("toView report-only reviews", () => {
-  test("keeps a reviewed order's returned stage but omits it from the proof-verdict field", () => {
+  test("carries a reviewed report-only order's verdict without marking it stale", () => {
     const run = verifiedRun("same")
     const order = run.orders[0]!
     order.files = []
@@ -252,9 +252,9 @@ describe("toView report-only reviews", () => {
     const view = toView(run, "same")
 
     expect(view.orders[0]!.stage).toBe("returned")
-    // The RPC proof-verdict enum has no `reviewed`; the view stays valid and
-    // the review is carried by status.ts's `recorded` evidence instead.
-    expect("verdict" in view.orders[0]!).toBe(false)
+    // `reviewed` is distinct from proof; it is published so the panel can show
+    // the report's outcome instead of dropping it.
+    expect(view.orders[0]!.verdict).toBe("reviewed")
     expect("stale" in view.orders[0]!).toBe(false)
   })
 })

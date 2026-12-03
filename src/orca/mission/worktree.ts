@@ -9,9 +9,10 @@
  * unexpected checkout is an error, never a silent fall back to a shared mission.
  */
 
-import { execFileSync } from "node:child_process"
-import { realpathSync } from "node:fs"
+import { execFile, execFileSync } from "node:child_process"
+import { realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path"
+import { promisify } from "node:util"
 
 import type { OrcaContext } from "../context.ts"
 import { pathMatchesScope } from "../scope.ts"
@@ -482,6 +483,187 @@ export function readWorktreeState(
       text.length === 0 ? 0 : text.split(/\r?\n/).filter((line) => line.length > 0).length
   } catch {
     uncommitted = undefined
+  }
+  return {
+    ...(commitsAhead !== undefined ? { commitsAhead } : {}),
+    ...(uncommitted !== undefined ? { uncommitted } : {}),
+    ...(currentBranch !== undefined ? { currentBranch } : {}),
+    branchMatches,
+    baseAncestor,
+  }
+}
+
+/**
+ * An asynchronous git invocation bound to one checkout. Tests inject one; the
+ * production runner uses `execFile` so the RPC path never blocks the event loop.
+ * The runner must reject on a non-zero exit and honour `timeoutMs`/`signal`.
+ */
+export type AsyncGitRunner = (
+  args: readonly string[],
+  cwd: string,
+  options: { timeoutMs: number; signal?: AbortSignal },
+) => Promise<string>
+
+/** `execFile`'s promisified form, typed for a trimmed text stdout. */
+const execFileText = promisify(execFile) as unknown as (
+  file: string,
+  args: readonly string[],
+  options: {
+    cwd: string
+    encoding: "utf8"
+    timeout: number
+    killSignal: NodeJS.Signals
+    signal?: AbortSignal
+    env: NodeJS.ProcessEnv
+    maxBuffer: number
+    windowsHide: boolean
+  },
+) => Promise<{ stdout: string; stderr: string }>
+
+/**
+ * Async git read with the same repository-location sanitization as the sync
+ * runner, plus `GIT_OPTIONAL_LOCKS=0` so a read can never take an optional
+ * index lock or refresh the index as a side effect.
+ */
+export const defaultAsyncGitRunner: AsyncGitRunner = async (args, cwd, options) => {
+  const env = sanitizedGitEnv()
+  env.GIT_OPTIONAL_LOCKS = "0"
+  const { stdout } = await execFileText("git", [...args], {
+    cwd,
+    encoding: "utf8",
+    timeout: Math.max(1, Math.floor(options.timeoutMs)),
+    killSignal: "SIGKILL",
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    env,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+  })
+  return String(stdout).trim()
+}
+
+export interface AsyncWorktreeDeps {
+  /** Hard upper bound for the whole read, including every git command. */
+  timeoutMs: number
+  signal?: AbortSignal
+  run?: AsyncGitRunner
+}
+
+/**
+ * Read the same state as `readWorktreeState`, but without blocking the caller:
+ * every git command is spawned asynchronously and the whole read resolves
+ * `undefined` at `timeoutMs` (killing the child through the abort signal).
+ *
+ * It is deliberately cheap and read-only: symbolic-ref, one merge-base
+ * ancestry probe, one rev-list count and a porcelain status. No fetch, no
+ * branch switch, no index refresh, and arguments are always an argv array.
+ * A malformed record, missing directory, abort, timeout or unreadable state
+ * resolves to `undefined`; a field is never fabricated as 0/false.
+ */
+export async function readWorktreeStateAsync(
+  worktree: MissionWorktree,
+  deps: AsyncWorktreeDeps,
+): Promise<WorktreeState | undefined> {
+  if (!isValidWorktreeRecord(worktree)) return undefined
+  const budget = Number.isFinite(deps.timeoutMs) ? Math.max(0, deps.timeoutMs) : 0
+  if (budget <= 0) return undefined
+  if (deps.signal?.aborted === true) return undefined
+  try {
+    if (!statSync(worktree.directory).isDirectory()) return undefined
+  } catch {
+    return undefined
+  }
+
+  const run = deps.run ?? defaultAsyncGitRunner
+  const deadlineAt = Date.now() + budget
+  const controller = new AbortController()
+  const onExternalAbort = (): void => controller.abort()
+  deps.signal?.addEventListener("abort", onExternalAbort, { once: true })
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      // Kill the in-flight child; the race below resolves `undefined` at once
+      // instead of waiting for the runner to notice.
+      controller.abort()
+      resolve(undefined)
+    }, budget)
+  })
+
+  try {
+    return await Promise.race([
+      readAsyncState(worktree, run, deadlineAt, controller.signal),
+      deadline,
+    ])
+  } catch {
+    return undefined
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    deps.signal?.removeEventListener("abort", onExternalAbort)
+  }
+}
+
+/** The bounded async read itself; every command is capped by what remains. */
+async function readAsyncState(
+  worktree: MissionWorktree,
+  run: AsyncGitRunner,
+  deadlineAt: number,
+  signal: AbortSignal,
+): Promise<WorktreeState | undefined> {
+  const read = async (args: readonly string[]): Promise<string | undefined> => {
+    const timeoutMs = deadlineAt - Date.now()
+    if (timeoutMs <= 0 || signal.aborted) return undefined
+    try {
+      const output = await run(args, worktree.directory, { timeoutMs, signal })
+      return typeof output === "string" ? output.trim() : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const currentBranch = await read(["symbolic-ref", "--quiet", "--short", "HEAD"])
+  const branchMatches = currentBranch !== undefined && currentBranch === worktree.branch
+  let baseAncestor = false
+  {
+    const timeoutMs = deadlineAt - Date.now()
+    if (timeoutMs > 0 && !signal.aborted) {
+      try {
+        await run(["merge-base", "--is-ancestor", worktree.baseHead, "HEAD"], worktree.directory, {
+          timeoutMs,
+          signal,
+        })
+        baseAncestor = true
+      } catch {
+        baseAncestor = false
+      }
+    }
+  }
+
+  let commitsAhead: number | undefined
+  if (branchMatches && baseAncestor) {
+    const text = await read(["rev-list", "--count", `${worktree.baseHead}..HEAD`])
+    if (text !== undefined) {
+      const count = Number.parseInt(text, 10)
+      commitsAhead = Number.isInteger(count) && count >= 0 ? count : undefined
+    }
+  }
+
+  // Exactly the sync reader's status call, so the two agree on untracked files.
+  const status = await read(["--no-optional-locks", "status", "--porcelain"])
+  const uncommitted =
+    status === undefined
+      ? undefined
+      : status.length === 0
+        ? 0
+        : status.split(/\r?\n/).filter((line) => line.length > 0).length
+
+  if (
+    signal.aborted ||
+    (commitsAhead === undefined &&
+      uncommitted === undefined &&
+      currentBranch === undefined &&
+      !baseAncestor)
+  ) {
+    return undefined
   }
   return {
     ...(commitsAhead !== undefined ? { commitsAhead } : {}),

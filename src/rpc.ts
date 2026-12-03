@@ -57,7 +57,7 @@ export const orderViewSchema = {
         "Host-reported cumulative USD cost of the bound child session. A real 0 is kept; omitted when the host has not reported one.",
     },
     childSessionID: { type: "string" },
-    verdict: { type: "string", enum: ["verified", "unverified", "failed"] },
+    verdict: { type: "string", enum: ["verified", "unverified", "failed", "reviewed"] },
     note: { type: "string" },
     checks: { type: "array", items: checkResultSchema },
     reasons: { type: "array", items: { type: "string" } },
@@ -261,8 +261,16 @@ const timelineTotalsSchema = {
     costKnown: { type: "number" },
     costUnknown: { type: "number" },
     costEstimated: { type: "number" },
+    costListPrice: { type: "number" },
   },
-  required: ["usageKnown", "usageUnknown", "costKnown", "costUnknown", "costEstimated"],
+  required: [
+    "usageKnown",
+    "usageUnknown",
+    "costKnown",
+    "costUnknown",
+    "costEstimated",
+    "costListPrice",
+  ],
   additionalProperties: false,
 } as const
 
@@ -285,6 +293,13 @@ export const timelineOrderSchema = {
     usage: timelineUsageSchema,
     cost: { type: "number" },
     costSource: { type: "string", enum: ["host", "estimated"] },
+    costBasis: { type: "string", enum: ["list-price"] },
+    verdict: { type: "string", enum: ["verified", "unverified", "failed", "reviewed"] },
+    reportOnly: {
+      type: "boolean",
+      description:
+        "The order declared no files, so its report was reviewed rather than proven.",
+    },
     stale: {
       type: "boolean",
       description:
@@ -301,7 +316,12 @@ export const timelineRunSchema = {
     id: { type: "string" },
     createdAt: { type: "number" },
     verifiedAt: { type: "number" },
-    verdict: { type: "string", enum: ["verified", "unverified", "failed"] },
+    verdict: { type: "string", enum: ["verified", "unverified", "failed", "reviewed"] },
+    fanout: {
+      type: "boolean",
+      description:
+        "A read-only orca_fanout run: it carries no proof verdict.",
+    },
     orders: { type: "array", items: timelineOrderSchema },
     ordersTruncated: { type: "boolean" },
   },
@@ -342,6 +362,48 @@ const timelineFinalSchema = {
   additionalProperties: false,
 } as const
 
+const timelineWorktreeSchema = {
+  type: "object",
+  properties: {
+    branch: { type: "string" },
+    directory: { type: "string" },
+    baseBranch: { type: "string" },
+    commitsAhead: { type: "number" },
+    uncommitted: { type: "boolean" },
+  },
+  required: ["branch", "directory"],
+  additionalProperties: false,
+} as const
+
+const timelineCoordinatorSchema = {
+  type: "object",
+  properties: {
+    model: { type: "string" },
+    usage: timelineUsageSchema,
+    cost: {
+      type: "number",
+      description: "Resolved coordinator USD cost; omitted when unknown, never zero-filled.",
+    },
+    costSource: { type: "string", enum: ["host", "estimated"] },
+    costBasis: { type: "string", enum: ["list-price"] },
+    costReason: { type: "string" },
+  },
+  additionalProperties: false,
+} as const
+
+const timelineTotalSchema = {
+  type: "object",
+  properties: {
+    cost: { type: "number" },
+    includesCoordinator: { type: "boolean" },
+    estimated: { type: "boolean" },
+    listPrice: { type: "boolean" },
+    partial: { type: "boolean" },
+  },
+  required: ["includesCoordinator", "estimated", "listPrice", "partial"],
+  additionalProperties: false,
+} as const
+
 export const missionTimelineSchema = {
   type: "object",
   properties: {
@@ -354,6 +416,8 @@ export const missionTimelineSchema = {
     coordinatorSessionID: { type: "string" },
     coordinatorModel: { type: "string" },
     mainModel: { type: "string" },
+    isolation: { type: "string", enum: ["shared", "worktree"] },
+    worktree: timelineWorktreeSchema,
     createdAt: { type: "number" },
     updatedAt: { type: "number" },
     decisions: { type: "array", items: timelineDecisionSchema },
@@ -361,7 +425,9 @@ export const missionTimelineSchema = {
     final: timelineFinalSchema,
     notices: { type: "array", items: timelineNoticeSchema },
     resumedAt: { type: "array", items: { type: "number" } },
+    coordinator: timelineCoordinatorSchema,
     totals: timelineTotalsSchema,
+    total: timelineTotalSchema,
     runs: { type: "array", items: timelineRunSchema },
     runsTruncated: { type: "boolean" },
     partial: { type: "boolean" },
@@ -376,6 +442,7 @@ export const missionTimelineSchema = {
     "decisions",
     "notices",
     "totals",
+    "total",
     "runs",
   ],
   additionalProperties: false,

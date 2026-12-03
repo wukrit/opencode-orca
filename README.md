@@ -120,8 +120,9 @@ An `orca_dispatch` order sent to a plugin-trusted read-only agent (`orca-reviewe
 Once it returns a well-formed `done` report, `orca_verify` records the terminal outcome
 `reviewed` with no acceptance checks. A run with at least one write order is `verified` when
 it has a verified order that declares files, every write order verifies, and every
-report-only order is reviewed. A run made only of report-only orders is `reviewed`, never
-`verified`, and, like a fan-out run, it neither counts toward nor blocks a `verified` final.
+report-only order is reviewed. A run made only of such reviewed orders is `reviewed`, never
+`verified`. It is neither proof nor a failure: `runFinalStanding` treats it as neutral, so
+it neither counts toward nor blocks a `verified` final, just like a fan-out run.
 A report-only order that failed, needs input, is still running, or returned a malformed
 report still blocks. Everything else stays fail-closed: an order with no files on an agent
 that is not trusted read-only never verifies, a write order without checks is still
@@ -140,8 +141,10 @@ segment; `**` is only a whole segment. A scope must start with a literal segment
 and `..` are rejected at dispatch. Dispatch overlap validation and verification attribution
 share the matcher; overlap is conservative for globs and treats names that differ only by
 case or Unicode normalization as possibly the same file, while attribution itself stays
-exact. Unsupported patterns are rejected at dispatch with a clear error, and an
-unsupported stored scope makes verification fail closed.
+exact. Two literal scopes overlap when they are equal or one is a parent (`src` and
+`src/a.ts`), and two globs overlap unless their literal prefixes already diverge (`src/*.ts`
+and `tests/*.ts` are disjoint). Unsupported patterns are rejected at dispatch with a clear
+error, and an unsupported stored scope makes verification fail closed.
 
 ## Worktree isolation
 
@@ -176,9 +179,21 @@ Uncommitted work: ...
 git -C '<baseDirectory>' merge --ff-only '<branch>'
 ```
 
-Main or the human runs that land command. Worktrees and branches are never auto-deleted.
-Use worktree isolation when another mission is active in the same project or the tree is
-dirty.
+Main or the human runs that land command from the base checkout. The merge line is exactly
+what `worktreeFinalLines` prints; a full landing, after reviewing the branch, is:
+
+```bash
+git -C <baseDirectory> log --oneline <baseHead>..orca/<short id>
+git -C <baseDirectory> merge --ff-only orca/<short id>
+git -C <baseDirectory> worktree remove <worktreeDirectory>
+git -C <baseDirectory> branch -d orca/<short id>
+```
+
+Orca never runs the merge and never removes the worktree or deletes the branch itself. A
+non-fast-forward merge is refused and left for you to resolve. Worktrees and branches are
+never auto-deleted. Worktree isolation is covered by unit tests, and the `worktree-mission`
+host-smoke scenario is built but has not yet been run on a real host. Use worktree isolation
+when another mission is active in the same project or the tree is dirty.
 
 ## Status
 
@@ -225,10 +240,6 @@ Known limitations:
 - The Orca Run panel has been checked in a headless harness with stubbed host `ctx.ui`
   chrome, not inside the real desktop host. Its timeline also omits runs rooted at the main
   session; see [Inspection and the Orca Run panel](#inspection-and-the-orca-run-panel).
-- The Orca Run timeline and `orca.missions` RPC do not yet expose `reviewed`,
-  isolation, branch, or worktree; a review-only run reads there as unverified. The
-  projection changes in `src/orca/timeline.ts` and `src/rpc.ts` schema parity belong to
-  another in-flight mission.
 - Ignored-file mutations are outside VCS fingerprint coverage.
 - The `prune`/update race is dormant because `prune` has no production caller; fix it
   before enabling prune.
@@ -241,6 +252,34 @@ Known limitations:
 - Final chat reports are point-in-time snapshots; the RPC shows when a verdict has gone
   stale.
 
+### Status read bounds and omission
+
+From the main session, `orca_status` reads owned active missions first, each offered the
+full per-active-mission run cap rather than a fair share until the total budget runs out.
+It then reads finished missions newest first from whatever remains of one total run-body
+budget, giving each at least one body while budget lasts, and finally reads legacy
+main-rooted runs. One active mission may return up to `STATUS_ACTIVE_MISSION_RUN_CAP` = 60
+run bodies, the `STATUS_RUN_HARD_CAP` ceiling. Ordinary roots are still read at most
+`STATUS_RUN_LIMIT` = 20 bodies each, and the Orca Run panel timeline uses that same
+`STATUS_RUN_LIMIT` with no opt-in raise. The whole read shares
+`STATUS_TOTAL_RUN_BUDGET` = 60, `STATUS_MISSION_LIMIT` = 20 missions, and
+`STATUS_READ_DEADLINE_MS` = 2,500. The raise comes only from the ledger's opt-in
+`StatusReadPageOptions`: `maxLimit` up to `STATUS_RUN_HARD_CAP`, plus `offset` for a later
+page; the default clamp stays at `STATUS_RUN_LIMIT`.
+
+A mission whose own indexed runs exceed the per-mission cap is listed in
+`omitted.activeCapHit`. Its view also carries the exact `runsIndexed`, `runsOmitted` for
+the bodies not returned and `runsTruncated: true`, and `omitted.activeIncomplete` is true;
+`reason` is `cap` unless the deadline or total budget already explains the shortfall.
+
+The `omitted` block accounts for exactly what was not read: unread `missions` and
+`activeMissions`, known-but-omitted `runs`, `runsUnknownRoots`, `legacyRuns` (`null` when
+never read), `activeCapHit`, `activeIncomplete`, and one `reason` (`deadline`, `budget`,
+`cap`, `unreadable`, `missions`, or `none`). A root that was never read reports `null`
+counts, never a fabricated zero, and `summary.partial` is true whenever anything was
+omitted. Coordinator usage is read separately for rendered missions, one second per read,
+four at a time, inside the same deadline.
+
 ### Usage and cost
 
 Orca records usage and cost per order, not just per mission. An order stores the host's
@@ -249,11 +288,12 @@ and `cacheWrite` — plus the host-reported USD `cost`, while the `tokens` total
 legacy total-only record has no breakdown, so `usage` is unknown; unknown is never shown as
 `0`, and stored values never regress when a later report is lower.
 
-`orca_status` exposes this on every order as `usage`, `cost`, and `costSource` (`"host"` or
-`"estimated"`). Runs, missions, and the summary aggregate `usage` and `cost` with `known`
-and `unknown` counts (`cost` also counts `estimated`), so a partial total is marked rather
-than passed off as complete. The summary also keeps `tokens` with its own known/unknown
-counts.
+`orca_status` exposes this on every order as `usage`, `cost`, `costSource` (`"host"` or
+`"estimated"`, or `null` with `costReason`), and `costBasis` (`"list-price"` when the
+estimate borrowed another provider's catalog price). Runs, missions, and the summary
+aggregate `usage` and `cost` with `known` and `unknown` counts (`cost` also counts
+`estimated`), so a partial total is marked rather than passed off as complete. The summary
+also keeps `tokens` with its own known/unknown counts.
 
 Cost follows the host where it can. A non-zero host cost wins; an all-zero breakdown with a
 host `0` is a real zero. When the host reports `0` (or nothing) for spent tokens — observed
@@ -261,6 +301,19 @@ for the `opencode-go` subscription provider — Orca estimates from the rates th
 exposes through its own model catalog (`model.list`; no network fetch by the plugin), labels
 the result `estimated`, and leaves cost unknown when a needed rate is missing. Reasoning
 tokens use the output rate, and context tiers use the model's base rate.
+
+An estimate labelled `estimated (list price)` means the model has no price under its own
+provider in the host catalog, so Orca borrowed the catalog list price for the same model
+under another provider. That is a list price, not what a subscription user actually pays.
+When no needed rate exists, cost stays unknown with a short reason instead of becoming zero.
+
+On a main-session status read, the coordinator's own session is resolved the same way and
+kept separate: each mission carries a `coordinator` view (`usage`, `cost`, `costSource`,
+`costBasis`, `costReason`), the summary carries `coordinatorCost`, and the final line prints
+the same `estimated`, `estimated (list price)`, or `cost unknown (<reason>)` label. A
+mission's `totalCost` and the summary `totalCost` carry `includesCoordinator` and `partial`,
+so a total never silently presents a workers-only figure as complete; the per-mission `cost`
+and `summary.cost` are workers only (`costIncludesCoordinator: false`).
 
 The mission final delivered to the main session carries a plugin-computed worker usage line
 and a labelled coordinator line from one bounded session read. Unknowns are explicit:
@@ -473,6 +526,14 @@ carry lane text and a `wakes main session` cue for a decision, a stalled or fail
 or the final report; only those events cross from the coordinator to the main rail. Waits on
 the coordinator rail read `waiting` or `waiting on workers` with their duration.
 
+Reviewed runs and report-only orders show a `Reviewed` state distinct from Verified and
+Unverified, and fan-out runs are labelled as read-only fan-out. A worktree mission's line
+shows its branch and a truncated worktree path, with the full path in the tooltip. While the
+mission has not finished, that line also shows commits ahead of the base and an
+uncommitted-work marker when a quick bounded git read succeeds; when it does not, both are
+omitted rather than guessed. The coordinator's own cost appears with its label (`estimated`
+or `estimated (list price)`), and the total says whether it includes the coordinator.
+
 The bars on the rails are mouse targets; the rows in the collapsible **N workers details**
 list are the keyboard and screen-reader controls. Both open that order's child session when
 one exists. The coordinator header, and the coordinator rail as a mouse target, open the
@@ -519,12 +580,9 @@ event (`{ mainSessionID, missionID }`) asks the panel to refetch; the older run-
 `changed` event is treated as an extra trigger. Run `verdict`/`verifiedAt` and mission
 `resumedAt` are additive persisted fields, and resuming a verified order clears that run's
 verdict and verification time. A run verdict may also be `reviewed`, the terminal outcome
-for report-only orders. Known limitation: the Orca Run timeline and the `orca.missions` RPC
-do not yet show `reviewed` (a review-only run shows there as unverified), nor isolation,
-branch, or worktree; those projections await changes in `src/orca/timeline.ts` and `src/rpc.ts`
-schema parity, owned by another in-flight mission. Readers tolerate records written before
-these fields existed, deriving a run verdict from per-order verification when no run verdict
-is stored. An order's
+for report-only orders; the panel shows it as `Reviewed`, not unverified. Readers tolerate
+records written before these fields existed, deriving a run verdict from per-order
+verification when no run verdict is stored. An order's
 `stale` flag is declared in the contract but this read never sets it; staleness is observable
 only on the full `state` view.
 

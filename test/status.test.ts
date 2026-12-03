@@ -1,8 +1,16 @@
 import { describe, expect, test } from "bun:test"
 import type { MissionLookup, MissionRef } from "../src/orca/authority.ts"
 import type { OrcaContext } from "../src/orca/context.ts"
-import { STATUS_RUN_LIMIT, StorageLedger } from "../src/orca/ledger.ts"
-import type { StatusLedgerSnapshot, StatusLedgerStore } from "../src/orca/ledger.ts"
+import {
+  STATUS_RUN_HARD_CAP,
+  STATUS_RUN_LIMIT,
+  StorageLedger,
+} from "../src/orca/ledger.ts"
+import type {
+  StatusLedgerSnapshot,
+  StatusLedgerStore,
+  StatusReadPageOptions,
+} from "../src/orca/ledger.ts"
 import { MissionStore } from "../src/orca/mission.ts"
 import { ratesFromCatalog } from "../src/orca/pricing.ts"
 import type { StatusRegistrationOptions } from "../src/orca/status.ts"
@@ -270,13 +278,19 @@ function mission(id: string, coordinatorSessionID: string, patch: Partial<Missio
 
 /**
  * A status-only fake that reproduces the real ledger's `listForStatus` contract:
- * per-call clamp to 1..STATUS_RUN_LIMIT, active-first then panel-open then index
- * candidate order, and root ownership filtering. Only `listForStatus` is
+ * default per-call clamp to 1..STATUS_RUN_LIMIT, opt-in `maxLimit` up to
+ * STATUS_RUN_HARD_CAP with `offset` paging, active-first then panel-open then
+ * index candidate order, and root ownership filtering. Only `listForStatus` is
  * exposed through {@link readOnlyStatusStore}; any other store method throws.
  */
 class FakeStatusLedger {
   readonly storage: MemoryStorage
-  readonly calls: Array<{ root: string; limit: number }> = []
+  readonly calls: Array<{
+    root: string
+    limit: number
+    offset: number
+    maxLimit?: number
+  }> = []
   readonly bodyReads: Array<{ root: string; id: string }> = []
   readonly hanging = new Set<string>()
   readonly delayedReject = new Map<string, { ms: number; error: unknown }>()
@@ -287,8 +301,17 @@ class FakeStatusLedger {
     this.storage = storage
   }
 
-  async listForStatus(rootSessionID: string, limit = STATUS_RUN_LIMIT): Promise<StatusLedgerSnapshot> {
-    this.calls.push({ root: rootSessionID, limit })
+  async listForStatus(
+    rootSessionID: string,
+    limit = STATUS_RUN_LIMIT,
+    options: StatusReadPageOptions = {},
+  ): Promise<StatusLedgerSnapshot> {
+    this.calls.push({
+      root: rootSessionID,
+      limit,
+      offset: options.offset ?? 0,
+      ...(options.maxLimit !== undefined ? { maxLimit: options.maxLimit } : {}),
+    })
     if (this.hanging.has(rootSessionID)) {
       return new Promise<StatusLedgerSnapshot>(() => {})
     }
@@ -299,10 +322,24 @@ class FakeStatusLedger {
       })
     }
 
+    const ceiling =
+      options.maxLimit === undefined
+        ? STATUS_RUN_LIMIT
+        : Math.max(
+            1,
+            Math.min(
+              STATUS_RUN_HARD_CAP,
+              Number.isFinite(options.maxLimit) ? Math.floor(options.maxLimit) : STATUS_RUN_LIMIT,
+            ),
+          )
     const bounded = Math.max(
       1,
-      Math.min(STATUS_RUN_LIMIT, Number.isFinite(limit) ? Math.floor(limit) : STATUS_RUN_LIMIT),
+      Math.min(ceiling, Number.isFinite(limit) ? Math.floor(limit) : STATUS_RUN_LIMIT),
     )
+    const offset =
+      options.offset === undefined
+        ? 0
+        : Math.max(0, Number.isFinite(options.offset) ? Math.floor(options.offset) : 0)
     const ids = ((await this.storage.get(`orca/index/${rootSessionID}`)) as string[] | undefined) ?? []
     const activeID = (await this.storage.get(`orca/active/${rootSessionID}`)) as string | undefined
     const panel = (await this.storage.get(`orca/panel/${rootSessionID}`)) as
@@ -325,10 +362,10 @@ class FakeStatusLedger {
     }
     for (const id of ids) add(id)
 
-    const truncated = candidates.length > bounded
+    const truncated = candidates.length > offset + bounded
     const runs: Run[] = []
     let unreadable = 0
-    for (const id of candidates.slice(0, bounded)) {
+    for (const id of candidates.slice(offset, offset + bounded)) {
       const run = (await this.storage.get(`orca/run/${id}`)) as Run | undefined
       this.bodyReads.push({ root: rootSessionID, id })
       if (!run || run.rootSessionID !== rootSessionID) {
@@ -962,7 +999,53 @@ describe("orca_status active-first budgeting and honest omission", () => {
     })
   })
 
-  test("an active mission over the per-mission cap keeps open runs first and reports the cap", async () => {
+  test("returns every run of an active mission past the default per-call clamp", async () => {
+    const storage = new MemoryStorage()
+    const fake = new FakeStatusLedger(storage)
+    const missions = new FakeMissions()
+    const root = "ses_coord_mid"
+    const runs = Array.from({ length: 35 }, (_, index) =>
+      settledRun(root, `run_mid_${String(index).padStart(2, "0")}`, 100 - index),
+    )
+    seed(storage, root, runs, { activeID: "run_mid_00" })
+    missions.entries.push(mission("mission_mid", root, { state: "running", updatedAt: 50 }))
+
+    const { harness, tool } = await setup(storage, missions, readOnlyStatusStore(fake))
+    const result = await output(tool, harness)
+    const view = result.missions[0]
+
+    expect(view.runs).toHaveLength(35)
+    expect(new Set(view.runs.map((run: any) => run.id)).size).toBe(35)
+    expect(view).toMatchObject({
+      runsIndexed: 35,
+      runsOmitted: 0,
+      runsTruncated: false,
+      partial: false,
+    })
+    expect(result.omitted).toMatchObject({
+      runs: 0,
+      activeCapHit: [],
+      activeIncomplete: false,
+      reason: "none",
+    })
+    expect(result.summary.runsShown).toBe(35)
+    expect(result.summary.runsIndexed).toBe(35)
+    expect(fake.bodyReads).toHaveLength(35)
+    // The active read raises the ledger ceiling, but the default remains 20.
+    expect(fake.calls[0]).toEqual({
+      root,
+      limit: STATUS_ACTIVE_MISSION_RUN_CAP,
+      offset: 0,
+      maxLimit: STATUS_ACTIVE_MISSION_RUN_CAP,
+    })
+    expect(result.bounds).toMatchObject({
+      maxRuns: STATUS_RUN_LIMIT,
+      maxActiveMissionRuns: STATUS_ACTIVE_MISSION_RUN_CAP,
+      maxTotalRuns: STATUS_TOTAL_RUN_BUDGET,
+    })
+  })
+
+  test("an active mission over the hard cap keeps open runs first and reports the cap", async () => {
     const storage = new MemoryStorage()
     const fake = new FakeStatusLedger(storage)
     const missions = new FakeMissions()
@@ -972,7 +1055,7 @@ describe("orca_status active-first budgeting and honest omission", () => {
       makeRun(root, "run_open_old_2", [makeOrder("O2", { stage: "queued" })], { updatedAt: 2 }),
       makeRun(root, "run_open_old_3", [makeOrder("O3", { stage: "running" })], { updatedAt: 3 }),
     ]
-    const settledRuns = Array.from({ length: 22 }, (_, index) =>
+    const settledRuns = Array.from({ length: 65 }, (_, index) =>
       settledRun(root, `run_settled_${String(index).padStart(2, "0")}`, 100 - index),
     )
     const runs = [...settledRuns, ...openRuns]
@@ -984,6 +1067,9 @@ describe("orca_status active-first budgeting and honest omission", () => {
     const result = await output(tool, harness)
     const view = result.missions[0]
 
+    expect(STATUS_ACTIVE_MISSION_RUN_CAP).toBeGreaterThan(STATUS_RUN_LIMIT)
+    expect(STATUS_ACTIVE_MISSION_RUN_CAP).toBeLessThanOrEqual(STATUS_TOTAL_RUN_BUDGET)
+    expect(STATUS_RUN_HARD_CAP).toBe(STATUS_ACTIVE_MISSION_RUN_CAP)
     expect(view.runs).toHaveLength(STATUS_ACTIVE_MISSION_RUN_CAP)
     expect(view.runs.slice(0, 3).map((run: any) => run.id).sort()).toEqual([
       "run_open_old_1",
@@ -992,20 +1078,22 @@ describe("orca_status active-first budgeting and honest omission", () => {
     ])
     expect(view.runs.map((run: any) => run.id)).toContain("run_settled_00")
     expect(view).toMatchObject({
-      runsIndexed: 25,
-      runsOmitted: 5,
+      runsIndexed: 68,
+      runsOmitted: 8,
       runsTruncated: true,
       partial: true,
     })
     expect(result.omitted).toMatchObject({
       missions: 0,
       activeMissions: 0,
-      runs: 5,
-      runsUnknownRoots: 0,
-      legacyRuns: 0,
+      runs: 8,
+      runsUnknownRoots: 1,
+      legacyRuns: null,
       activeCapHit: ["mission_cap"],
       activeIncomplete: true,
-      reason: "cap",
+      // The hard cap consumed the whole total budget, so the legacy root was
+      // never read; the cap hit is still reported explicitly above.
+      reason: "budget",
     })
     expect(result.summary.partial).toBe(true)
   })
@@ -1043,13 +1131,18 @@ describe("orca_status active-first budgeting and honest omission", () => {
     const { harness, tool } = await setup(storage, missions, readOnlyStatusStore(fake))
     const result = await output(tool, harness)
 
-    // Three active missions consume all 60 bodies; finished and legacy are not
-    // reached even though the finished mission is the newest entry.
+    // The three active missions are read in priority order. The first two fit
+    // inside the 60-body total; the third gets the last 10 and is flagged as
+    // budget-truncated. Finished and legacy roots are not reached.
     expect(fake.calls.map((call) => call.root)).toEqual([
       "ses_coord_nd",
       "ses_coord_run",
       "ses_coord_stall",
     ])
+    expect(fake.calls[0]).toMatchObject({
+      limit: STATUS_ACTIVE_MISSION_RUN_CAP,
+      maxLimit: STATUS_ACTIVE_MISSION_RUN_CAP,
+    })
     expect(fake.bodyReads).toHaveLength(STATUS_TOTAL_RUN_BUDGET)
     expect(result.missions.map((view: any) => view.id)).toEqual([
       "mission_nd",
@@ -1057,11 +1150,19 @@ describe("orca_status active-first budgeting and honest omission", () => {
       "mission_stall",
       "mission_finished",
     ])
-    for (const view of result.missions.slice(0, 3)) {
-      expect(view.runs).toHaveLength(STATUS_ACTIVE_MISSION_RUN_CAP)
-      expect(view.runsOmitted).toBe(5)
-      expect(view.runsTruncated).toBe(true)
+    for (const view of result.missions.slice(0, 2)) {
+      expect(view.runs).toHaveLength(25)
+      expect(view.runsOmitted).toBe(0)
+      expect(view.runsTruncated).toBe(false)
     }
+    expect(result.missions[2]).toMatchObject({
+      id: "mission_stall",
+      runsOmitted: 15,
+      runsTruncated: true,
+      partial: true,
+    })
+    expect(result.missions[2].runs).toHaveLength(10)
+    expect(result.summary.runsShown).toBe(STATUS_TOTAL_RUN_BUDGET)
     expect(result.missions[3]).toMatchObject({
       id: "mission_finished",
       runs: [],
@@ -1076,7 +1177,7 @@ describe("orca_status active-first budgeting and honest omission", () => {
       runs: 15,
       runsUnknownRoots: 2,
       legacyRuns: null,
-      activeCapHit: ["mission_nd", "mission_run", "mission_stall"],
+      activeCapHit: [],
       activeIncomplete: true,
       reason: "budget",
     })
@@ -1088,11 +1189,64 @@ describe("orca_status active-first budgeting and honest omission", () => {
     })
   })
 
+  test("shares the total run budget across several active missions with the larger cap", async () => {
+    const storage = new MemoryStorage()
+    const fake = new FakeStatusLedger(storage)
+    const missions = new FakeMissions()
+    for (const [id, coordinator, updatedAt] of [
+      ["mission_a", "ses_coord_a", 20],
+      ["mission_b", "ses_coord_b", 10],
+    ] as const) {
+      seed(
+        storage,
+        coordinator,
+        Array.from({ length: 40 }, (_, index) =>
+          settledRun(coordinator, `run_${id}_${index}`, 100 - index),
+        ),
+      )
+      missions.entries.push(mission(id, coordinator, { state: "running", updatedAt }))
+    }
+
+    const { harness, tool } = await setup(storage, missions, readOnlyStatusStore(fake))
+    const result = await output(tool, harness)
+
+    expect(fake.calls.map((call) => call.root)).toEqual(["ses_coord_a", "ses_coord_b"])
+    expect(fake.bodyReads).toHaveLength(STATUS_TOTAL_RUN_BUDGET)
+    expect(result.missions[0]).toMatchObject({
+      runsIndexed: 40,
+      runsOmitted: 0,
+      runsTruncated: false,
+    })
+    expect(result.missions[0].runs).toHaveLength(40)
+    expect(result.missions[1]).toMatchObject({
+      runsIndexed: 40,
+      runsOmitted: 20,
+      runsTruncated: true,
+    })
+    expect(result.missions[1].runs).toHaveLength(20)
+    expect(result.summary.runsShown).toBe(STATUS_TOTAL_RUN_BUDGET)
+    expect(result.omitted).toMatchObject({
+      missions: 0,
+      activeMissions: 0,
+      runs: 20,
+      runsUnknownRoots: 1,
+      legacyRuns: null,
+      activeCapHit: [],
+      activeIncomplete: true,
+      reason: "budget",
+    })
+  })
+
   test("a hanging read is abandoned at the deadline without an unhandled rejection", async () => {
     const storage = new MemoryStorage()
     const fake = new FakeStatusLedger(storage)
     const root = "ses_coord_hang"
-    seed(storage, root, [settledRun(root, "run_hang", 1)])
+    seed(
+      storage,
+      root,
+      Array.from({ length: 35 }, (_, index) => settledRun(root, `run_hang_${index}`, index + 1)),
+      { activeID: "run_hang_0" },
+    )
     const missions = [mission("mission_hang", root, { state: "running" })]
     fake.delayedReject.set(root, { ms: 30, error: new Error("late ledger failure") })
 
@@ -1107,6 +1261,11 @@ describe("orca_status active-first budgeting and honest omission", () => {
 
     expect(elapsed).toBeGreaterThanOrEqual(10)
     expect(elapsed).toBeLessThan(1_000)
+    // A larger active cap is still raced against the same deadline.
+    expect(fake.calls[0]).toMatchObject({
+      limit: STATUS_ACTIVE_MISSION_RUN_CAP,
+      maxLimit: STATUS_ACTIVE_MISSION_RUN_CAP,
+    })
     expect(result.omitted.reason).toBe("deadline")
     expect(result.omitted).toMatchObject({
       missions: 1,
@@ -1737,7 +1896,7 @@ describe("orca_status reviewer bounds and honesty fixes", () => {
     const storage = new MemoryStorage()
     const fake = new FakeStatusLedger(storage)
     const missions = new FakeMissions()
-    const counts = [20, 20, 15, 25]
+    const counts = [40, 65]
     for (let index = 0; index < counts.length; index += 1) {
       const root = `ses_coord_cap_${index}`
       const count = counts[index]!
@@ -1749,7 +1908,7 @@ describe("orca_status reviewer bounds and honesty fixes", () => {
       missions.entries.push(
         mission(`mission_cap_${index}`, root, {
           state: "running",
-          // Newest first: 20, 20, 15, then the 25-run mission last with 5 left.
+          // Newest first: 40 bodies, then the 65-run mission with 20 left.
           updatedAt: counts.length - index,
         }),
       )
@@ -1762,13 +1921,11 @@ describe("orca_status reviewer bounds and honesty fixes", () => {
     expect(fake.calls.map((call) => call.root)).toEqual([
       "ses_coord_cap_0",
       "ses_coord_cap_1",
-      "ses_coord_cap_2",
-      "ses_coord_cap_3",
     ])
-    expect(fake.calls[3]!.limit).toBe(5)
+    expect(fake.calls[1]!.limit).toBe(20)
     expect(fake.bodyReads).toHaveLength(STATUS_TOTAL_RUN_BUDGET)
-    expect(result.omitted.activeCapHit).toEqual(["mission_cap_3"])
-    // No false hit on a mission whose indexed count equals the cap.
+    expect(result.omitted.activeCapHit).toEqual(["mission_cap_1"])
+    // No false hit on a mission read in full below the cap.
     expect(result.omitted.activeCapHit).not.toContain("mission_cap_0")
   })
 

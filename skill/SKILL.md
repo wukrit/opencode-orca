@@ -60,8 +60,11 @@ final also needs the worktree on its recorded branch, `baseHead` an ancestor of 
 every committed path inside a verified write order's scope. The final names
 `Worktree: '<dir>' (branch '<branch>').`, commits ahead, uncommitted work, and
 `git -C '<baseDirectory>' merge --ff-only '<branch>'` on its own line for main or the human
-to run. The `missionIsolation` option changes the default. Worktrees and branches are never
-auto-deleted. Write a self-contained brief:
+to run. From the base checkout, review `git log <baseHead>..orca/<id>` and run that merge,
+then `git worktree remove <dir>` and `git branch -d <branch>`; Orca never merges or deletes
+it. Unit-tested; the `worktree-mission` host-smoke scenario is built but not yet run on a
+real host. The `missionIsolation` option changes the default. Worktrees and branches are
+never auto-deleted. Write a self-contained brief:
 
 - objective and the user-visible outcome;
 - constraints and decisions already made;
@@ -91,6 +94,21 @@ questions and direct work.
   then call `tools.orca.status({})` with no input. The read includes per-order token
   breakdown and cost; report those values, do not recompute them. Never invent a namespace,
   syntax, or filter. Do not use it to poll.
+
+### Status and cost
+
+For a main session, `orca_status` is bounded. It reads active missions first, each offered
+its full documented per-mission run cap, then finished missions newest first from the
+remaining run-body budget, then legacy main-rooted runs. Its `omitted` block and `reason`
+name what was not read: treat `null` counts as unknown, never zero, and never call a partial
+read complete.
+
+On a main-session status read and in the final usage line, the coordinator's own usage and
+cost are resolved as host-reported, `estimated`, `estimated (list price)`, or unknown with
+a reason. `estimated (list price)` is the catalog list price for the same model under
+another provider, not what a subscription user actually pays. A mission's `totalCost`
+states with `includesCoordinator` whether the coordinator is included; per-mission `cost`
+is workers only.
 
 ## Mission coordinator
 
@@ -131,10 +149,11 @@ An `orca_dispatch` order to a plugin-trusted read-only agent (`orca-reviewer`,
 it returns a well-formed `done` report, `orca_verify` gives it the terminal outcome `reviewed`
 with no acceptance checks. A run is `verified` only with at least one verified order that
 declares files, every write order verified, and every report-only order reviewed; a run of
-only report-only orders is `reviewed`, never `verified`, and like a fan-out run neither
-counts toward nor blocks a `verified` final. An order with no files on an agent that is not
-trusted read-only never verifies. A report-only order that failed, needs input, is still
-running, or returned a malformed report still blocks. Everything else stays fail-closed.
+only report-only orders is `reviewed`, never `verified`; it is neither proof nor a failure
+and, like a fan-out run, neither counts toward nor blocks a `verified` final. An order with
+no files on an agent that is not trusted read-only never verifies. A report-only order that
+failed, needs input, is still running, or returned a malformed report still blocks.
+Everything else stays fail-closed.
 
 ### Work the reports
 

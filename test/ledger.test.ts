@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { PANEL_HISTORY_LIMIT, StorageLedger } from "../src/orca/ledger.ts"
+import {
+  PANEL_HISTORY_LIMIT,
+  STATUS_RUN_HARD_CAP,
+  STATUS_RUN_LIMIT,
+  StorageLedger,
+} from "../src/orca/ledger.ts"
 import type { Order, Run, StorageLike } from "../src/orca/types.ts"
 
 class MemoryStorage implements StorageLike {
@@ -1809,5 +1814,177 @@ describe("StorageLedger crash prefixes", () => {
         expect(await reader.findByChild("ses_child")).toBeUndefined()
       }
     }
+  })
+})
+
+/** A minimal settled run for status-page tests; bodies are seeded directly. */
+function statusRun(
+  rootSessionID: string,
+  id: string,
+  updatedAt: number,
+  stage: Order["stage"] = "verified",
+): Run {
+  return {
+    id,
+    rootSessionID,
+    createdAt: 1,
+    updatedAt,
+    revision: 0,
+    orders: [
+      order("W1", {
+        stage,
+        ...(stage === "verified" ? { verify: verifiedResult() } : {}),
+      }),
+    ],
+    decisions: [],
+    notified: {},
+  }
+}
+
+/** Seed a status root without going through ledger writes. */
+function seedStatusRoot(
+  storage: MemoryStorage,
+  rootSessionID: string,
+  runs: readonly Run[],
+  options: {
+    index?: readonly string[]
+    activeID?: string
+    open?: readonly string[]
+  } = {},
+): void {
+  const ids = options.index === undefined ? runs.map((run) => run.id) : [...options.index]
+  storage.values.set(`orca/index/${rootSessionID}`, ids)
+  for (const run of runs) storage.values.set(`orca/run/${run.id}`, run)
+  if (options.activeID !== undefined) {
+    storage.values.set(`orca/active/${rootSessionID}`, options.activeID)
+  }
+  if (options.open !== undefined) {
+    storage.values.set(`orca/panel/${rootSessionID}`, {
+      version: 1,
+      indexHash: "seeded",
+      entries: options.open.map((id) => ({ id, updatedAt: 1, open: true })),
+    })
+  }
+}
+
+describe("StorageLedger status pages", () => {
+  test("keeps the default clamp at 20 and hard-caps opt-in reads", async () => {
+    const storage = new CountingStorage()
+    const ledger = new StorageLedger(storage)
+    const runs = Array.from({ length: 70 }, (_, index) =>
+      statusRun("ses_root", `run_${String(index).padStart(2, "0")}`, 100 - index),
+    )
+    seedStatusRoot(storage, "ses_root", runs, { activeID: "run_00" })
+    const writesBefore = storage.writes
+
+    const defaults = await ledger.listForStatus("ses_root")
+    expect(defaults.runs).toHaveLength(STATUS_RUN_LIMIT)
+    expect(defaults.indexedRuns).toBe(70)
+    expect(defaults.truncated).toBe(true)
+
+    // Supplying an explicit limit without the opt-in still clamps.
+    const explicit = await ledger.listForStatus("ses_root", 35)
+    expect(explicit.runs).toHaveLength(STATUS_RUN_LIMIT)
+    expect(explicit.truncated).toBe(true)
+
+    const raised = await ledger.listForStatus("ses_root", 35, { maxLimit: 55 })
+    expect(raised.runs).toHaveLength(35)
+    expect(raised.truncated).toBe(true)
+
+    const hard = await ledger.listForStatus("ses_root", 100, { maxLimit: 100 })
+    expect(hard.runs).toHaveLength(STATUS_RUN_HARD_CAP)
+    expect(hard.truncated).toBe(true)
+
+    const belowCap = await ledger.listForStatus("ses_root", 100, { maxLimit: 40 })
+    expect(belowCap.runs).toHaveLength(40)
+
+    // A malformed opt-in falls back to the safe default rather than going wide.
+    const invalid = await ledger.listForStatus("ses_root", 100, {
+      maxLimit: Number.NaN,
+    })
+    expect(invalid.runs).toHaveLength(STATUS_RUN_LIMIT)
+
+    expect(storage.writes).toBe(writesBefore)
+  })
+
+  test("pages the stable candidate order without gaps or duplicates", async () => {
+    const storage = new ReadCountingStorage()
+    const ledger = new StorageLedger(storage)
+    const runs = Array.from({ length: 25 }, (_, index) =>
+      statusRun("ses_root", `run_${String(index).padStart(2, "0")}`, 100 - index),
+    )
+    seedStatusRoot(storage, "ses_root", runs, {
+      activeID: "run_10",
+      open: ["run_05", "run_06"],
+    })
+    const expected = [
+      "run_10",
+      "run_05",
+      "run_06",
+      ...runs
+        .map((run) => run.id)
+        .filter((id) => id !== "run_10" && id !== "run_05" && id !== "run_06"),
+    ]
+
+    storage.resetRunReads()
+    const first = await ledger.listForStatus("ses_root", 20, {
+      maxLimit: STATUS_RUN_HARD_CAP,
+    })
+    expect(storage.runReads).toBe(20)
+    expect(first.indexedRuns).toBe(25)
+    expect(first.activeID).toBe("run_10")
+    expect(first.truncated).toBe(true)
+    expect(first.runs.map((run) => run.id)).toEqual(expected.slice(0, 20))
+
+    storage.resetRunReads()
+    const second = await ledger.listForStatus("ses_root", 20, {
+      offset: 20,
+      maxLimit: STATUS_RUN_HARD_CAP,
+    })
+    expect(storage.runReads).toBe(5)
+    expect(second.indexedRuns).toBe(25)
+    expect(second.activeID).toBe("run_10")
+    expect(second.truncated).toBe(false)
+    expect(second.runs.map((run) => run.id)).toEqual(expected.slice(20))
+
+    const paged = [...first.runs, ...second.runs].map((run) => run.id)
+    expect(paged).toEqual(expected)
+    expect(new Set(paged).size).toBe(25)
+  })
+
+  test("counts missing and foreign candidates as unreadable on the page", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+    const firstRun = statusRun("ses_root", "run_a", 1)
+    const secondRun = statusRun("ses_root", "run_b", 2)
+    const foreignRun = statusRun("ses_other", "run_foreign", 3)
+    seedStatusRoot(storage, "ses_root", [firstRun, secondRun], {
+      index: ["run_missing_a", "run_a", "run_foreign", "run_b", "run_missing_z"],
+      activeID: "run_active_missing",
+      open: ["run_b"],
+    })
+    storage.values.set("orca/run/run_foreign", foreignRun)
+
+    const first = await ledger.listForStatus("ses_root", 3, {
+      maxLimit: STATUS_RUN_HARD_CAP,
+    })
+    expect(first.runs.map((run) => run.id)).toEqual(["run_b"])
+    expect(first.unreadable).toBe(2)
+    expect(first.indexedRuns).toBe(5)
+    expect(first.truncated).toBe(true)
+
+    const second = await ledger.listForStatus("ses_root", 3, {
+      offset: 3,
+      maxLimit: STATUS_RUN_HARD_CAP,
+    })
+    expect(second.runs.map((run) => run.id)).toEqual(["run_a"])
+    expect(second.unreadable).toBe(2)
+    expect(second.indexedRuns).toBe(5)
+    expect(second.truncated).toBe(false)
+
+    const paged = [...first.runs, ...second.runs].map((run) => run.id)
+    expect(paged).toEqual(["run_b", "run_a"])
+    expect(paged).not.toContain("run_foreign")
+    expect(first.unreadable + second.unreadable).toBe(4)
   })
 })

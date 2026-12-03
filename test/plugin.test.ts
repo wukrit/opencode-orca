@@ -1395,6 +1395,44 @@ describe("missions rpc and missionChanged event", () => {
     }
   })
 
+  test("missions exposes the coordinator's own bounded host cost in the mission total", async () => {
+    const harness = createHarness()
+    harness.setTree(async () => [], async () => [])
+    const cleanup = await plugin.setup(harness.ctx)
+    if (typeof cleanup !== "function") throw new Error("setup returned no disposer")
+    try {
+      const missions = new MissionStore(harness.ctx.storage)
+      const created = await missions.create({
+        mainSessionID: "ses_main",
+        coordinatorSessionID: "ses_root",
+        goal: "coordinator cost mission",
+      })
+      registerRun(harness, makeRun({ id: "run_coordinator_cost" }))
+      harness.ctx.session.get = async ({ sessionID }: { sessionID: string }) =>
+        sessionID === "ses_root"
+          ? {
+              id: sessionID,
+              model: { providerID: "openai", id: "gpt-4o" },
+              cost: 1.25,
+            }
+          : { id: sessionID }
+
+      const handlers = harness.rpcRegistrations[0]!.handlers
+      const output = await handlers.missions({ mainSessionID: "ses_main" }, {} as any)
+      assertSchema(missionsOutputSchema, output)
+      const mission = output.missions.find((entry: any) => entry.id === created.id)
+      expect(mission.coordinator).toMatchObject({
+        model: "openai/gpt-4o",
+        cost: 1.25,
+        costSource: "host",
+      })
+      expect(mission.total.includesCoordinator).toBe(true)
+      expect(mission.total.cost).toBe(1.25)
+    } finally {
+      await cleanup()
+    }
+  })
+
   test("creating a mission emits missionChanged for its main session", async () => {
     const harness = createHarness()
     harness.setTree(async () => [], async () => [])

@@ -12,11 +12,13 @@ import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import type { MissionTimeline } from "./contract.ts"
 import { createRunController, type RunClient } from "./controller.ts"
 import {
+  formatCoordinatorCost,
   formatDuration,
+  formatMissionTotalCost,
   formatOrderCost,
+  formatOrderCostLabel,
   formatUsage,
-  summarizeCost,
-  type CostSummary,
+  truncateMiddle,
 } from "./format.ts"
 import {
   EVENT_ROW_GAP,
@@ -30,6 +32,7 @@ import {
   timelineLayout,
   wakeupConnector,
   workerBarLeft,
+  workerOutcome,
   type LaneHeader,
   type TimelineEvent,
   type TimelineWait,
@@ -95,31 +98,28 @@ function missionStatus(state: MissionTimeline["state"]): MissionStatus {
 }
 
 function workerStatus(bar: TimelineWorkerBar, plugin: PanelPlugin): { label: string; tone: string } {
-  if (bar.stale) return { label: plugin.t("status.stale"), tone: "attention" }
-  switch (bar.status) {
+  switch (workerOutcome(bar)) {
+    case "stale":
+      return { label: plugin.t("status.stale"), tone: "attention" }
     case "queued":
       return { label: plugin.t("status.queued"), tone: "muted" }
     case "running":
       return { label: plugin.t("status.running"), tone: "progress" }
+    case "report":
+      return { label: plugin.t("status.report"), tone: "reviewed" }
     case "returned":
       return { label: plugin.t("status.returned"), tone: "warning" }
     case "verifying":
       return { label: plugin.t("status.verifying"), tone: "progress" }
     case "verified":
       return { label: plugin.t("status.verified"), tone: "success" }
+    case "reviewed":
+      return { label: plugin.t("status.reviewed"), tone: "reviewed" }
     case "failed":
       return { label: plugin.t("status.failed"), tone: "attention" }
     case "needs-input":
       return { label: plugin.t("status.needsInput"), tone: "warning" }
   }
-}
-
-function costLabel(summary: CostSummary, plugin: PanelPlugin): string {
-  if (!summary.known) return plugin.t("cost.unknown")
-  const value = summary.estimated ? plugin.t("cost.approx", { value: summary.value ?? "" }) : summary.value ?? ""
-  const estimated = summary.estimated ? ` ${plugin.t("cost.estimated")}` : ""
-  const unknown = summary.unknown ? ` · ${plugin.t("cost.someUnknown")}` : ""
-  return `${value}${estimated}${unknown}`
 }
 
 function roleLabel(role: string, plugin: PanelPlugin): string {
@@ -156,6 +156,8 @@ function verdictLabel(verdict: string | undefined, plugin: PanelPlugin): string 
       return plugin.t("verdict.unverified")
     case "failed":
       return plugin.t("verdict.failed")
+    case "reviewed":
+      return plugin.t("verdict.reviewed")
     default:
       return plugin.t("verdict.unknown")
   }
@@ -170,7 +172,14 @@ function eventMark(event: TimelineEvent): string {
     case "returned":
       return "↩"
     case "verify":
-      return event.verdict === "verified" ? "✓" : event.verdict === "failed" ? "×" : "!"
+      if (event.fanout) return "⇢"
+      return event.verdict === "verified"
+        ? "✓"
+        : event.verdict === "reviewed"
+          ? "◎"
+          : event.verdict === "failed"
+            ? "×"
+            : "!"
     case "decision-asked":
       return "?"
     case "decision-answered":
@@ -191,8 +200,10 @@ function eventTone(event: TimelineEvent): string {
   if (event.kind === "decision-asked") return "warning"
   if (event.kind === "verify") {
     if (event.verdict === "verified") return "success"
+    if (event.verdict === "reviewed") return "reviewed"
     if (event.verdict === "failed") return "attention"
-    return "warning"
+    // A read-only fan-out is not unverified proof; it stays neutral.
+    return event.fanout ? "muted" : "warning"
   }
   if (event.kind === "final") {
     if (event.outcome === "verified") return "success"
@@ -309,13 +320,28 @@ export function MissionPanelView(props: MissionPanelContentProps) {
           </span>
         )
       }
-      case "verify":
+      case "verify": {
+        if (event.fanout) {
+          const label =
+            (measuredWidth() || 260) < 300
+              ? p.t("event.fanoutShort")
+              : p.t("event.fanout")
+          return (
+            <span class="orca-event-text">
+              {label}
+              <Show when={event.verdict !== undefined}>
+                <span class="orca-event-detail"> · {verdictLabel(event.verdict, p)}</span>
+              </Show>
+            </span>
+          )
+        }
         return (
           <span class="orca-event-text">
             {p.t("event.verify")}
             <span class="orca-event-detail"> · {verdictLabel(event.verdict, p)}</span>
           </span>
         )
+      }
       case "decision-asked": {
         const decision = event.decisionID ? current.decisions.get(event.decisionID) : undefined
         return (
@@ -356,10 +382,10 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     } else {
       parts.push(p.t("tokens.unknown"))
     }
-    const cost = formatOrderCost(bar.cost, bar.costSource)
-    if (cost) {
-      const value = cost.estimated ? p.t("cost.approx", { value: cost.value }) : cost.value
-      parts.push(cost.estimated ? `${value} ${p.t("cost.estimated")}` : value)
+    const cost = formatOrderCost(bar.cost, bar.costSource, bar.costBasis)
+    const label = formatOrderCostLabel(cost, (key, params) => p.t(key, params))
+    if (label) {
+      parts.push(label)
     } else {
       parts.push(p.t("cost.unknown"))
     }
@@ -382,6 +408,7 @@ export function MissionPanelView(props: MissionPanelContentProps) {
       bar.goal,
       `${p.t("worker.agent")}: ${bar.agent}`,
       `${p.t("worker.status")}: ${status.label}`,
+      ...(workerOutcome(bar) === "report" ? [p.t("status.reportHint")] : []),
       ...workerMeta(bar),
       canOpenWorker(bar) ? p.t("openChild") : p.t("session.unavailable"),
     ].join("\n")
@@ -440,7 +467,7 @@ export function MissionPanelView(props: MissionPanelContentProps) {
             <Index each={props.missions}>
               {(mission) => {
                 const status = () => missionStatus(mission().state)
-                const cost = () => summarizeCost(mission().totals)
+                const cost = () => formatMissionTotalCost(mission().total, (key, params) => plugin().t(key, params))
                 return (
                   <li>
                     <button
@@ -457,7 +484,9 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                         <span>{plugin().t(status().key)}</span>
                       </span>
                       <span class="orca-mission-goal">{mission().goal}</span>
-                      <span class="orca-mission-cost">{costLabel(cost(), plugin())}</span>
+                      <span class="orca-mission-cost" title={cost()}>
+                        {cost()}
+                      </span>
                     </button>
                   </li>
                 )
@@ -471,7 +500,28 @@ export function MissionPanelView(props: MissionPanelContentProps) {
         {(current) => {
           const mission = () => current().mission
           const timeline = () => current().timeline
-          const cost = () => summarizeCost(mission().totals)
+          const cost = () => formatMissionTotalCost(mission().total, (key, params) => plugin().t(key, params))
+          const worktree = () =>
+            mission().isolation === "worktree" ? mission().worktree : undefined
+          const worktreePath = () => {
+            const tree = worktree()
+            if (!tree) return ""
+            const width = measuredWidth() || 260
+            const limit = width < 320 ? 18 : width < 480 ? 36 : 64
+            return truncateMiddle(tree.directory, limit)
+          }
+          const worktreeText = () => {
+            const tree = worktree()
+            if (!tree) return ""
+            const parts = [plugin().t("worktree.aria", { branch: tree.branch, path: tree.directory })]
+            if (tree.commitsAhead !== undefined) {
+              parts.push(plugin().plural("worktree.ahead", tree.commitsAhead))
+            }
+            if (tree.uncommitted) parts.push(plugin().t("worktree.uncommitted"))
+            return parts.join(", ")
+          }
+          const coordinatorCost = () =>
+            formatCoordinatorCost(mission().coordinator, (key, params) => plugin().t(key, params))
           const hintParts = () => {
             const parts: string[] = []
             if (mission().decisionsTruncated) parts.push(plugin().t("hint.decisions"))
@@ -493,9 +543,39 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                   </span>
                   <span>{plugin().t(missionStatus(mission().state).key)}</span>
                 </span>
-                <span class="orca-mission-cost">{costLabel(cost(), plugin())}</span>
+                <span class="orca-mission-cost" title={cost()}>
+                  {cost()}
+                </span>
               </div>
               <p class="orca-goal">{mission().goal}</p>
+
+              <Show when={worktree()}>
+                <p class="orca-worktree" title={worktreeText()} aria-label={worktreeText()}>
+                  <span class="orca-worktree-branch" aria-hidden="true">
+                    {worktree()!.branch}
+                  </span>
+                  <span class="orca-worktree-path" aria-hidden="true">
+                    {worktreePath()}
+                  </span>
+                  <Show when={worktree()!.commitsAhead !== undefined}>
+                    <span class="orca-worktree-meta" aria-hidden="true">
+                      {plugin().plural("worktree.ahead", worktree()!.commitsAhead!)}
+                    </span>
+                  </Show>
+                  <Show when={worktree()!.uncommitted}>
+                    <span class="orca-worktree-meta" data-dirty="true" aria-hidden="true">
+                      {plugin().t("worktree.uncommitted")}
+                    </span>
+                  </Show>
+                </p>
+              </Show>
+
+              <Show when={mission().coordinator}>
+                <p class="orca-coordinator-cost" title={coordinatorCost()} aria-label={coordinatorCost()}>
+                  <span class="orca-coordinator-label">{plugin().t("cost.coordinator")}</span>
+                  <span class="orca-coordinator-value">{coordinatorCost()}</span>
+                </p>
+              </Show>
 
               <Show when={timeline().bars.length > 0}>
                 <details class="orca-workers">

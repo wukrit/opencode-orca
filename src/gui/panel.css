@@ -17,6 +17,7 @@
   --orca-warning-fg: var(--v2-state-fg-warning, #8e7231);
   --orca-danger-fg: var(--v2-state-fg-danger, #b82d35);
   --orca-info-fg: var(--v2-state-fg-info, #2c47c8);
+  --orca-review-fg: var(--v2-state-fg-info, #2c47c8);
   --orca-link: color-mix(in srgb, var(--orca-text) 42%, transparent);
   --orca-run-background: var(--v2-surface-surface-base, Canvas);
 
@@ -208,6 +209,10 @@
   color: var(--orca-success-fg);
 }
 
+.orca-mission-state[data-tone="reviewed"] {
+  color: var(--orca-review-fg);
+}
+
 .orca-mission-goal {
   grid-area: goal;
   min-width: 0;
@@ -258,6 +263,66 @@
   line-height: 16px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* One compact isolation line; the full path stays in the title and aria label. */
+.orca-worktree,
+.orca-coordinator-cost {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--orca-muted);
+  font-size: 10.5px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.orca-worktree-branch {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--orca-text);
+  font-weight: var(--font-weight-medium, 530);
+  text-overflow: ellipsis;
+}
+
+.orca-worktree-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--orca-muted);
+  text-overflow: ellipsis;
+}
+
+.orca-worktree-meta {
+  flex: 0 0 auto;
+  color: var(--orca-faint);
+}
+
+.orca-worktree-meta[data-dirty="true"] {
+  color: var(--orca-warning-fg);
+}
+
+.orca-coordinator-label {
+  flex: 0 0 auto;
+  color: var(--orca-text);
+  font-weight: var(--font-weight-medium, 530);
+}
+
+.orca-coordinator-label::after {
+  margin-inline-start: 5px;
+  color: var(--orca-faint);
+  content: "·";
+}
+
+.orca-coordinator-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--orca-muted);
+  text-overflow: ellipsis;
 }
 
 .orca-detail .orca-mission-cost {
@@ -568,6 +633,11 @@
   color: var(--orca-danger-fg);
 }
 
+.orca-node[data-tone="reviewed"] {
+  border-color: var(--orca-review-fg);
+  color: var(--orca-review-fg);
+}
+
 .orca-event-list {
   position: absolute;
   inset: 0;
@@ -610,6 +680,10 @@
 
 .orca-event[data-tone="success"] {
   color: var(--orca-success-fg);
+}
+
+.orca-event[data-tone="reviewed"] {
+  color: var(--orca-review-fg);
 }
 
 .orca-event-text {
@@ -750,6 +824,12 @@
     transparent 3px
   );
   box-shadow: inset 0 0 0 1px var(--orca-danger-fg);
+}
+
+/* Reviewed is neither success nor warning: a distinct fill and inset ring. */
+.orca-bar[data-tone="reviewed"] {
+  background: color-mix(in srgb, var(--orca-review-fg) 72%, transparent);
+  box-shadow: inset 0 0 0 1px var(--orca-review-fg);
 }
 
 .orca-bar[data-overflow="true"] {
@@ -939,6 +1019,10 @@ button.orca-worker:hover {
 
 .orca-worker-status[data-tone="success"] {
   color: var(--orca-success-fg);
+}
+
+.orca-worker-status[data-tone="reviewed"] {
+  color: var(--orca-review-fg);
 }
 
 .orca-worker-meta {
