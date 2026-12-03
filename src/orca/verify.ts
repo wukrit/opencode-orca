@@ -765,6 +765,8 @@ function sameOrderContent(left: unknown, right: unknown): boolean {
 function verdictSnapshot(order: Order): Record<string, unknown> {
   const copy = { ...(order as unknown as Record<string, unknown>) }
   delete copy.tokens
+  delete copy.usage
+  delete copy.cost
   delete copy.sessionModel
   return copy
 }

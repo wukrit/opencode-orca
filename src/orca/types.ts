@@ -84,6 +84,15 @@ export interface VerifyResult {
   at: number
 }
 
+/** The host's five-part token breakdown for one child session. */
+export interface TokenBreakdown {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+}
+
 export interface Order {
   id: string
   goal: string
@@ -102,6 +111,11 @@ export interface Order {
   verify?: VerifyResult
   note?: string
 
+  /**
+   * Host-reported cumulative USD cost of the bound child session, stored exactly
+   * as reported. A real `0` is a known cost; absent means the host has not
+   * reported one and it is never fabricated.
+   */
   cost?: number
   /**
    * Total tokens the bound child session used: input + output + reasoning +
@@ -109,6 +123,11 @@ export interface Order {
    * it is never a fabricated zero.
    */
   tokens?: number
+  /**
+   * The host's five-part breakdown for the bound child session. Absent while
+   * the host has not reported one (for example a legacy total-only record).
+   */
+  usage?: TokenBreakdown
   /**
    * The model the child session actually resolved, in `provider/model#variant`
    * form. Kept apart from the requested `model` so a missing session never
@@ -159,6 +178,10 @@ export interface OrderView {
    * cache read + cache write. Absent when unavailable, never zero-filled.
    */
   tokens?: number
+  /** Host-reported five-part token breakdown. Absent when unavailable. */
+  usage?: TokenBreakdown
+  /** Host-reported cumulative USD cost of the bound child. A real `0` is kept. */
+  cost?: number
   childSessionID?: string
   verdict?: Verdict
   note?: string
@@ -320,6 +343,38 @@ export function orderId(index: number): string {
   return `W${index + 1}`
 }
 
+function viewTokenBreakdown(value: unknown): TokenBreakdown | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const raw = value as Partial<TokenBreakdown>
+  const parts = [
+    raw.input,
+    raw.output,
+    raw.reasoning,
+    raw.cacheRead,
+    raw.cacheWrite,
+  ]
+  if (
+    !parts.every(
+      (part) => typeof part === "number" && Number.isFinite(part) && part >= 0,
+    )
+  ) {
+    return undefined
+  }
+  return {
+    input: raw.input as number,
+    output: raw.output as number,
+    reasoning: raw.reasoning as number,
+    cacheRead: raw.cacheRead as number,
+    cacheWrite: raw.cacheWrite as number,
+  }
+}
+
+function viewCost(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined
+}
+
 export function toView(run: Run, currentFingerprint?: string): RunView {
   const unattributed = new Set<string>()
   for (const order of run.orders) {
@@ -355,6 +410,8 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
         order.tokens >= 0
           ? order.tokens
           : undefined
+      const usage = viewTokenBreakdown(order.usage)
+      const cost = viewCost(order.cost)
       return {
         id: order.id,
         goal: order.goal,
@@ -366,6 +423,8 @@ export function toView(run: Run, currentFingerprint?: string): RunView {
         // must be absent; a present `undefined` fails as `rpc.invalid_output`.
         ...(actualModel !== undefined ? { model: actualModel } : {}),
         ...(tokens !== undefined ? { tokens } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        ...(cost !== undefined ? { cost } : {}),
         ...(order.childSessionID !== undefined
           ? { childSessionID: order.childSessionID }
           : {}),

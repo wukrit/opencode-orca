@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { disposeRegistrations } from "../src/orca/context.ts"
+import { configureDiagnostics, exportDiagnostics } from "../src/orca/diagnostics.ts"
 import { MissionStore, registerMissions } from "../src/orca/mission.ts"
 import { currentTreeFingerprint } from "../src/orca/verify.ts"
 
@@ -51,6 +52,7 @@ interface Harness {
   setPromptImpl: (impl: (input: any) => Promise<unknown>) => void
   setScanImpl: (impl: (input: any) => Promise<any>) => void
   setSessionGetImpl: (impl: ((input: { sessionID: string }) => Promise<any>) | undefined) => void
+  setAgentListImpl: (impl: (() => Promise<any>) | undefined) => void
 }
 
 /** A distinct storage object over the same values, for simulating another process. */
@@ -105,6 +107,7 @@ function createHarness(): Harness {
   let promptImpl: (input: any) => Promise<unknown> = async () => ({ id: "inbox" })
   let scanImpl: ((input: any) => Promise<any>) | undefined
   let sessionGetImpl: ((input: { sessionID: string }) => Promise<any>) | undefined
+  let agentListImpl: (() => Promise<any>) | undefined
 
   const storage: any = {
     async get(key: string) {
@@ -225,11 +228,21 @@ function createHarness(): Harness {
     },
   }
 
+  const agent = {
+    // This process loaded Orca, so the coordinator is registered unless a test
+    // simulates an unregistered agent or a failing listing.
+    list: async () => {
+      if (agentListImpl) return agentListImpl()
+      return { data: [{ id: "orca" }, { id: "orca-coordinator" }] }
+    },
+  }
+
   const ctx = {
     options: {},
     storage,
     session,
     event,
+    agent,
     vcs: {
       status: async () => [{ file: "src/a.ts", status: "modified" }],
       diff: async () => [
@@ -276,6 +289,9 @@ function createHarness(): Harness {
     },
     setSessionGetImpl: (impl) => {
       sessionGetImpl = impl
+    },
+    setAgentListImpl: (impl) => {
+      agentListImpl = impl
     },
   }
 }
@@ -561,6 +577,331 @@ describe("final escalation", () => {
       await disposeRegistrations(runtime.registrations)
     }
   })
+
+  test("attaches plugin-computed worker and coordinator usage, not the summary's numbers", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async (rootSessionID: string) => [
+        {
+          id: "run_usage",
+          rootSessionID,
+          orders: [
+            {
+              id: "W1",
+              usage: {
+                input: 1_200_000,
+                output: 300_000,
+                reasoning: 10_000,
+                cacheRead: 48_600_000,
+                cacheWrite: 0,
+              },
+              cost: 3.42,
+            },
+            {
+              id: "W2",
+              usage: {
+                input: 0,
+                output: 0,
+                reasoning: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+              },
+              cost: 0,
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      harness.setSessionGetImpl(async ({ sessionID }) =>
+        sessionID === coord
+          ? {
+              id: coord,
+              tokens: {
+                input: 2_000,
+                output: 1_000,
+                reasoning: 0,
+                cache: { read: 4_000, write: 0 },
+              },
+              cost: 0.25,
+            }
+          : { id: sessionID },
+      )
+
+      const final = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "Used 999M tokens and cost $999.",
+      })
+      expect(final.output.delivered).toBe(true)
+
+      const text = mainPrompts(harness)[0]!.text
+      expect(text).toContain(
+        "Usage (2 workers): input 1.2M · output 310k · cache read 48.6M · cost $3.42",
+      )
+      expect(text).toContain(
+        "Coordinator: input 2k · output 1k · cache read 4k · cost $0.25",
+      )
+      // Usage sits after Summary and before Action, so the outer clip can only
+      // ever cut evidence.
+      const summaryAt = text.indexOf("Summary:")
+      const usageAt = text.indexOf("Usage (")
+      const actionAt = text.indexOf("Action:")
+      expect(summaryAt).toBeGreaterThanOrEqual(0)
+      expect(usageAt).toBeGreaterThan(summaryAt)
+      expect(actionAt).toBeGreaterThan(usageAt)
+      expect(text.slice(usageAt, actionAt)).not.toContain("999")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("a hung coordinator read still delivers within the deadline as unknown", async () => {
+    const harness = createHarness()
+    const ledger = { list: async () => [] }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      harness.setSessionGetImpl(({ sessionID }) =>
+        sessionID === coord ? new Promise(() => undefined) : Promise.resolve({ id: sessionID }),
+      )
+
+      const started = Date.now()
+      const final = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "Delivered despite a hung usage read.",
+      })
+      expect(final.output.delivered).toBe(true)
+      expect(Date.now() - started).toBeLessThan(2_500)
+      const text = mainPrompts(harness)[0]!.text
+      expect(text).toContain("Usage: no workers")
+      expect(text).toContain("Coordinator: unknown")
+      expect(text).toContain("Action:")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("a failing coordinator read still delivers as unknown", async () => {
+    const harness = createHarness()
+    const runtime = await setup(harness)
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      harness.setSessionGetImpl(async ({ sessionID }) => {
+        if (sessionID === coord) throw new Error("get failed")
+        return { id: sessionID }
+      })
+
+      const final = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "Delivered despite a failing usage read.",
+      })
+      expect(final.output.delivered).toBe(true)
+      expect(mainPrompts(harness)[0]!.text).toContain("Coordinator: unknown")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("redelivers a final after a failed send with the same ledger usage", async () => {
+    const harness = createHarness()
+    let fail = true
+    const ledger = {
+      list: async (rootSessionID: string) => [
+        {
+          id: "run_retry",
+          rootSessionID,
+          orders: [
+            {
+              id: "W1",
+              usage: {
+                input: 1_000,
+                output: 0,
+                reasoning: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+              },
+              cost: 0.1,
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      harness.setPromptImpl(async () => {
+        if (fail) {
+          fail = false
+          throw new Error("host down")
+        }
+        return { id: "inbox" }
+      })
+
+      await expect(
+        escalate(harness, coord, {
+          kind: "final",
+          outcome: "unverified",
+          summary: "First attempt fails.",
+        }),
+      ).rejects.toThrow(/host down/)
+      expect((await runtime.missions.get(delegated.output.missionID))?.final?.delivery).toBe(
+        "pending",
+      )
+
+      const retried = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "First attempt fails.",
+      })
+      expect(retried.output.delivered).toBe(true)
+      expect((await runtime.missions.get(delegated.output.missionID))?.final?.delivery).toBe(
+        "delivered",
+      )
+      const delivered = mainPrompts(harness).at(-1)!.text
+      expect(delivered).toContain("Usage (1 worker): input 1k · output 0 · cost $0.10")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("a hung ledger keeps the final deliverable with Usage: unknown", async () => {
+    const harness = createHarness()
+    const ledger = { list: () => new Promise<any[]>(() => undefined) }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      const started = Date.now()
+      const final = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "Delivered despite a hung ledger.",
+      })
+      expect(final.output.delivered).toBe(true)
+      expect(Date.now() - started).toBeLessThan(2_500)
+      const text = mainPrompts(harness)[0]!.text
+      expect(text).toContain("Usage: unknown")
+      expect(text).not.toContain("Usage: no workers")
+      expect(text).toContain("Action:")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("a rejecting ledger keeps the final deliverable with Usage: unknown", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async (): Promise<any[]> => {
+        throw new Error("ledger offline")
+      },
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      const final = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "Delivered despite a failed ledger.",
+      })
+      expect(final.output.delivered).toBe(true)
+      const text = mainPrompts(harness)[0]!.text
+      expect(text).toContain("Usage: unknown")
+      expect(text).not.toContain("Usage: no workers")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("reads the coordinator session exactly once per delivery attempt", async () => {
+    const harness = createHarness()
+    const ledger = { list: async () => [] }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      let gets = 0
+      harness.setSessionGetImpl(async ({ sessionID }) => {
+        if (sessionID === coord) gets += 1
+        return { id: sessionID }
+      })
+
+      const final = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "One coordinator read.",
+      })
+      expect(final.output.delivered).toBe(true)
+      expect(gets).toBe(1)
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("a maximum-length final still carries usage and action", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async (rootSessionID: string) => [
+        {
+          id: "run_long",
+          rootSessionID,
+          orders: [
+            {
+              id: "W1",
+              usage: {
+                input: 1_000,
+                output: 0,
+                reasoning: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+              },
+              cost: 0.1,
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      const evidence = Array.from(
+        { length: 8 },
+        (_, index) => `evidence ${index} ${"x".repeat(280)}`,
+      )
+      const final = await escalate(harness, coord, {
+        kind: "final",
+        outcome: "unverified",
+        summary: "s".repeat(5_000),
+        evidence,
+      })
+      expect(final.output.delivered).toBe(true)
+      const text = mainPrompts(harness)[0]!.text
+      expect(text.length).toBeLessThanOrEqual(6_000)
+      expect(text).toContain("Usage (1 worker): input 1k · output 0 · cost $0.10")
+      expect(text).toContain("Action:")
+      expect(text.indexOf("Usage (")).toBeLessThan(text.indexOf("Action:"))
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
 })
 
 describe("orca_answer", () => {  test("records the answer and resumes the coordinator exactly once", async () => {
@@ -704,6 +1045,118 @@ describe("coordinator lifecycle", () => {
 
       const mission = await runtime.missions.get(delegated.output.missionID)
       expect(mission?.state).toBe("failed")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("keeps a healthy mission running when a foreign process reports the coordinator agent missing", async () => {
+    const harness = createHarness()
+    configureDiagnostics(harness.ctx, { enabled: true })
+    const runtime = await setup(harness)
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      const foreign = {
+        _tag: "AgentNotFoundError",
+        agentID: "orca-coordinator",
+        message: 'Agent not found: "orca-coordinator"',
+      }
+
+      harness.feed({
+        type: "session.execution.failed",
+        data: { sessionID: coord, error: foreign },
+      })
+      await waitFor(
+        () =>
+          exportDiagnostics(harness.ctx, { order: "oldest" }).events.some(
+            (event) => event.errorCode === "foreign_agent_not_found",
+          ),
+        "foreign agent diagnostic",
+      )
+
+      expect(mainPrompts(harness)).toHaveLength(0)
+      const mission = await runtime.missions.get(delegated.output.missionID)
+      expect(mission?.state).toBe("running")
+      expect(mission?.notices.failed).toBeUndefined()
+
+      const diagnostic = exportDiagnostics(harness.ctx, { order: "oldest" }).events.find(
+        (event) => event.errorCode === "foreign_agent_not_found",
+      )
+      expect(diagnostic?.event).toBe("mission.reconcile.error")
+      expect(diagnostic?.outcome).toBe("skipped")
+      expect(diagnostic?.errorKind).toBe("unavailable")
+
+      // A repeated foreign failure is still not a mission failure.
+      harness.feed({
+        type: "session.execution.failed",
+        data: { sessionID: coord, error: foreign },
+      })
+      await sleep(20)
+      expect(mainPrompts(harness)).toHaveLength(0)
+      expect((await runtime.missions.get(delegated.output.missionID))?.state).toBe("running")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("fails once when the coordinator agent is genuinely not registered", async () => {
+    const harness = createHarness()
+    harness.setAgentListImpl(async () => ({ data: [{ id: "orca" }] }))
+    const runtime = await setup(harness)
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      const missing = {
+        _tag: "AgentNotFoundError",
+        agentID: "orca-coordinator",
+        message: 'Agent not found: "orca-coordinator"',
+      }
+
+      harness.feed({
+        type: "session.execution.failed",
+        data: { sessionID: coord, error: missing },
+      })
+      await waitFor(() => mainPrompts(harness).length === 1, "failed notice")
+      expect(mainPrompts(harness)[0]!.text).toContain("failed")
+      expect(mainPrompts(harness)[0]!.text).toContain("orca-coordinator")
+
+      harness.feed({
+        type: "session.execution.failed",
+        data: { sessionID: coord, error: missing },
+      })
+      await sleep(20)
+      expect(mainPrompts(harness)).toHaveLength(1)
+      expect((await runtime.missions.get(delegated.output.missionID))?.state).toBe("failed")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("treats a failed agent listing as a genuine failure", async () => {
+    const harness = createHarness()
+    harness.setAgentListImpl(async () => {
+      throw new Error("agent listing unavailable")
+    })
+    const runtime = await setup(harness)
+    try {
+      const delegated = await delegate(harness, runtime)
+      harness.feed({
+        type: "session.execution.failed",
+        data: {
+          sessionID: delegated.output.coordinatorSessionID,
+          error: {
+            _tag: "AgentNotFoundError",
+            agentID: "orca-coordinator",
+            message: 'Agent not found: "orca-coordinator"',
+          },
+        },
+      })
+      await waitFor(() => mainPrompts(harness).length === 1, "failed notice")
+      expect((await runtime.missions.get(delegated.output.missionID))?.state).toBe("failed")
     } finally {
       runtime.stop()
       await disposeRegistrations(runtime.registrations)

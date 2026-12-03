@@ -1372,16 +1372,24 @@ describe("orca_verify guarded persistence", () => {
     expect(harness.run!.orders[1]!.verify).toBeUndefined()
   })
 
-  test("display-only usage and model refresh does not discard a real verdict", async () => {
+  test("display-only usage, cost, and model refresh does not discard a real verdict", async () => {
     const harness = makeStore(makeRun([makeOrder("W1")]))
     const tool = await captureTool(harness.store, {
       status: [statusEntry("src/a.ts")],
       diff: async (call) => {
-        // A live usage/model refresh is not a change to the work a verdict was
-        // computed from. It must not make the guarded write skip the order.
+        // A live usage/cost/model refresh is not a change to the work a verdict
+        // was computed from. It must not make the guarded write skip the order.
         if (call === 2) {
           await harness.store.update("run_test", (next) => {
             next.orders[0]!.tokens = 150
+            next.orders[0]!.usage = {
+              input: 10,
+              output: 20,
+              reasoning: 30,
+              cacheRead: 40,
+              cacheWrite: 50,
+            }
+            next.orders[0]!.cost = 0.25
             next.orders[0]!.sessionModel = "opencode-go/deepseek-v4.1-flash"
           })
         }
@@ -1395,6 +1403,14 @@ describe("orca_verify guarded persistence", () => {
     expect(output.orders).toEqual([{ id: "W1", verdict: "verified", reasons: [] }])
     expect(harness.run!.orders[0]!.stage).toBe("verified")
     expect(harness.run!.orders[0]!.tokens).toBe(150)
+    expect(harness.run!.orders[0]!.usage).toEqual({
+      input: 10,
+      output: 20,
+      reasoning: 30,
+      cacheRead: 40,
+      cacheWrite: 50,
+    })
+    expect(harness.run!.orders[0]!.cost).toBe(0.25)
     expect(harness.run!.orders[0]!.sessionModel).toBe(
       "opencode-go/deepseek-v4.1-flash",
     )

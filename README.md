@@ -109,6 +109,38 @@ Known limitations:
 - Final chat reports are point-in-time snapshots; the RPC shows when a verdict has gone
   stale.
 
+### Usage and cost
+
+Orca records usage and cost per order, not just per mission. An order stores the host's
+five-part breakdown — `input` (excluding cached input), `output`, `reasoning`, `cacheRead`,
+and `cacheWrite` — plus the host-reported USD `cost`, while the `tokens` total is kept. A
+legacy total-only record has no breakdown, so `usage` is unknown; unknown is never shown as
+`0`, and stored values never regress when a later report is lower.
+
+`orca_status` exposes this on every order as `usage`, `cost`, and `costSource` (`"host"` or
+`"estimated"`). Runs, missions, and the summary aggregate `usage` and `cost` with `known`
+and `unknown` counts (`cost` also counts `estimated`), so a partial total is marked rather
+than passed off as complete. The summary also keeps `tokens` with its own known/unknown
+counts.
+
+Cost follows the host where it can. A non-zero host cost wins; an all-zero breakdown with a
+host `0` is a real zero. When the host reports `0` (or nothing) for spent tokens — observed
+for the `opencode-go` subscription provider — Orca estimates from the rates the host already
+exposes through its own model catalog (`model.list`; no network fetch by the plugin), labels
+the result `estimated`, and leaves cost unknown when a needed rate is missing. Reasoning
+tokens use the output rate, and context tiers use the model's base rate.
+
+The mission final delivered to the main session carries a plugin-computed worker usage line
+and a labelled coordinator line from one bounded session read. Unknowns are explicit:
+
+```
+Usage (2 workers, 1 unknown, partial): input 1k · output 0 · cost $0.05 partial
+Coordinator: input 2k · output 1k · cache read 4k · cost $0.25
+```
+
+Reasoning is folded into the line's `output` figure; `cache read` and `cache write` appear
+only when non-zero.
+
 ## Install from a checkout
 
 Orca is installed from a local checkout rather than a registry version. Clone the
@@ -373,15 +405,35 @@ bun run build:gui
 ### Host smoke
 
 `scripts/host-smoke.ts` drives the installed `opencode` CLI over raw loopback HTTP. It
-creates a disposable git repo under `/tmp/opencode`, writes a project `opencode.json` that
+creates a disposable git repo under `$ORCA_SMOKE_ROOT`, else `$TMPDIR/opencode` (use a roomy
+`TMPDIR` such as `/var/tmp` when `/tmp` is small), writes a project `opencode.json` that
 points at this source worktree and enables diagnostics (`info`, a 2000-event bounded buffer,
-console off), starts `opencode serve` with an isolated `XDG_CONFIG_HOME` on `127.0.0.1` and
-an ephemeral port, and stops the server in a `finally`. Scratch artifacts and a redacted
-server log are kept for diagnosis; the announced password is never printed.
+console off), starts `opencode serve` with all four XDG roots inside the scratch directory
+on `127.0.0.1` and an ephemeral port, and stops the server in a `finally`.
+
+Data isolation is enforced before anything is created or spawned:
+
+- `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` all resolve
+  inside the scratch directory; inherited real values and `OPENCODE_DB` overrides are
+  stripped from the child environment.
+- A hard preflight rejects a scratch root that is equal to, inside, or symlinked into a real
+  OpenCode directory. It runs before `mkdir`/`mkdtemp` and again before every child.
+- Each run starts from a fresh scratch database. Before any prompt, an unscoped
+  `/api/session` listing must return zero sessions, so no pre-existing database or session
+  can leak in.
+- For provider-backed scenarios only, the harness reads the active `opencode-go` credential
+  row from the real database strictly read-only, writes it to a `0600` temporary file, and
+  imports it with `opencode auth import --standalone` into the scratch database. The
+  temporary file is removed immediately; no other credential is copied.
+- On success the scratch database is deleted. On failure or signal it is scrubbed (every
+  credential row deleted with `secure_delete`, checkpointed, vacuumed, and byte-checked) and
+  retained; `failure.json` records its path. The retained `server.log` is redacted and the
+  announced password is never printed.
 
 ```bash
 bun run smoke:host -- --scenario doctor
 bun run smoke:host -- --scenario mission
+bun run smoke:host -- --scenario decision
 ```
 
 `doctor` makes no provider call. `mission` spends one provider prompt: the main `orca`
@@ -389,6 +441,55 @@ session delegates a two-order mission through `orca_delegate`, and the plugin-cr
 coordinator dispatches it. The scenario checks that the main session stays isolated from
 worker traffic, that the coordinator reports, and that exactly one final delivery reaches
 the main session.
+
+`decision` spends exactly two provider prompts, a hard budget. Prompt 1 delegates a mission
+whose coordinator dispatches one builder (writing `decision-a.txt`), then escalates one
+decision and waits. The harness checks that exactly one decision reaches main, main stays
+isolated from worker and coordinator-idle traffic, the first worker completion reaches the
+coordinator, and the coordinator is neither nudged nor stalled while the decision is open.
+Prompt 2 answers `beta`; the resumed coordinator dispatches a second builder
+(`decision-b.txt`), waits for both worker completions, verifies both runs, and escalates one
+verified final. The harness checks one answer, two verified runs, both exact files, exactly
+two unsolicited main deliveries (decision + final), and zero dropped or truncated
+diagnostics. A third harness prompt is impossible: the budget guard throws before sending.
+
+The first order declares `["decision-a.txt","decision-b.txt"]` while its worker writes only
+`decision-a.txt`. This is a workaround for sequential runs in one worktree: verification is
+whole-tree, so `attribute()` (`src/orca/verify.ts`) would report the later file as
+unattributed in the earlier run, or `toView` (`src/orca/types.ts`) would mark the earlier
+verdict stale after the later write. The verified-final check (`src/orca/mission.ts`)
+requires every run's stored fingerprint to match the current tree, so the earlier run's
+scope must cover later files. The mission `needs-decision` state is not exposed by the
+`orca.state` RPC or the diagnostics export, so the scenario asserts its observable
+consequences instead: one decision delivery, no answer before prompt 2, and no nudge or
+stall while it is open.
+
+Every decision run writes `decision-observation.json` with the raw merged-channel deliveries. A
+failed run can be re-classified without spending again:
+
+```bash
+bun run smoke:host -- --replay /path/to/scratch/decision-observation.json
+```
+
+`--replay` reads only that file: no server, credentials, or provider call.
+
+Result on 2026-12-03: isolated `doctor` **passed** 7/7 checks with zero pre-existing
+sessions.
+
+Decision scenario result on 2026-12-03: **passed** (exit 0, 15:27:07–15:27:40Z). Isolation
+was verified before the run: zero pre-existing sessions and the scratch database; `doctor`
+reported healthy 7/7. The scenario used exactly its two-harness-prompt budget in one provider
+run with no retry, on `opencode-go/deepseek-v4.1-flash`. It printed:
+
+```
+decision: verified (2 runs, 2 builder orders, 2 files)
+coordinator worker completions: 2/2, answers=1, nudges=0
+main unsolicited deliveries: 2 (decision=1, final=1 verified, worker=0, coordinator-idle=0, stalled=0, failed=0, other=0)
+diagnostics: dropped=0, dispatch.ok=2, verify.ok=2
+```
+
+`decision-b.txt` contained exactly `choice=beta`. The run added no `Failed to drain Session`
+line to the real log.
 
 `canonical` and `worktree` assumed the main session could call `orca_dispatch` directly.
 They now exit with an explanatory error before spending anything; use `mission` for the
@@ -473,5 +574,5 @@ src/orca/status.ts       read-only orca_status Code Mode tool
 src/orca/track.ts        subagent report correlation
 src/orca/summary.ts      bounded per-root instructions.entry context
 skill/SKILL.md           the doctrine
-scripts/host-smoke.ts    real-host doctor/mission smoke harness
+scripts/host-smoke.ts    real-host doctor/mission/decision smoke harness
 ```

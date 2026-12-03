@@ -20,6 +20,7 @@
 import { randomUUID } from "node:crypto"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
+import { buildFinalUsage } from "./final-usage.ts"
 import type { LedgerStore, StorageLike } from "./types.ts"
 import { currentTreeFingerprint } from "./verify.ts"
 
@@ -42,6 +43,7 @@ const MAX_EVIDENCE = 8
 const MAX_EVIDENCE_ITEM = 300
 const MAX_OPEN_DECISIONS_IN_REF = 5
 const MAX_OPTIONS_IN_REF = 5
+const COORDINATOR_AGENT_ID = "orca-coordinator"
 
 export type MissionState = "running" | "needs-decision" | "done" | "failed" | "stalled"
 
@@ -1529,7 +1531,11 @@ function decisionMessage(mission: MissionRecord, decision: MissionDecision): str
   )
 }
 
-function finalMessage(mission: MissionRecord, final: MissionFinal): string {
+function finalMessage(
+  mission: MissionRecord,
+  final: MissionFinal,
+  usageLine?: string,
+): string {
   const evidence =
     final.evidence !== undefined && final.evidence.length > 0
       ? `\nEvidence:\n${final.evidence
@@ -1538,12 +1544,14 @@ function finalMessage(mission: MissionRecord, final: MissionFinal): string {
           .join("\n")}`
       : ""
   // The action line sits before the evidence so the outer clip can only ever
-  // cut evidence, never the instruction the main session must read.
+  // cut evidence, never the instruction the main session must read. The usage
+  // line is plugin-computed and also sits before the action for the same reason.
   return clip(
     [
       `[orca] Mission ${mission.id} finished: ${final.outcome}`,
       `Goal: ${clip(mission.goal, MAX_GOAL)}`,
       `Summary: ${clip(final.summary, MAX_SUMMARY)}`,
+      ...(usageLine !== undefined && usageLine.trim() !== "" ? [usageLine] : []),
       "Action: Report the outcome and summary to the human.",
       ...(evidence.length > 0 ? [evidence] : []),
     ].join("\n"),
@@ -1692,6 +1700,7 @@ async function sendFinal(
   store: MissionStore,
   missionIDValue: string,
   signal?: AbortSignal,
+  ledger?: Pick<LedgerStore, "list">,
 ): Promise<boolean> {
   if (signal?.aborted) return false
   const claim = await store.claimFinalDelivery(missionIDValue)
@@ -1706,10 +1715,24 @@ async function sendFinal(
       await store.releaseFinalDelivery(missionIDValue)
       return false
     }
+    // Usage is optional evidence: a ledger, catalog or coordinator read failure
+    // yields the final without it (or with an explicit `unknown`) and never
+    // changes the claim/release semantics around the send.
+    let usageLine: string | undefined
+    try {
+      usageLine = await buildFinalUsage({
+        ctx,
+        ...(ledger !== undefined ? { ledger } : {}),
+        coordinatorSessionID: latest.coordinatorSessionID,
+        ...(signal !== undefined ? { signal } : {}),
+      })
+    } catch {
+      usageLine = undefined
+    }
     await deliver(
       ctx,
       latest.mainSessionID,
-      finalMessage(latest, latest.final),
+      finalMessage(latest, latest.final, usageLine),
       signal,
     )
     await store.markFinalDelivered(missionIDValue)
@@ -1785,6 +1808,43 @@ function isSessionGone(error: unknown): boolean {
   if (code === 404 || code === "404") return true
   if (typeof code === "string" && code.toLowerCase() === "not_found") return true
   return false
+}
+
+function isCoordinatorAgentNotFound(error: unknown): boolean {
+  if (!isRecord(error)) return false
+  const tag = String(error._tag ?? error.name ?? "").toLowerCase()
+  const agentNotFound =
+    tag === "agentnotfounderror" ||
+    tag === "session.agentnotfounderror" ||
+    tag.endsWith(".agentnotfounderror")
+  if (!agentNotFound) return false
+  if (typeof error.agentID === "string") return error.agentID === COORDINATOR_AGENT_ID
+  // Older serialized forms carry only the message. Match the coordinator id
+  // inside it rather than treating any agent-not-found as our own.
+  return typeof error.message === "string" && error.message.includes(COORDINATOR_AGENT_ID)
+}
+
+/**
+ * True only when this process still registers the coordinator. A second
+ * OpenCode process sharing the database but not this plugin can fail the live
+ * coordinator session with `AgentNotFoundError`; that says nothing about the
+ * mission. A failed or malformed agent listing is not evidence of foreignness.
+ */
+async function isForeignCoordinatorAgentNotFound(
+  ctx: OrcaContext,
+  error: unknown,
+): Promise<boolean> {
+  if (!isCoordinatorAgentNotFound(error)) return false
+  try {
+    const result = await ctx.agent.list()
+    const agents = (result as { data?: unknown } | undefined)?.data
+    if (!Array.isArray(agents)) return false
+    return agents.some(
+      (agent) => isRecord(agent) && agent.id === COORDINATOR_AGENT_ID,
+    )
+  } catch {
+    return false
+  }
 }
 
 function timestamp(value: unknown): number | undefined {
@@ -1966,7 +2026,7 @@ async function reconcileMissions(
       }
       if (!signal.aborted && mission.final !== undefined && mission.final.delivery !== "delivered") {
         try {
-          if (await sendFinal(ctx, store, mission.id, signal)) delivered += 1
+          if (await sendFinal(ctx, store, mission.id, signal, ledger)) delivered += 1
         } catch (error) {
           if (!signal.aborted) console.warn("[orca] failed to deliver a final", error)
         }
@@ -2380,7 +2440,7 @@ export async function registerMissions(
               const delivered =
                 existing.final.delivery === "delivered"
                   ? false
-                  : await sendFinal(ctx, store, missionIDValue)
+                  : await sendFinal(ctx, store, missionIDValue, undefined, ledger)
               return {
                 output: {
                   missionID: missionIDValue,
@@ -2434,7 +2494,7 @@ export async function registerMissions(
               ...(evidence.length > 0 ? { evidence } : {}),
             })
             if (!escalated) throw new Error("Mission not found.")
-            const delivered = await sendFinal(ctx, store, missionIDValue)
+            const delivered = await sendFinal(ctx, store, missionIDValue, undefined, ledger)
             emitDiagnostic(ctx, {
               event: "mission.escalate",
               durationMs: Date.now() - startedAt,
@@ -2705,6 +2765,22 @@ export async function registerMissions(
           }
           const missionRef = await store.findByCoordinator(sessionID)
           if (!missionRef) continue
+          if (
+            type === "session.execution.failed" &&
+            (await isForeignCoordinatorAgentNotFound(ctx, data?.error))
+          ) {
+            // Another OpenCode process sharing this database may not load Orca,
+            // so it cannot resolve our coordinator agent. The session is still
+            // ours and healthy here; this failure is foreign, not a mission
+            // failure. Record it without waking main.
+            emitDiagnostic(ctx, {
+              event: "mission.reconcile.error",
+              outcome: "skipped",
+              errorKind: "unavailable",
+              errorCode: "foreign_agent_not_found",
+            })
+            continue
+          }
           const reason =
             type === "session.execution.failed"
               ? typeof data?.error?.message === "string"

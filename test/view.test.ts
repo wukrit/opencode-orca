@@ -101,6 +101,34 @@ describe("toView model and usage", () => {
     delete run.orders[0]!.tokens
     expect("tokens" in toView(run, "old").orders[0]!).toBe(false)
   })
+
+  test("exposes a five-part breakdown and host cost without zero-filling unknowns", () => {
+    const run = verifiedRun("old")
+    const target = run.orders[0]!
+    target.usage = {
+      input: 1,
+      output: 2,
+      reasoning: 3,
+      cacheRead: 4,
+      cacheWrite: 5,
+    }
+    target.cost = 0
+
+    expect(toView(run, "old").orders[0]!.usage).toEqual(target.usage)
+    expect(toView(run, "old").orders[0]!.cost).toBe(0)
+
+    target.usage = {
+      input: 1,
+      output: 2,
+      reasoning: 3,
+      cacheRead: Number.NaN,
+      cacheWrite: 5,
+    }
+    target.cost = -1
+    const unknown = toView(run, "old").orders[0]!
+    expect("usage" in unknown).toBe(false)
+    expect("cost" in unknown).toBe(false)
+  })
 })
 
 describe("toView optional fields", () => {
@@ -176,6 +204,8 @@ describe("toView optional fields", () => {
     for (const order of [queued!, running!, returned!]) {
       expect("verdict" in order).toBe(false)
       expect("stale" in order).toBe(false)
+      expect("usage" in order).toBe(false)
+      expect("cost" in order).toBe(false)
     }
     expect("childSessionID" in queued!).toBe(false)
     expect("note" in queued!).toBe(false)

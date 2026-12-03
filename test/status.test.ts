@@ -11,6 +11,7 @@ import {
   STATUS_MAX_ORDERS_PER_RUN,
   STATUS_MAX_QUESTION_CHARS,
   STATUS_MISSION_LIMIT,
+  buildStatusOutput,
   registerStatus,
   validateStatusInput,
 } from "../src/orca/status.ts"
@@ -1482,9 +1483,274 @@ describe("orca_status representative before/after comparison", () => {
       beforeCalls: { gets: 7, writes: 1, total: 8 },
       afterCalls: { gets: 7, writes: 0, total: 7 },
       beforeBytes: 1_551,
-      afterBytes: 2_926,
+      afterBytes: 3_896,
     })
     expect(JSON.stringify(after)).not.toContain("SECRET")
+  })
+})
+
+describe("orca_status usage breakdown and cost", () => {
+  const model = "opencode-go/deepseek-v4.1-flash"
+  const rates = new Map([
+    [model, { input: 0.2, output: 1, cacheRead: 0.02, cacheWrite: 0.1 }],
+  ])
+  const usage = (input: number, output = 0, reasoning = 0) => ({
+    input,
+    output,
+    reasoning,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+
+  function runWithOrders(): Run {
+    return makeRun("ses_root", "run_usage", [
+      makeOrder("W_host", {
+        cost: 0.42,
+        usage: usage(1_000_000),
+        tokens: 1_000_000,
+        sessionModel: model,
+      }),
+      // The subscription provider reports cost 0 after spending tokens.
+      makeOrder("W_est", {
+        cost: 0,
+        usage: usage(1_000_000, 500_000),
+        tokens: 1_500_000,
+        sessionModel: model,
+      }),
+      makeOrder("W_zero", {
+        cost: 0,
+        usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        tokens: 0,
+        sessionModel: model,
+      }),
+      makeOrder("W_unknown", { stage: "running" }),
+      makeOrder("W_legacy", { tokens: 42 }),
+    ])
+  }
+
+  test("keeps host cost, estimates a zero, and leaves unknown as null", () => {
+    const run = runWithOrders()
+    const result = buildStatusOutput(
+      "ses_root",
+      { runs: [run], indexedRuns: 1, truncated: false, unreadable: 0 },
+      false,
+      rates,
+    )
+    const orders = new Map(result.runs[0]!.orders.map((order) => [order.id, order] as const))
+
+    expect(orders.get("W_host")).toMatchObject({
+      usage: { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+      cost: 0.42,
+      costSource: "host",
+      tokens: 1_000_000,
+    })
+    expect(orders.get("W_est")).toMatchObject({
+      usage: { input: 1_000_000, output: 500_000, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+      costSource: "estimated",
+    })
+    // 1M input at $0.20/M plus 0.5M output at $1.00/M.
+    expect(orders.get("W_est")!.cost).toBeCloseTo(0.7, 10)
+    // A real zero stays known, not unknown.
+    expect(orders.get("W_zero")).toMatchObject({
+      usage: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+      cost: 0,
+      costSource: "host",
+      tokens: 0,
+    })
+    expect(orders.get("W_unknown")).toMatchObject({
+      usage: null,
+      cost: null,
+      costSource: null,
+      tokens: null,
+    })
+    // Legacy total-only records still report the total but have no breakdown.
+    expect(orders.get("W_legacy")).toMatchObject({
+      usage: null,
+      cost: null,
+      costSource: null,
+      tokens: 42,
+    })
+
+    const totals = {
+      usage: {
+        known: 3,
+        unknown: 2,
+        input: 2_000_000,
+        output: 500_000,
+        reasoning: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      },
+      cost: { known: 3, unknown: 2, total: 1.12, estimated: 1 },
+    }
+    expect(result.runs[0]!.usage).toEqual(totals.usage)
+    expect(result.runs[0]!.cost).toMatchObject({ known: 3, unknown: 2, estimated: 1 })
+    expect(result.runs[0]!.cost.total).toBeCloseTo(1.12, 10)
+    expect(result.summary.usage).toEqual(totals.usage)
+    expect(result.summary.cost).toMatchObject({ known: 3, unknown: 2, estimated: 1 })
+    expect(result.summary.cost.total).toBeCloseTo(1.12, 10)
+    // Compatibility: the total-only aggregate is unchanged.
+    expect(result.summary.tokens).toEqual({ known: 4, unknown: 1, total: 2_500_042 })
+  })
+
+  test("merges per-mission and legacy totals with known/unknown counts", async () => {
+    const storage = new MemoryStorage()
+    const missions = new FakeMissions()
+    missions.entries = [
+      mission("mission_a", "ses_coord_a", { updatedAt: 30 }),
+      mission("mission_b", "ses_coord_b", { updatedAt: 20 }),
+    ]
+    seed(storage, "ses_root", [
+      makeRun("ses_root", "run_legacy", [
+        makeOrder("L1", {
+          cost: 0,
+          usage: usage(1_000_000),
+          sessionModel: model,
+        }),
+      ]),
+    ])
+    seed(storage, "ses_coord_a", [
+      makeRun("ses_coord_a", "run_a", [
+        makeOrder("A1", {
+          cost: 0.5,
+          usage: usage(10, 5),
+          tokens: 15,
+          sessionModel: model,
+        }),
+      ]),
+    ])
+    seed(storage, "ses_coord_b", [
+      makeRun("ses_coord_b", "run_b", [makeOrder("B1")]),
+    ])
+
+    const { harness, tool } = await setup(storage, missions)
+    let listCalls = 0
+    ;(harness.ctx as any).model = {
+      list: async () => {
+        listCalls += 1
+        return {
+          data: [
+            {
+              providerID: "opencode-go",
+              id: "deepseek-v4.1-flash",
+              cost: [
+                {
+                  input: 0.2,
+                  output: 1,
+                  cache: { read: 0.02, write: 0.1 },
+                },
+              ],
+            },
+          ],
+        }
+      },
+    }
+
+    const result = await output(tool, harness)
+    expect(listCalls).toBe(1)
+
+    expect(result.missions[0].cost).toEqual({
+      known: 1,
+      unknown: 0,
+      total: 0.5,
+      estimated: 0,
+    })
+    expect(result.missions[0].usage).toMatchObject({
+      known: 1,
+      unknown: 0,
+      input: 10,
+      output: 5,
+    })
+    expect(result.missions[1].cost).toEqual({
+      known: 0,
+      unknown: 1,
+      total: 0,
+      estimated: 0,
+    })
+    expect(result.missions[1].usage).toMatchObject({ known: 0, unknown: 1 })
+
+    expect(result.summary.usage).toEqual({
+      known: 2,
+      unknown: 1,
+      input: 1_000_010,
+      output: 5,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    })
+    expect(result.summary.cost).toMatchObject({
+      known: 2,
+      unknown: 1,
+      estimated: 1,
+    })
+    expect(result.summary.cost.total).toBeCloseTo(0.7, 10)
+  })
+})
+
+describe("orca_status output schema", () => {
+  function assertSchema(schema: any, value: any, path = "$"): void {
+    if (value === undefined) throw new Error(`${path} must not be undefined`)
+    const types: string[] = Array.isArray(schema.type) ? schema.type : [schema.type]
+    const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value
+    if (!types.includes(actual)) {
+      throw new Error(`${path} must be ${types.join(" or ")}, got ${actual}`)
+    }
+    if (schema.enum && !schema.enum.includes(value)) {
+      throw new Error(`${path} is not one of ${schema.enum.join(", ")}`)
+    }
+    if (value === null) return
+    if (actual === "object") {
+      const record = value as Record<string, unknown>
+      for (const key of schema.required ?? []) {
+        if (!Object.prototype.hasOwnProperty.call(record, key)) {
+          throw new Error(`${path}.${key} is required`)
+        }
+      }
+      const properties = schema.properties ?? {}
+      for (const key of Object.keys(record)) {
+        if (!(key in properties)) {
+          if (schema.additionalProperties === false) {
+            throw new Error(`${path}.${key} is an unexpected field`)
+          }
+          continue
+        }
+        assertSchema(properties[key], record[key], `${path}.${key}`)
+      }
+      return
+    }
+    if (actual === "array") {
+      value.forEach((entry: unknown, index: number) =>
+        assertSchema(schema.items, entry, `${path}[${index}]`),
+      )
+    }
+  }
+
+  test("accepts an output with breakdown, cost and null unknowns", async () => {
+    const { harness, tool } = await setup()
+    const run = makeRun("ses_root", "run_schema", [
+      makeOrder("W1", {
+        cost: 0.42,
+        usage: { input: 1, output: 2, reasoning: 3, cacheRead: 4, cacheWrite: 5 },
+        tokens: 15,
+        sessionModel: "provider/model",
+      }),
+      makeOrder("W2"),
+    ])
+    seed(harness.storage, "ses_root", [run], { activeID: run.id })
+
+    const result = await output(tool, harness)
+    expect(() => assertSchema(tool.output, result)).not.toThrow()
+    const unknown = result.runs[0].orders.find((order: any) => order.id === "W2")
+    expect(unknown).toMatchObject({ usage: null, cost: null, costSource: null })
+    expect(() => assertSchema(tool.output, { ...result, unexpected: true })).toThrow(
+      "unexpected field",
+    )
+  })
+
+  test("keeps the per-turn description short and mentions cost", async () => {
+    const { tool } = await setup()
+    expect(tool.description.length).toBeLessThanOrEqual(430)
+    expect(tool.description).toContain("cost")
   })
 })
 

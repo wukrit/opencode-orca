@@ -17,9 +17,11 @@
 import type { MissionLookup, MissionRef } from "./authority.ts"
 import { resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
-import type { Decision, Order, Run, Stage } from "./types.ts"
+import type { Decision, Order, Run, Stage, TokenBreakdown } from "./types.ts"
 import { STATUS_RUN_LIMIT } from "./ledger.ts"
 import type { StatusLedgerStore } from "./ledger.ts"
+import type { ModelRates } from "./pricing.ts"
+import { loadRates, resolveCost } from "./pricing.ts"
 
 export const STATUS_TOOL_NAME = "status"
 export const STATUS_TOOL_NAMESPACE = "orca"
@@ -39,9 +41,10 @@ export const STATUS_MISSION_LIMIT = 20
 
 const STATUS_DESCRIPTION = [
   "Read compact, strictly read-only state for existing Orca runs: goals, stages, child",
-  "sessions, model and token evidence, and what needs attention or verification. Call",
-  "`orca_status` as `tools.orca.status({})`. `needsYou = ordersNeedingYou + standaloneDecisions`;",
-  "do not add `openDecisions`. Never dispatches, resumes or verifies. No raw prompts or check output.",
+  "sessions, model, token-breakdown and cost evidence, and what needs attention or",
+  "verification. Call `orca_status` as `tools.orca.status({})`. `needsYou =",
+  "ordersNeedingYou + standaloneDecisions`; do not add `openDecisions`. Never dispatches,",
+  "resumes or verifies. No raw prompts or check output.",
 ].join(" ")
 
 /**
@@ -61,6 +64,35 @@ export type StatusStage =
   | "failed"
   | "needs-input"
 
+/** The host's five-part token breakdown; every field is a real count. */
+export interface StatusUsage {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+/** Sums over orders with a known breakdown; unknown orders are never zero-filled. */
+export interface StatusUsageTotals extends StatusUsage {
+  /** Orders with a reported breakdown. */
+  known: number
+  /** Orders whose breakdown is unavailable. */
+  unknown: number
+}
+
+/** Cost totals; a partial total is always accompanied by its unknown count. */
+export interface StatusCost {
+  /** Orders with a resolved cost (host-reported or estimated). */
+  known: number
+  /** Orders whose cost could not be resolved. */
+  unknown: number
+  /** Sum over known orders, never zero-filled. */
+  total: number
+  /** Known orders whose cost is a local estimate, not a host figure. */
+  estimated: number
+}
+
 export interface StatusOrderView {
   id: string
   goal: string
@@ -70,6 +102,12 @@ export interface StatusOrderView {
   model: string | null
   /** Total child-session tokens; `null` means unknown, `0` is a real zero. */
   tokens: number | null
+  /** Five-part breakdown; `null` means unknown (for example a legacy total-only record). */
+  usage: StatusUsage | null
+  /** Resolved USD cost; `null` means unknown, `0` is a real zero. */
+  cost: number | null
+  /** Why `cost` was produced; `null` only when `cost` is null. */
+  costSource: "host" | "estimated" | null
   /** An intervention, including a decision request; never routine verification. */
   need: StatusNeed | null
   /**
@@ -109,6 +147,10 @@ export interface StatusRunView {
   openDecisions: StatusDecisionView[]
   decisionsTotal: number
   decisionsTruncated: boolean
+  /** Breakdown totals over every read order in this run. */
+  usage: StatusUsageTotals
+  /** Cost totals over every read order in this run. */
+  cost: StatusCost
   orders: StatusOrderView[]
 }
 
@@ -144,6 +186,10 @@ export interface StatusMissionView {
   runs: StatusRunView[]
   runsIndexed: number
   runsTruncated: boolean
+  /** Breakdown totals over the mission's read orders. */
+  usage: StatusUsageTotals
+  /** Cost totals over the mission's read orders. */
+  cost: StatusCost
   partial: boolean
 }
 
@@ -177,6 +223,10 @@ export interface StatusSummary {
   textTruncated: boolean
   partial: boolean
   tokens: StatusTokens
+  /** Breakdown totals; `unknown` counts orders without a breakdown. */
+  usage: StatusUsageTotals
+  /** Cost totals; `estimated` counts known orders priced from catalog rates. */
+  cost: StatusCost
 }
 
 export interface StatusBounds {
@@ -234,6 +284,95 @@ function clip(value: unknown, max: number, flags: TextFlags): string {
 
 function reportedTokens(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+/** Validate a complete breakdown; any missing or malformed field means unknown. */
+function reportedUsage(value: unknown): StatusUsage | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null
+  const raw = value as Partial<TokenBreakdown>
+  const parts = [raw.input, raw.output, raw.reasoning, raw.cacheRead, raw.cacheWrite]
+  if (!parts.every((part) => reportedTokens(part) !== null)) return null
+  return {
+    input: raw.input as number,
+    output: raw.output as number,
+    reasoning: raw.reasoning as number,
+    cacheRead: raw.cacheRead as number,
+    cacheWrite: raw.cacheWrite as number,
+  }
+}
+
+export function emptyUsageTotals(): StatusUsageTotals {
+  return {
+    known: 0,
+    unknown: 0,
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  }
+}
+
+export function emptyCostTotals(): StatusCost {
+  return { known: 0, unknown: 0, total: 0, estimated: 0 }
+}
+
+/** Add one totals object into another in place (summary merging). */
+function addUsageTotals(target: StatusUsageTotals, source: StatusUsageTotals): void {
+  target.known += source.known
+  target.unknown += source.unknown
+  target.input += source.input
+  target.output += source.output
+  target.reasoning += source.reasoning
+  target.cacheRead += source.cacheRead
+  target.cacheWrite += source.cacheWrite
+}
+
+function addCostTotals(target: StatusCost, source: StatusCost): void {
+  target.known += source.known
+  target.unknown += source.unknown
+  target.total += source.total
+  target.estimated += source.estimated
+}
+
+/** Add one order's breakdown and resolved cost to running totals. */
+function addOrderTotals(
+  usage: StatusUsageTotals,
+  cost: StatusCost,
+  order: Order,
+  rates: ReadonlyMap<string, ModelRates>,
+): void {
+  const breakdown = reportedUsage(order.usage)
+  if (breakdown === null) {
+    usage.unknown += 1
+  } else {
+    usage.known += 1
+    usage.input += breakdown.input
+    usage.output += breakdown.output
+    usage.reasoning += breakdown.reasoning
+    usage.cacheRead += breakdown.cacheRead
+    usage.cacheWrite += breakdown.cacheWrite
+  }
+
+  const resolved = resolveCost(order, rates)
+  if (resolved.cost === null) {
+    cost.unknown += 1
+  } else {
+    cost.known += 1
+    cost.total += resolved.cost
+    if (resolved.source === "estimated") cost.estimated += 1
+  }
+}
+
+/** Aggregate breakdown and cost totals over a set of orders. */
+function aggregateTotals(
+  orders: readonly Order[],
+  rates: ReadonlyMap<string, ModelRates>,
+): { usage: StatusUsageTotals; cost: StatusCost } {
+  const usage = emptyUsageTotals()
+  const cost = emptyCostTotals()
+  for (const order of orders) addOrderTotals(usage, cost, order, rates)
+  return { usage, cost }
 }
 
 function reportedModel(value: unknown, flags: TextFlags): string | null {
@@ -371,7 +510,12 @@ function decisionViews(run: Run, flags: TextFlags): {
   }
 }
 
-function orderView(order: Order, flags: TextFlags): StatusOrderView {
+function orderView(
+  order: Order,
+  flags: TextFlags,
+  rates: ReadonlyMap<string, ModelRates>,
+): StatusOrderView {
+  const resolved = resolveCost(order, rates)
   return {
     id: order.id,
     goal: clip(order.goal, STATUS_MAX_GOAL_CHARS, flags),
@@ -383,6 +527,9 @@ function orderView(order: Order, flags: TextFlags): StatusOrderView {
         : null,
     model: reportedModel(order.sessionModel, flags),
     tokens: reportedTokens(order.tokens),
+    usage: reportedUsage(order.usage),
+    cost: resolved.cost,
+    costSource: resolved.source,
     need: orderNeed(order),
     verification: orderVerification(order),
   }
@@ -403,11 +550,13 @@ function runView(
   activeID: string | undefined,
   flags: TextFlags,
   legacy: boolean,
+  rates: ReadonlyMap<string, ModelRates>,
 ): StatusRunView {
   const decisions = decisionViews(run, flags)
   const shown = selectOrders(run)
   const ordersNeedingYou = run.orders.filter((order) => orderNeed(order) !== null).length
   const verification = run.orders.map(orderVerification)
+  const totals = aggregateTotals(run.orders, rates)
   return {
     id: run.id,
     legacy,
@@ -424,7 +573,9 @@ function runView(
     openDecisions: decisions.views,
     decisionsTotal: decisions.total,
     decisionsTruncated: decisions.truncated,
-    orders: shown.map((order) => orderView(order, flags)),
+    usage: totals.usage,
+    cost: totals.cost,
+    orders: shown.map((order) => orderView(order, flags, rates)),
   }
 }
 
@@ -442,11 +593,12 @@ export function buildStatusOutput(
     activeID?: string
   },
   legacy = false,
+  rates: ReadonlyMap<string, ModelRates> = new Map(),
 ): StatusOutput {
   const flags: TextFlags = { truncated: false }
   const byRunID = new Map(snapshot.runs.map((run) => [run.id, run] as const))
   const runs = snapshot.runs
-    .map((run) => runView(run, snapshot.activeID, flags, legacy))
+    .map((run) => runView(run, snapshot.activeID, flags, legacy, rates))
     .sort((left, right) => {
       // The view is already filtered to this root by the ledger read; urgency
       // here is presentation only. Open decisions lead, then interventions,
@@ -477,6 +629,8 @@ export function buildStatusOutput(
   let tokensKnown = 0
   let tokensUnknown = 0
   let tokensTotal = 0
+  const usage = emptyUsageTotals()
+  const cost = emptyCostTotals()
 
   for (const run of snapshot.runs) {
     ordersTotal += run.orders.length
@@ -495,6 +649,7 @@ export function buildStatusOutput(
         tokensKnown += 1
         tokensTotal += tokens
       }
+      addOrderTotals(usage, cost, order, rates)
     }
     const decisions = decisionViews(run, flags)
     openDecisions += decisions.total
@@ -547,6 +702,8 @@ export function buildStatusOutput(
         unknown: tokensUnknown,
         total: tokensTotal,
       },
+      usage,
+      cost,
     },
     bounds: {
       maxRuns: STATUS_RUN_LIMIT,
@@ -640,6 +797,7 @@ async function buildMainStatusOutput(
   mainSessionID: string,
   missions: readonly MissionRef[],
   limit = STATUS_MISSION_LIMIT,
+  rates: ReadonlyMap<string, ModelRates> = new Map(),
 ): Promise<StatusOutput> {
   const bounded = Math.max(
     1,
@@ -696,6 +854,7 @@ async function buildMainStatusOutput(
     mainSessionID,
     snapshots.get("") ?? emptyStatusSnapshot(false),
     true,
+    rates,
   )
 
   const views: StatusMissionView[] = []
@@ -720,11 +879,15 @@ async function buildMainStatusOutput(
   let tokensKnown = base.summary.tokens.known
   let tokensUnknown = base.summary.tokens.unknown
   let tokensTotal = base.summary.tokens.total
+  const usage = { ...emptyUsageTotals(), ...base.summary.usage }
+  const cost = { ...emptyCostTotals(), ...base.summary.cost }
 
   for (const mission of selected) {
     const output = buildStatusOutput(
       mission.coordinatorSessionID,
       snapshots.get(mission.id) ?? emptyStatusSnapshot(true),
+      false,
+      rates,
     )
     const flags: TextFlags = { truncated: false }
     const decisions = missionDecisionViews(mission, flags)
@@ -745,6 +908,8 @@ async function buildMainStatusOutput(
       runs: output.runs,
       runsIndexed: output.summary.runsIndexed,
       runsTruncated: output.summary.runsTruncated,
+      usage: output.summary.usage,
+      cost: output.summary.cost,
       partial: missionPartial,
     })
 
@@ -769,6 +934,8 @@ async function buildMainStatusOutput(
     tokensKnown += output.summary.tokens.known
     tokensUnknown += output.summary.tokens.unknown
     tokensTotal += output.summary.tokens.total
+    addUsageTotals(usage, output.summary.usage)
+    addCostTotals(cost, output.summary.cost)
 
     // Mission decisions are separate human attention units, not represented by
     // a run order. Count each once and keep the summary invariant intact.
@@ -821,12 +988,51 @@ async function buildMainStatusOutput(
         unknown: tokensUnknown,
         total: tokensTotal,
       },
+      usage,
+      cost,
     },
   }
 }
 
 const nullableString = { type: ["string", "null"] } as const
 const nullableNumber = { type: ["number", "null"] } as const
+const nullableUsage = {
+  type: ["object", "null"],
+  properties: {
+    input: { type: "number" },
+    output: { type: "number" },
+    reasoning: { type: "number" },
+    cacheRead: { type: "number" },
+    cacheWrite: { type: "number" },
+  },
+  required: ["input", "output", "reasoning", "cacheRead", "cacheWrite"],
+  additionalProperties: false,
+} as const
+const usageTotalsSchema = {
+  type: "object",
+  properties: {
+    known: { type: "number" },
+    unknown: { type: "number" },
+    input: { type: "number" },
+    output: { type: "number" },
+    reasoning: { type: "number" },
+    cacheRead: { type: "number" },
+    cacheWrite: { type: "number" },
+  },
+  required: ["known", "unknown", "input", "output", "reasoning", "cacheRead", "cacheWrite"],
+  additionalProperties: false,
+} as const
+const costTotalsSchema = {
+  type: "object",
+  properties: {
+    known: { type: "number" },
+    unknown: { type: "number" },
+    total: { type: "number" },
+    estimated: { type: "number" },
+  },
+  required: ["known", "unknown", "total", "estimated"],
+  additionalProperties: false,
+} as const
 
 const statusInputSchema = {
   type: "object",
@@ -847,6 +1053,12 @@ const statusOrderSchema = {
     childSessionID: nullableString,
     model: nullableString,
     tokens: nullableNumber,
+    usage: nullableUsage,
+    cost: nullableNumber,
+    costSource: {
+      type: ["string", "null"],
+      enum: ["host", "estimated", null],
+    },
     need: {
       type: ["string", "null"],
       enum: ["input", "decision", "review", "agent", "info", "failure", null],
@@ -864,6 +1076,9 @@ const statusOrderSchema = {
     "childSessionID",
     "model",
     "tokens",
+    "usage",
+    "cost",
+    "costSource",
     "need",
     "verification",
   ],
@@ -902,6 +1117,8 @@ const statusRunSchema = {
     openDecisions: { type: "array", items: statusDecisionSchema },
     decisionsTotal: { type: "number" },
     decisionsTruncated: { type: "boolean" },
+    usage: usageTotalsSchema,
+    cost: costTotalsSchema,
     orders: { type: "array", items: statusOrderSchema },
   },
   required: [
@@ -920,6 +1137,8 @@ const statusRunSchema = {
     "openDecisions",
     "decisionsTotal",
     "decisionsTruncated",
+    "usage",
+    "cost",
     "orders",
   ],
   additionalProperties: false,
@@ -962,6 +1181,8 @@ const statusMissionSchema = {
     runs: { type: "array", items: statusRunSchema },
     runsIndexed: { type: "number" },
     runsTruncated: { type: "boolean" },
+    usage: usageTotalsSchema,
+    cost: costTotalsSchema,
     partial: { type: "boolean" },
   },
   required: [
@@ -977,6 +1198,8 @@ const statusMissionSchema = {
     "runs",
     "runsIndexed",
     "runsTruncated",
+    "usage",
+    "cost",
     "partial",
   ],
   additionalProperties: false,
@@ -1023,6 +1246,8 @@ const statusOutputSchema = {
           required: ["known", "unknown", "total"],
           additionalProperties: false,
         },
+        usage: usageTotalsSchema,
+        cost: costTotalsSchema,
       },
       required: [
         "runsShown",
@@ -1048,6 +1273,8 @@ const statusOutputSchema = {
         "textTruncated",
         "partial",
         "tokens",
+        "usage",
+        "cost",
       ],
       additionalProperties: false,
     },
@@ -1115,10 +1342,12 @@ export async function registerStatus(
           context.agent === undefined ? undefined : String(context.agent),
           context.sessionID,
         )
+        // At most one cached, deadline-bound catalog read per status call.
+        const rates = await loadRates(ctx)
 
         if (authority.role === "coordinator") {
           const snapshot = await store.listForStatus(context.sessionID, STATUS_RUN_LIMIT)
-          return { output: buildStatusOutput(context.sessionID, snapshot) }
+          return { output: buildStatusOutput(context.sessionID, snapshot, false, rates) }
         }
 
         if (authority.role === "main") {
@@ -1130,7 +1359,7 @@ export async function registerStatus(
             throw new Error("orca_status is only available to the Orca agent.")
           }
           return {
-            output: await buildMainStatusOutput(store, context.sessionID, authority.missions),
+            output: await buildMainStatusOutput(store, context.sessionID, authority.missions, undefined, rates),
           }
         }
 

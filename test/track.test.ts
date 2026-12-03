@@ -290,10 +290,11 @@ function inboxSynthetic(childID: string, text: string, state = "completed"): any
 function usageEvent(
   childID: string,
   tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } },
+  cost: unknown = 0,
 ): any {
   return {
     type: "session.usage.updated",
-    data: { sessionID: childID, cost: 0, tokens },
+    data: { sessionID: childID, cost, tokens },
   }
 }
 
@@ -1267,6 +1268,88 @@ describe("trackSessions usage", () => {
       }))
       await sleep(5)
       expect(targetOrder.tokens).toBe(500)
+    } finally {
+      stop()
+    }
+  })
+
+  test("stores the five-part breakdown and host cost, with every part and the cost forward-only", async () => {
+    const targetOrder = order("W1", "ses_child_1")
+    const target = run([targetOrder])
+    const store = new FakeStore([target])
+    const feed = makeFeed()
+    const stop = await trackSessions(trackerContext(feed), store as unknown as LedgerStore)
+
+    try {
+      feed.push(
+        usageEvent(
+          "ses_child_1",
+          { input: 10, output: 20, reasoning: 30, cache: { read: 40, write: 50 } },
+          0.25,
+        ),
+      )
+      await waitFor(() => targetOrder.usage?.input === 10, "initial breakdown")
+      expect(targetOrder.usage).toEqual({
+        input: 10,
+        output: 20,
+        reasoning: 30,
+        cacheRead: 40,
+        cacheWrite: 50,
+      })
+      expect(targetOrder.tokens).toBe(150)
+      expect(targetOrder.cost).toBe(0.25)
+
+      const updates = store.updateCalls
+      feed.push(
+        usageEvent(
+          "ses_child_1",
+          { input: 10, output: 20, reasoning: 30, cache: { read: 40, write: 50 } },
+          0.25,
+        ),
+      )
+      await sleep(5)
+      expect(store.updateCalls).toBe(updates)
+      expect(targetOrder.usage?.input).toBe(10)
+      expect(targetOrder.cost).toBe(0.25)
+
+      // One part is newer while the rest are stale: each part moves forward
+      // independently, and the lower cost does not rewind the stored one.
+      feed.push(
+        usageEvent(
+          "ses_child_1",
+          { input: 50, output: 1, reasoning: 1, cache: { read: 1, write: 1 } },
+          0.1,
+        ),
+      )
+      await waitFor(() => targetOrder.usage?.input === 50, "forward-only breakdown")
+      expect(targetOrder.usage).toEqual({
+        input: 50,
+        output: 20,
+        reasoning: 30,
+        cacheRead: 40,
+        cacheWrite: 50,
+      })
+      expect(targetOrder.tokens).toBe(190)
+      expect(targetOrder.cost).toBe(0.25)
+
+      // A malformed cost must not block a valid token update.
+      feed.push(
+        usageEvent(
+          "ses_child_1",
+          { input: 60, output: 20, reasoning: 30, cache: { read: 40, write: 50 } },
+          "unavailable",
+        ),
+      )
+      await waitFor(() => targetOrder.usage?.input === 60, "tokens despite bad cost")
+      expect(targetOrder.cost).toBe(0.25)
+
+      // A malformed token payload must not block a valid cost update.
+      feed.push({
+        type: "session.usage.updated",
+        data: { sessionID: "ses_child_1", cost: 0.75, tokens: { input: 1 } },
+      })
+      await waitFor(() => targetOrder.cost === 0.75, "cost despite bad tokens")
+      expect(targetOrder.usage?.input).toBe(60)
     } finally {
       stop()
     }

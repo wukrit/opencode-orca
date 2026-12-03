@@ -848,6 +848,90 @@ describe("StorageLedger", () => {
     expect(stillVerified?.orders[0]!.verify?.verdict).toBe("verified")
   })
 
+  test("a rebind clears usage and cost unless the patch sets them", async () => {
+    const ledger = new StorageLedger(new MemoryStorage())
+    const run = await ledger.create(
+      input("ses_root", [
+        order("W1", {
+          childSessionID: "ses_child_a",
+          tokens: 150,
+          usage: {
+            input: 10,
+            output: 20,
+            reasoning: 30,
+            cacheRead: 40,
+            cacheWrite: 50,
+          },
+          cost: 0.25,
+        }),
+      ]),
+    )
+
+    const rebound = await ledger.setOrder(run.id, "W1", { childSessionID: "ses_child_b" })
+    expect(rebound?.orders[0]!.tokens).toBeUndefined()
+    expect(rebound?.orders[0]!.usage).toBeUndefined()
+    expect(rebound?.orders[0]!.cost).toBeUndefined()
+
+    await ledger.setStage(run.id, "W1", "running", {
+      childSessionID: "ses_child_c",
+      usage: { input: 1, output: 2, reasoning: 3, cacheRead: 4, cacheWrite: 5 },
+      cost: 0,
+    })
+    const staged = await ledger.get(run.id)
+    expect(staged?.orders[0]!.childSessionID).toBe("ses_child_c")
+    expect(staged?.orders[0]!.usage).toEqual({
+      input: 1,
+      output: 2,
+      reasoning: 3,
+      cacheRead: 4,
+      cacheWrite: 5,
+    })
+    expect(staged?.orders[0]!.cost).toBe(0)
+  })
+
+  test("drops malformed persisted usage and cost but keeps the rest of the order", async () => {
+    const storage = new MemoryStorage()
+    const ledger = new StorageLedger(storage)
+    const run = await ledger.create(
+      input("ses_root", [
+        order("W1", {
+          childSessionID: "ses_child",
+          tokens: 150,
+          usage: { input: 1, output: 2, reasoning: 3, cacheRead: 4, cacheWrite: 5 },
+          cost: 0.25,
+        }),
+      ]),
+    )
+
+    const valid = await ledger.get(run.id)
+    expect(valid?.orders[0]!.usage).toEqual({
+      input: 1,
+      output: 2,
+      reasoning: 3,
+      cacheRead: 4,
+      cacheWrite: 5,
+    })
+    expect(valid?.orders[0]!.cost).toBe(0.25)
+
+    const raw = storage.values.get(`orca/run/${run.id}`) as Run
+    raw.orders[0]!.usage = {
+      input: 1,
+      output: 2,
+      reasoning: 3,
+      cacheRead: Number.NaN,
+      cacheWrite: 5,
+    }
+    raw.orders[0]!.cost = -1
+    await storage.set(`orca/run/${run.id}`, raw)
+
+    const loaded = await ledger.get(run.id)
+    expect(loaded?.orders[0]!.usage).toBeUndefined()
+    expect(loaded?.orders[0]!.cost).toBeUndefined()
+    // The rest of the record, including its total, stays valid.
+    expect(loaded?.orders[0]!.tokens).toBe(150)
+    expect(loaded?.orders[0]!.childSessionID).toBe("ses_child")
+  })
+
   test("adds and answers decisions", async () => {
     const ledger = new StorageLedger(new MemoryStorage())
     const run = await ledger.create(input("ses_root"))

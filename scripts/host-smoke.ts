@@ -16,6 +16,17 @@
  *              coordinator-idle deliveries and exactly one final delivery, main
  *              stayed idle while the coordinator worked, both files exist, the
  *              run verified, and diagnostics dropped no events.
+ *   decision   two provider prompts to the main `orca` session, a hard budget.
+ *              Prompt 1 delegates a mission whose coordinator dispatches one
+ *              builder, escalates one decision, and waits. The harness proves
+ *              the decision reached main exactly once, the first worker
+ *              completion reached the coordinator, main stayed isolated, and
+ *              the coordinator was neither nudged nor stalled while the
+ *              decision was open. Prompt 2 answers `beta`; the resumed
+ *              coordinator dispatches a second builder, verifies both runs and
+ *              escalates one verified final. The harness proves exactly one
+ *              answer, both exact files, two verified runs, two unsolicited
+ *              main deliveries (decision + final), and no dropped diagnostics.
  *   canonical  LEGACY-INCOMPATIBLE after the coordinator refactor: main can no
  *              longer call `orca_dispatch` directly. Exits with an explanatory
  *              error before spending anything; use `mission`.
@@ -23,18 +34,24 @@
  *              explanatory error before spending anything; use `mission`.
  *
  * Nothing here changes global OpenCode config. The scratch project points at the
- * absolute source worktree plugin, sets an isolated XDG_CONFIG_HOME, and keeps
- * its artifacts under `$ORCA_SMOKE_ROOT`, else `$TMPDIR/opencode`. The admin
- * password announced by the server
- * is used only for loopback requests and is redacted from the retained log.
+ * absolute source worktree plugin, sets all four XDG roots (config, data, state,
+ * cache) inside the scratch directory, and keeps its artifacts under
+ * `$ORCA_SMOKE_ROOT`, else `$TMPDIR/opencode`. A hard preflight rejects any
+ * environment that resolves into the user's real OpenCode data, the server must
+ * list zero pre-existing sessions, and provider credentials are imported into
+ * the scratch database only (never written to the real store). The admin
+ * password announced by the server is used only for loopback requests and is
+ * redacted from the retained log.
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { closeSync, openSync } from "node:fs"
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { closeSync, openSync, realpathSync } from "node:fs"
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
+import { Database } from "bun:sqlite"
 import { DIAGNOSTIC_EVENT_NAMES, DIAGNOSTIC_SUBSYSTEMS } from "../src/orca/diagnostics.ts"
 import { DOCTOR_CHECK_CODES, DOCTOR_CHECK_NAMES, isWithin } from "../src/orca/doctor.ts"
 
@@ -48,8 +65,13 @@ const CANONICAL_MODEL = { providerID: "opencode-go", id: "deepseek-v4.1-flash" }
 const PROVIDER_BUDGET = 2
 const COORDINATOR_AGENT = "orca-coordinator"
 const MISSION_PROVIDER_BUDGET = 1
+const DECISION_PROVIDER_BUDGET = 2
 const MISSION_COORDINATOR_TIMEOUT_MS = 180_000
 const MISSION_COMPLETE_TIMEOUT_MS = 600_000
+const DECISION_COORDINATOR_TIMEOUT_MS = 180_000
+const DECISION_OPEN_TIMEOUT_MS = 300_000
+const DECISION_MAIN_TURN_TIMEOUT_MS = 300_000
+const DECISION_COMPLETE_TIMEOUT_MS = 600_000
 const MISSION_ALPHA_FILE = "mission-alpha.txt"
 const MISSION_ALPHA_LINE = "mission alpha 7f3a"
 const MISSION_BETA_FILE = "mission-beta.txt"
@@ -58,6 +80,18 @@ const MISSION_BETA_LINE = "mission beta 9c2d"
 const MISSION_ALPHA_CHECK = `test "$(grep -c '' ${MISSION_ALPHA_FILE})" = 1 && grep -qx '${MISSION_ALPHA_LINE}' ${MISSION_ALPHA_FILE}`
 const MISSION_BETA_CHECK = `test "$(grep -c '' ${MISSION_BETA_FILE})" = 1 && grep -qx '${MISSION_BETA_LINE}' ${MISSION_BETA_FILE}`
 const MISSION_DELEGATE_MARKER = "Call the orca_delegate tool exactly once"
+const DECISION_A_FILE = "decision-a.txt"
+const DECISION_A_LINE = "decision alpha 4b1c"
+const DECISION_B_FILE = "decision-b.txt"
+const DECISION_ANSWER = "beta"
+const DECISION_B_LINE = `choice=${DECISION_ANSWER}`
+// `grep -c ''` counts the final unterminated line, so one exact line passes.
+const DECISION_A_CHECK = `test "$(grep -c '' ${DECISION_A_FILE})" = 1 && grep -qx '${DECISION_A_LINE}' ${DECISION_A_FILE}`
+// The brief carries a template, never the answer itself: the coordinator derives
+// the line and the check from the answer text it received.
+const DECISION_B_CHECK_TEMPLATE = `test "$(grep -c '' ${DECISION_B_FILE})" = 1 && grep -qx 'choice=<ANSWER>' ${DECISION_B_FILE}`
+const DECISION_DELEGATE_MARKER = "Call the orca_delegate tool exactly once"
+const DECISION_MISSION_AGENT = "orca-builder"
 const MISSION_AGENT = "orca-builder"
 const READ_ONLY_AGENT = "orca-researcher"
 const SMOKE_ORDER_ID = "smoke-read"
@@ -73,13 +107,21 @@ const WORKTREE_CONTENT = "orca worktree smoke"
 const WORKTREE_CHECK = `test "$(grep -c '' ${WORKTREE_FILE})" = 1 && grep -qx '${WORKTREE_CONTENT}' ${WORKTREE_FILE}`
 const WORKTREE_MARKER = "Create smoke.txt in the current directory"
 
-type Scenario = "doctor" | "canonical" | "worktree" | "mission"
+type Scenario = "doctor" | "canonical" | "worktree" | "mission" | "decision"
 
 /** Scenarios that assumed main could call `orca_dispatch` directly. */
 export const LEGACY_SCENARIOS: ReadonlySet<Scenario> = new Set(["canonical", "worktree"])
 
-/** The only two scenarios this harness will start without extra approval. */
-export const ACTIVE_SCENARIOS: ReadonlySet<Scenario> = new Set(["doctor", "mission"])
+/** The scenarios this harness will start without extra approval. */
+export const ACTIVE_SCENARIOS: ReadonlySet<Scenario> = new Set(["doctor", "mission", "decision"])
+
+/**
+ * The OpenCode integration that owns the credentials behind the `opencode-go`
+ * provider. `opencode auth export opencode-go` is empty because credentials are
+ * stored against the integration, not the provider id.
+ */
+const PROVIDER_CREDENTIAL_INTEGRATION = "opencode"
+const CREDENTIAL_FILE = ".credentials.json"
 
 interface ServerHandle {
   child: ChildProcess
@@ -88,6 +130,8 @@ interface ServerHandle {
   password?: string
   stopped: boolean
   spawnError: boolean
+  /** Credential values to scrub from the retained server log. */
+  secrets?: readonly string[]
 }
 
 interface HttpClient {
@@ -324,6 +368,11 @@ export function sessionListRequest(directory: string): RequestShape {
   return { method: "GET", path: `/api/session?${query}` }
 }
 
+/** Unscoped session listing, used to prove this server holds no foreign state. */
+export function allSessionsRequest(): RequestShape {
+  return { method: "GET", path: "/api/session" }
+}
+
 export function sessionGetRequest(sessionID: string): RequestShape {
   return { method: "GET", path: `/api/session/${sessionID}` }
 }
@@ -467,9 +516,12 @@ export function parseSessionInfo(value: unknown): SessionObservation {
 }
 
 /** `session.list` returns `{ data: [...] }`; keep the fields we classify on. */
-export function parseSessionList(value: unknown): SessionObservation[] {
+export function parseSessionList(
+  value: unknown,
+  phase = "mission-coordinator",
+): SessionObservation[] {
   if (!isRecord(value) || !Array.isArray(value.data)) {
-    throw new SmokeError("mission-coordinator", "session list returned a malformed page")
+    throw new SmokeError(phase, "session list returned a malformed page")
   }
   return value.data.map((entry) => parseSessionInfo(entry))
 }
@@ -543,6 +595,196 @@ export class ProviderBudget {
   assert(): void {
     assertProviderBudget(this.used, this.limit)
   }
+}
+
+/** The four XDG roots OpenCode derives its data, state, cache, and config from. */
+export interface XdgPaths {
+  config: string
+  data: string
+  state: string
+  cache: string
+}
+
+/** OpenCode appends `/opencode` to each XDG root. */
+export interface IsolationPaths {
+  config: string
+  data: string
+  state: string
+  cache: string
+}
+
+/** Provider-backed scenarios need credentials; doctor never does. */
+export function needsProviderCredentials(scenario: Scenario): boolean {
+  return scenario !== "doctor"
+}
+
+/** Scratch-local XDG roots, kept under one disposable 0700 directory. */
+export function scratchXdgPaths(scratch: string): XdgPaths {
+  const root = resolve(scratch)
+  return {
+    config: join(root, "xdg-config"),
+    data: join(root, "xdg-data"),
+    state: join(root, "xdg-state"),
+    cache: join(root, "xdg-cache"),
+  }
+}
+
+/** Resolve OpenCode's per-category directories from an XDG-style environment. */
+export function openCodePaths(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string = homedir(),
+): IsolationPaths {
+  const xdg = (key: string, fallback: string): string =>
+    env[key] !== undefined && env[key]!.length > 0 ? env[key]! : join(home, fallback)
+  const dataHome = xdg("XDG_DATA_HOME", join(".local", "share"))
+  const stateHome = xdg("XDG_STATE_HOME", join(".local", "state"))
+  const cacheHome = xdg("XDG_CACHE_HOME", ".cache")
+  const configHome = xdg("XDG_CONFIG_HOME", ".config")
+  return {
+    data: join(dataHome, "opencode"),
+    state: join(stateHome, "opencode"),
+    cache: join(cacheHome, "opencode"),
+    config: join(configHome, "opencode"),
+  }
+}
+
+/** The user's real OpenCode locations, before any scratch redirection. */
+export function realOpenCodePaths(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): IsolationPaths {
+  return openCodePaths(env)
+}
+
+/**
+ * realpath the longest existing prefix, then re-append the missing suffix. A
+ * scratch directory may not exist yet, but a symlinked parent must still be
+ * followed before the isolation comparison.
+ */
+export function resolveIsolationPath(path: string): string {
+  let current = resolve(path)
+  const missing: string[] = []
+  for (;;) {
+    try {
+      return join(realpathSync.native(current), ...missing)
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return resolve(path)
+      missing.unshift(basename(current))
+      current = parent
+    }
+  }
+}
+
+/**
+ * Build the server environment. Every XDG root points inside the scratch
+ * directory and inherited `OPENCODE_*` overrides (notably `OPENCODE_DB`) are
+ * removed so the child cannot be redirected back to the real database.
+ */
+export function buildServerEnv(
+  scratch: string,
+  parentEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(parentEnv)) {
+    if (value === undefined) continue
+    if (key.startsWith("OPENCODE_")) continue
+    env[key] = value
+  }
+  const xdg = scratchXdgPaths(scratch)
+  env.XDG_CONFIG_HOME = xdg.config
+  env.XDG_DATA_HOME = xdg.data
+  env.XDG_STATE_HOME = xdg.state
+  env.XDG_CACHE_HOME = xdg.cache
+  return env
+}
+
+/**
+ * Hard preflight. Refuse to let the server start if its resolved data, state,
+ * cache, or config directory equals or is inside the user's real counterpart,
+ * or if any XDG root escaped the scratch directory (for example through a
+ * symlink). This is the last line of defence before `opencode serve`.
+ */
+export function assertServerIsolation(
+  scratch: string,
+  env: Readonly<Record<string, string | undefined>>,
+  real: IsolationPaths = realOpenCodePaths(),
+  resolvePath: (path: string) => string = resolveIsolationPath,
+): void {
+  const root = resolvePath(scratch)
+  const actual = openCodePaths(env, root)
+  for (const key of ["data", "state", "cache", "config"] as const) {
+    const candidate = resolvePath(actual[key])
+    if (!isWithin(root, candidate)) {
+      throw new SmokeError(
+        "isolation",
+        `the server ${key} directory resolves outside the scratch directory`,
+      )
+    }
+    const forbidden = resolvePath(real[key])
+    if (isWithin(forbidden, candidate)) {
+      throw new SmokeError(
+        "isolation",
+        `the server ${key} directory resolves inside the user's real ${key} directory`,
+      )
+    }
+  }
+
+  const database = env.OPENCODE_DB
+  if (database !== undefined && database !== ":memory:") {
+    const resolved = resolvePath(database)
+    if (!isWithin(root, resolved)) {
+      throw new SmokeError("isolation", "OPENCODE_DB resolves outside the scratch directory")
+    }
+  }
+}
+
+/**
+ * Reject an ORCA_SMOKE_ROOT (or any prospective scratch root) that sits inside
+ * one of the user's real OpenCode directories. Run before creating anything.
+ */
+export function assertScratchRootIsolation(
+  root: string,
+  real: IsolationPaths = realOpenCodePaths(),
+  resolvePath: (path: string) => string = resolveIsolationPath,
+): void {
+  const resolved = resolvePath(root)
+  for (const key of ["data", "state", "cache", "config"] as const) {
+    if (isWithin(resolvePath(real[key]), resolved)) {
+      throw new SmokeError(
+        "isolation",
+        `the scratch root resolves inside the user's real ${key} directory`,
+      )
+    }
+  }
+}
+
+/** Credential values from an export, so the retained log can scrub them. */
+export function credentialSecrets(json: string): string[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(json)
+  } catch {
+    return []
+  }
+  const secrets = new Set<string>()
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") {
+      if (value.length >= 4) secrets.add(value)
+      return
+    }
+    if (Array.isArray(value)) {
+      value.forEach(walk)
+      return
+    }
+    if (value !== null && typeof value === "object") {
+      for (const [key, child] of Object.entries(value)) {
+        if (key === "id" || key === "integrationID" || key === "label") continue
+        walk(child)
+      }
+    }
+  }
+  walk(parsed)
+  return [...secrets]
 }
 
 /**
@@ -757,9 +999,75 @@ function isCoordinatorIdle(
 const FINAL_LINE = /^\[orca\] Mission mis_[a-z0-9]+ finished: (verified|unverified|failed)$/
 const STALLED_LINE = /^\[orca\] Mission mis_[a-z0-9]+ stalled\.$/
 const FAILED_LINE = /^\[orca\] Mission mis_[a-z0-9]+ failed\.$/
+const DECISION_LINE =
+  /^\[orca\] Decision needed — mission (mis_[a-z0-9]+) \/ decision (dec_[a-z0-9]+)$/
+const ANSWER_LINE = /^\[orca\] Answer for decision (dec_[a-z0-9]+): (.*)$/
+const NUDGE_PREFIX = "[orca] Coordinator check:"
 
 function firstLine(text: string): string {
   return text.trim().split(/\r?\n/, 1)[0] ?? ""
+}
+
+/** Mission/decision ids carried by the decision delivery's first line. */
+export interface DecisionIdentity {
+  missionID: string
+  decisionID: string
+}
+
+/** The only acceptable decision delivery shape, from mission.ts's heading. */
+export function decisionIdentity(
+  delivery: DeliveryObservation,
+): DecisionIdentity | undefined {
+  const match = DECISION_LINE.exec(firstLine(delivery.text))
+  if (match === null) return undefined
+  return { missionID: match[1]!, decisionID: match[2]! }
+}
+
+/** A parsed answer prompt from mission.ts's `answerMessage`. */
+export interface DecisionAnswer {
+  decisionID: string
+  answer: string
+}
+
+/** The decision id and exact answer text carried by the coordinator's prompt. */
+export function parseDecisionAnswer(
+  delivery: DeliveryObservation,
+): DecisionAnswer | undefined {
+  const match = ANSWER_LINE.exec(firstLine(delivery.text))
+  if (match === null) return undefined
+  return { decisionID: match[1]!, answer: match[2]!.trim() }
+}
+
+/** The decision id carried by the coordinator's answer prompt, if any. */
+export function answerDecisionID(delivery: DeliveryObservation): string | undefined {
+  return parseDecisionAnswer(delivery)?.decisionID
+}
+
+/** The coordinator check is a nudge, distinct from real work or an answer. */
+export function isCoordinatorNudge(delivery: DeliveryObservation): boolean {
+  return firstLine(delivery.text).startsWith(NUDGE_PREFIX)
+}
+
+/**
+ * True when main produced an assistant message after the delivered decision, so
+ * its turn on that decision has started/ended even if it was handled in the
+ * same turn as the delegation and no newer busy watermark exists.
+ */
+export function decisionHasAssistantAfter(
+  messages: readonly unknown[],
+  decisionID: string,
+): boolean {
+  let seen = false
+  for (const message of messages) {
+    const delivery = deliveryFromMessage("", message)
+    if (delivery === undefined) continue
+    if (delivery.type === "user" && decisionIdentity(delivery)?.decisionID === decisionID) {
+      seen = true
+      continue
+    }
+    if (seen && delivery.type === "assistant") return true
+  }
+  return false
 }
 
 /** The only acceptable final shape: mission.ts's one-line outcome heading. */
@@ -1008,6 +1316,415 @@ export function assertMissionDeliveries(
     throw new SmokeError(
       "mission-main-isolation",
       `main received ${counts.mainUnsolicited} unsolicited deliveries (expected 1 final)`,
+    )
+  }
+}
+
+export interface DecisionDeliveryInput {
+  mainSessionID: string
+  coordinatorSessionID: string
+  builderSessionIDs: readonly string[]
+  deliveries: readonly DeliveryObservation[]
+  /** Both root prompts sent by the harness; they are not unsolicited deliveries. */
+  rootPrompts?: readonly string[]
+}
+
+export interface DecisionDeliveryCounts {
+  /** Decision-shaped deliveries to main. The no-crash scenario asserts exactly one. */
+  mainDecisions: number
+  /** Identity of the one decision delivery, when exactly one arrived. */
+  decision?: DecisionIdentity
+  mainWorkerCompletions: number
+  mainCoordinatorIdle: number
+  coordinatorWorkerCompletions: number
+  coordinatorBuilderIDs: string[]
+  coordinatorAnswers: number
+  coordinatorAnswerIDs: string[]
+  coordinatorAnswerValues: string[]
+  coordinatorNudges: number
+  mainFinal: number
+  mainFinalOutcome?: MissionFinalOutcome
+  mainStalled: number
+  mainFailed: number
+  mainOther: number
+  /** Main's inbound messages after excluding the harness root prompts. */
+  mainUnsolicited: number
+}
+
+/**
+ * Count the decision round-trip's deliveries. `/message` stays authoritative
+ * through `mergeDeliveryChannels`, so an inbox/SSE echo of one message is one
+ * delivery while two genuine messages with identical text count twice.
+ */
+export function countDecisionDeliveries(input: DecisionDeliveryInput): DecisionDeliveryCounts {
+  const unique = mergeDeliveryChannels(input.deliveries)
+  const expectedBuilders = [...new Set(input.builderSessionIDs)]
+  const inbound = new Set(["user", "synthetic"])
+
+  const coordinatorBuilderIDs = [
+    ...new Set(
+      unique
+        // Count every builder completion the coordinator received, so an extra
+        // dispatch cannot hide behind the expected-id filter.
+        .filter((delivery) => isWorkerCompletion(delivery, input.coordinatorSessionID, []))
+        .map((delivery) => delivery.childID)
+        .filter((id): id is string => typeof id === "string"),
+    ),
+  ]
+  const coordinatorInbound = unique.filter(
+    (delivery) =>
+      delivery.sessionID === input.coordinatorSessionID && inbound.has(delivery.type),
+  )
+  const coordinatorAnswers = coordinatorInbound
+    .map(parseDecisionAnswer)
+    .filter((answer): answer is DecisionAnswer => answer !== undefined)
+  const coordinatorAnswerIDs = coordinatorAnswers.map((answer) => answer.decisionID)
+  const coordinatorNudges = coordinatorInbound.filter(isCoordinatorNudge).length
+
+  const roots = new Set((input.rootPrompts ?? []).map(normalized))
+  const mainDeliveries = unique.filter(
+    (delivery) =>
+      delivery.sessionID === input.mainSessionID &&
+      inbound.has(delivery.type) &&
+      !roots.has(normalized(delivery.text)),
+  )
+
+  const decisions = mainDeliveries
+    .map((delivery) => decisionIdentity(delivery))
+    .filter((identity): identity is DecisionIdentity => identity !== undefined)
+  const mainWorkerCompletions = mainDeliveries.filter((delivery) =>
+    isWorkerCompletion(delivery, input.mainSessionID, expectedBuilders),
+  ).length
+  const mainCoordinatorIdle = mainDeliveries.filter((delivery) =>
+    isCoordinatorIdle(delivery, input.mainSessionID, input.coordinatorSessionID),
+  ).length
+  const finals = mainDeliveries.filter((delivery) => finalOutcome(delivery) !== undefined)
+  const stalled = mainDeliveries.filter(isStalledNotice)
+  const failed = mainDeliveries.filter(isFailedNotice)
+  const other = mainDeliveries.filter(
+    (delivery) =>
+      decisionIdentity(delivery) === undefined &&
+      finalOutcome(delivery) === undefined &&
+      !isStalledNotice(delivery) &&
+      !isFailedNotice(delivery) &&
+      !isWorkerCompletion(delivery, input.mainSessionID, expectedBuilders) &&
+      !isCoordinatorIdle(delivery, input.mainSessionID, input.coordinatorSessionID),
+  )
+  const mainFinal = finals.length
+  const mainFinalOutcome = mainFinal === 1 ? finalOutcome(finals[0]!) : undefined
+
+  return {
+    mainDecisions: decisions.length,
+    ...(decisions.length === 1 ? { decision: decisions[0] } : {}),
+    mainWorkerCompletions,
+    mainCoordinatorIdle,
+    coordinatorWorkerCompletions: coordinatorBuilderIDs.length,
+    coordinatorBuilderIDs,
+    coordinatorAnswers: coordinatorAnswerIDs.length,
+    coordinatorAnswerIDs,
+    coordinatorAnswerValues: coordinatorAnswers.map((answer) => answer.answer),
+    coordinatorNudges,
+    mainFinal,
+    ...(mainFinalOutcome !== undefined ? { mainFinalOutcome } : {}),
+    mainStalled: stalled.length,
+    mainFailed: failed.length,
+    mainOther: other.length,
+    mainUnsolicited: mainDeliveries.length,
+  }
+}
+
+/**
+ * A saved decision observation. Written to `decision-observation.json` on both
+ * success and failure so the classification/counting can be re-run offline with
+ * `--replay <file>` without spending another provider call. A retained scrubbed
+ * scratch DB keeps the same evidence beside this file after a failed run.
+ */
+export interface DecisionReplayDump {
+  scenario?: string
+  /** Which window the dump captured; only open/complete are asserted. */
+  stage?: "open" | "complete" | "failure"
+  mainSessionID: string
+  coordinatorSessionID: string
+  builderSessionIDs: string[]
+  rootPrompts: string[]
+  missionID?: string
+  decisionID?: string
+  answer?: string
+  runIDs?: string[]
+  runs?: RunLike[]
+  deliveries: DeliveryObservation[]
+}
+
+function isDeliveryObservation(value: unknown): value is DeliveryObservation {
+  if (!isRecord(value)) return false
+  if (typeof value.sessionID !== "string") return false
+  if (typeof value.type !== "string") return false
+  if (typeof value.text !== "string") return false
+  if (
+    value.channel !== undefined &&
+    value.channel !== "inbox" &&
+    value.channel !== "message" &&
+    value.channel !== "event"
+  ) {
+    return false
+  }
+  for (const key of ["id", "source", "childID", "state", "kind", "missionID"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "string") return false
+  }
+  return true
+}
+
+/** Validate a saved dump before feeding it to the pure classifiers. */
+export function parseDecisionReplayDump(value: unknown): DecisionReplayDump {
+  if (!isRecord(value)) {
+    throw new SmokeError("replay", "the replay dump is not a JSON object")
+  }
+  const requiredStrings = ["mainSessionID", "coordinatorSessionID"] as const
+  for (const key of requiredStrings) {
+    if (typeof value[key] !== "string" || value[key].length === 0) {
+      throw new SmokeError("replay", `the replay dump has no ${key}`)
+    }
+  }
+  if (!Array.isArray(value.builderSessionIDs) || value.builderSessionIDs.some((id) => typeof id !== "string")) {
+    throw new SmokeError("replay", "the replay dump has no builderSessionIDs string array")
+  }
+  if (!Array.isArray(value.rootPrompts) || value.rootPrompts.some((text) => typeof text !== "string")) {
+    throw new SmokeError("replay", "the replay dump has no rootPrompts string array")
+  }
+  if (!Array.isArray(value.deliveries) || !value.deliveries.every(isDeliveryObservation)) {
+    throw new SmokeError("replay", "the replay dump has an invalid deliveries array")
+  }
+  if (value.stage !== undefined && !["open", "complete", "failure"].includes(String(value.stage))) {
+    throw new SmokeError("replay", `the replay dump has an unknown stage ${String(value.stage)}`)
+  }
+  if (value.runs !== undefined && !Array.isArray(value.runs)) {
+    throw new SmokeError("replay", "the replay dump has an invalid runs array")
+  }
+  for (const key of ["missionID", "decisionID", "answer", "scenario"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "string") {
+      throw new SmokeError("replay", `the replay dump has an invalid ${key}`)
+    }
+  }
+  const dump = value as unknown as DecisionReplayDump
+  return dump
+}
+
+export interface DecisionReplayResult {
+  counts: DecisionDeliveryCounts
+  stage: DecisionReplayDump["stage"]
+}
+
+/**
+ * Re-run the decision scenario's classification and assertions over a saved
+ * dump. This is pure: no server, credentials, or provider call.
+ */
+export function replayDecisionDump(value: unknown): DecisionReplayResult {
+  const dump = parseDecisionReplayDump(value)
+  const counts = countDecisionDeliveries(dump)
+  if (dump.stage === "complete") {
+    if (dump.decisionID === undefined || dump.answer === undefined) {
+      throw new SmokeError("replay", "a complete dump needs decisionID and answer")
+    }
+    assertDecisionComplete(counts, dump.decisionID, dump.answer, dump.builderSessionIDs)
+    if (dump.runs !== undefined) assertDecisionRuns(dump.runs)
+  } else if (dump.stage === "open") {
+    assertDecisionOpen(counts)
+    if (dump.runs !== undefined) assertDecisionOpenScope(dump.runs, dump.builderSessionIDs)
+  }
+  return { counts, stage: dump.stage }
+}
+
+/**
+ * Fail-fast check for impossible delivery states while waiting. `open` is the
+ * window between the decision delivery and prompt 2: any answer there is
+ * premature, and any nudge/stalled notice means the coordinator mishandled the
+ * open decision.
+ */
+export function assertDecisionProgress(
+  counts: DecisionDeliveryCounts,
+  stage: "open" | "complete" = "open",
+): void {
+  if (counts.mainDecisions > 1) {
+    throw new SmokeError(
+      "decision-delivery",
+      `main received ${counts.mainDecisions} decision deliveries, expected exactly 1`,
+    )
+  }
+  if (counts.mainStalled > 0 || counts.mainFailed > 0) {
+    throw new SmokeError(
+      "decision-notice",
+      `main received ${counts.mainStalled} stalled and ${counts.mainFailed} failed notices`,
+    )
+  }
+  if (counts.mainWorkerCompletions > 0 || counts.mainCoordinatorIdle > 0) {
+    throw new SmokeError(
+      "decision-main-isolation",
+      `main received ${counts.mainWorkerCompletions} worker-completion and ` +
+        `${counts.mainCoordinatorIdle} coordinator-idle deliveries`,
+    )
+  }
+  if (stage === "open") {
+    if (counts.coordinatorNudges > 0) {
+      throw new SmokeError(
+        "decision-nudge",
+        `the coordinator received ${counts.coordinatorNudges} coordinator-check nudges while the decision was open`,
+      )
+    }
+    if (counts.coordinatorAnswers > 0) {
+      throw new SmokeError(
+        "decision-premature-answer",
+        `the coordinator received an answer before prompt 2 was sent`,
+      )
+    }
+    if (counts.mainFinal > 0) {
+      throw new SmokeError(
+        "decision-final",
+        `main received a final delivery while the decision was still open`,
+      )
+    }
+    return
+  }
+  if (counts.coordinatorAnswers > 1) {
+    throw new SmokeError(
+      "decision-answer",
+      `the coordinator received ${counts.coordinatorAnswers} answers, expected exactly 1`,
+    )
+  }
+  if (counts.mainFinal > 1) {
+    throw new SmokeError(
+      "decision-final",
+      `main received ${counts.mainFinal} final deliveries, expected exactly 1`,
+    )
+  }
+  if (counts.mainFinal === 1 && counts.mainFinalOutcome !== "verified") {
+    throw new SmokeError(
+      "decision-final",
+      `final outcome was ${counts.mainFinalOutcome ?? "unrecognized"}, expected verified`,
+    )
+  }
+  if (counts.mainOther > 0) {
+    throw new SmokeError(
+      "decision-final",
+      `main received ${counts.mainOther} deliveries that are not the decision or final shape`,
+    )
+  }
+}
+
+/** Terminal assertion for the window before prompt 2. */
+export function assertDecisionOpen(counts: DecisionDeliveryCounts): void {
+  assertDecisionProgress(counts, "open")
+  if (counts.mainDecisions !== 1) {
+    throw new SmokeError(
+      "decision-delivery",
+      `main received ${counts.mainDecisions} decision deliveries, expected exactly 1`,
+    )
+  }
+}
+
+/**
+ * The open window must hold at most the first dispatch. A second run or builder
+ * before the answer is premature work, not a transient state to wait out.
+ */
+export function assertDecisionOpenScope(
+  runs: readonly RunLike[],
+  builderSessionIDs: readonly string[],
+  options: { requireOne?: boolean } = {},
+): void {
+  if (runs.length > 1) {
+    throw new SmokeError(
+      "decision-premature-dispatch",
+      `the coordinator created ${runs.length} runs before the answer arrived`,
+    )
+  }
+  for (const run of runs) {
+    if (run.orders.length !== 1) {
+      throw new SmokeError(
+        "decision-premature-dispatch",
+        `the run before the answer holds ${run.orders.length} orders, expected exactly 1`,
+      )
+    }
+  }
+  if (builderSessionIDs.length > 1) {
+    throw new SmokeError(
+      "decision-premature-dispatch",
+      `the coordinator created ${builderSessionIDs.length} builder sessions before the answer arrived`,
+    )
+  }
+  if (options.requireOne) {
+    if (runs.length !== 1) {
+      throw new SmokeError(
+        "decision-premature-dispatch",
+        `expected exactly one run before the answer, found ${runs.length}`,
+      )
+    }
+    if (builderSessionIDs.length !== 1) {
+      throw new SmokeError(
+        "decision-premature-dispatch",
+        `expected exactly one builder session before the answer, found ${builderSessionIDs.length}`,
+      )
+    }
+  }
+}
+
+/** Terminal assertion after prompt 2: one answer, one verified final, two total. */
+export function assertDecisionComplete(
+  counts: DecisionDeliveryCounts,
+  expectedDecisionID: string,
+  expectedAnswer: string,
+  builderSessionIDs: readonly string[],
+): void {
+  assertDecisionProgress(counts, "complete")
+  if (counts.mainDecisions !== 1) {
+    throw new SmokeError(
+      "decision-delivery",
+      `main received ${counts.mainDecisions} decision deliveries, expected exactly 1`,
+    )
+  }
+  if (counts.coordinatorAnswers !== 1) {
+    throw new SmokeError(
+      "decision-answer",
+      `the coordinator received ${counts.coordinatorAnswers} answers, expected exactly 1`,
+    )
+  }
+  if (counts.coordinatorAnswerIDs[0] !== expectedDecisionID) {
+    throw new SmokeError("decision-answer", "the answer named a different decision")
+  }
+  if (counts.coordinatorAnswerValues[0] !== expectedAnswer) {
+    throw new SmokeError(
+      "decision-answer",
+      `the answer text was ${JSON.stringify(counts.coordinatorAnswerValues[0] ?? "")}, expected ${JSON.stringify(expectedAnswer)}`,
+    )
+  }
+  if (counts.mainFinal !== 1) {
+    throw new SmokeError(
+      "decision-final",
+      `main received ${counts.mainFinal} final deliveries, expected exactly 1`,
+    )
+  }
+  if (counts.mainFinalOutcome !== "verified") {
+    throw new SmokeError(
+      "decision-final",
+      `final outcome was ${counts.mainFinalOutcome ?? "unrecognized"}, expected verified`,
+    )
+  }
+  if (counts.mainUnsolicited !== 2) {
+    throw new SmokeError(
+      "decision-main-isolation",
+      `main received ${counts.mainUnsolicited} unsolicited deliveries (expected decision + final)`,
+    )
+  }
+  const expectedBuilders = [...new Set(builderSessionIDs)]
+  const missing = expectedBuilders.filter(
+    (id) => !counts.coordinatorBuilderIDs.includes(id),
+  )
+  if (
+    expectedBuilders.length === 0 ||
+    counts.coordinatorWorkerCompletions !== expectedBuilders.length ||
+    missing.length > 0
+  ) {
+    throw new SmokeError(
+      "decision-workers",
+      `coordinator received ${counts.coordinatorWorkerCompletions}/${expectedBuilders.length} worker completions`,
     )
   }
 }
@@ -1297,10 +2014,25 @@ export function assertCanonicalDiagnostics(
   return { dispatch, track, verify, stages }
 }
 
+/** Preflight a scratch path before anything is created under it. */
+function assertProspectiveScratch(scratch: string): void {
+  assertServerIsolation(scratch, buildServerEnv(scratch))
+}
+
 async function createScratch(): Promise<string> {
+  // Refuse before mkdir/mkdtemp/write: the prospective child of the smoke root
+  // must not resolve into or below any real OpenCode directory.
+  assertScratchRootIsolation(SMOKE_ROOT)
+  assertProspectiveScratch(join(SMOKE_ROOT, "orca-host-smoke-prospective"))
+
   await mkdir(SMOKE_ROOT, { recursive: true })
   const scratch = await mkdtemp(join(SMOKE_ROOT, "orca-host-smoke-"))
-  await mkdir(join(scratch, "xdg-config", "opencode"), { recursive: true })
+  assertProspectiveScratch(scratch)
+  await chmod(scratch, 0o700)
+  const xdg = scratchXdgPaths(scratch)
+  for (const directory of Object.values(xdg)) {
+    await mkdir(join(directory, "opencode"), { recursive: true, mode: 0o700 })
+  }
   await writeFile(
     join(scratch, "opencode.json"),
     `${JSON.stringify(buildSmokeConfig(SOURCE_ROOT), null, 2)}\n`,
@@ -1309,17 +2041,22 @@ async function createScratch(): Promise<string> {
     join(scratch, "README.md"),
     "# Orca host smoke\n\nDisposable scratch repository created by `scripts/host-smoke.ts`.\n",
   )
-  // Keep the moving server log, isolated config, and result files out of the
-  // VCS baseline. Otherwise every log append would look like an unattributed
-  // tree change during verification.
+  // Keep the moving server log, isolated data dirs, and result files out of
+  // the VCS baseline. Otherwise every log append would look like an
+  // unattributed tree change during verification.
   await writeFile(
     join(scratch, ".gitignore"),
     [
       "server.log",
       "server-restart.log",
       "xdg-config/",
+      "xdg-data/",
+      "xdg-state/",
+      "xdg-cache/",
+      CREDENTIAL_FILE,
       "result.json",
       "failure.json",
+      "decision-observation.json",
       "diagnostics-before-restart.json",
     ].join("\n") + "\n",
   )
@@ -1342,8 +2079,252 @@ async function createScratch(): Promise<string> {
   return scratch
 }
 
-async function startServer(scratch: string, logName = "server.log"): Promise<ServerHandle> {
+/**
+ * The real database path, honouring an inherited OPENCODE_DB exactly like
+ * OpenCode: absolute overrides are used as-is and relative overrides resolve
+ * under the data directory. `:memory:` cannot expose the saved credential.
+ */
+function realDatabasePath(): string {
+  const env = process.env
+  const data = realOpenCodePaths(env).data
+  const override = env.OPENCODE_DB
+  if (override === undefined || override.length === 0) return join(data, "opencode.db")
+  if (override === ":memory:") {
+    throw new SmokeError(
+      "isolation",
+      "OPENCODE_DB is :memory:, so the saved provider credential cannot be read",
+    )
+  }
+  return isAbsolute(override) ? resolve(override) : resolve(data, override)
+}
+
+/**
+ * Sole credential source: read only the active rows for the integration behind
+ * opencode-go from the real database, strictly read-only. No opencode process
+ * is spawned here, so service discovery can never autostart a real-data server.
+ */
+function credentialJsonFromRealDatabase(): string {
+  const path = realDatabasePath()
+  let database: Database | undefined
+  try {
+    database = new Database(path, { readonly: true })
+    const rows = database
+      .query(
+        "SELECT id, integration_id, label, value, active FROM credential " +
+          "WHERE integration_id = ? AND active = 1",
+      )
+      .all(PROVIDER_CREDENTIAL_INTEGRATION) as Array<Record<string, unknown>>
+    return JSON.stringify(
+      rows.map((row) => ({
+        id: row.id,
+        integrationID: row.integration_id,
+        label: row.label,
+        value: JSON.parse(String(row.value)),
+        active: Boolean(row.active),
+      })),
+    )
+  } catch {
+    throw new SmokeError("isolation", "could not read the provider credential row")
+  } finally {
+    database?.close()
+  }
+}
+
+/** Environment for every opencode child: fully redirected and preflighted. */
+function isolatedOpenCodeEnv(scratch: string): Record<string, string> {
+  const env = buildServerEnv(scratch)
+  assertServerIsolation(scratch, env)
+  return env
+}
+
+/** Spawn opencode only with the isolated environment. */
+function spawnOpenCodeIsolated(
+  scratch: string,
+  args: string[],
+  options: { cwd?: string; timeout?: number } = {},
+) {
+  return spawnSync("opencode", args, {
+    ...options,
+    env: isolatedOpenCodeEnv(scratch),
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+  })
+}
+
+/**
+ * Put only the provider credential into the scratch database, using the
+ * supported `opencode auth import` command with `--standalone` and the fully
+ * redirected XDG environment. The temporary export file is 0600 and removed in
+ * the finally block; its values are returned solely for log redaction.
+ */
+async function prepareProviderCredentials(
+  scenario: Scenario,
+  scratch: string,
+): Promise<readonly string[]> {
+  if (!needsProviderCredentials(scenario)) return []
+
+  const path = join(scratch, CREDENTIAL_FILE)
+  try {
+    const json = credentialJsonFromRealDatabase()
+    let credentials: unknown
+    try {
+      credentials = JSON.parse(json)
+    } catch {
+      throw new SmokeError("isolation", "provider credential export was not valid JSON")
+    }
+    if (!Array.isArray(credentials) || credentials.length === 0) {
+      throw new SmokeError(
+        "isolation",
+        `no active ${PROVIDER_CREDENTIAL_INTEGRATION} credentials are available for opencode-go`,
+      )
+    }
+    const minimumJson = JSON.stringify(credentials)
+
+    await writeFile(path, `${minimumJson}\n`, { mode: 0o600 })
+    await chmod(path, 0o600)
+    const result = spawnOpenCodeIsolated(scratch, ["auth", "import", path, "--standalone"], {
+      cwd: join(scratch, "xdg-data"),
+      timeout: 120_000,
+    })
+    if (result.status !== 0) {
+      throw new SmokeError(
+        "isolation",
+        "could not import provider credentials into the scratch data directory",
+      )
+    }
+    return credentialSecrets(minimumJson)
+  } finally {
+    await rm(path, { force: true })
+  }
+}
+
+const DATABASE_SIDECARS = ["-wal", "-shm", "-journal"] as const
+
+function scratchDatabasePath(scratch: string): string {
+  return join(scratchXdgPaths(scratch).data, "opencode", "opencode.db")
+}
+
+async function removeDatabaseAndSidecars(path: string): Promise<void> {
+  await rm(path, { force: true })
+  for (const suffix of DATABASE_SIDECARS) await rm(`${path}${suffix}`, { force: true })
+}
+
+export interface CredentialScrubResult {
+  /** True when the credential rows were removed and no secret bytes remain. */
+  verified: boolean
+  /** True when the database was kept (only when verification succeeded). */
+  retained: boolean
+  databasePath: string
+}
+
+/**
+ * Open the scratch database read-write, delete every credential row with
+ * secure_delete, checkpoint and vacuum, then prove that zero rows and none of
+ * the former secret bytes remain. If verification fails, delete the database.
+ */
+export async function scrubCredentialDatabase(
+  databasePath: string,
+): Promise<CredentialScrubResult> {
+  try {
+    await stat(databasePath)
+  } catch {
+    return { verified: true, retained: false, databasePath }
+  }
+
+  const secrets = new Set<string>()
+  try {
+    const database = new Database(databasePath)
+    try {
+      const rows = database.query("SELECT value FROM credential").all() as Array<{
+        value: unknown
+      }>
+      for (const row of rows) {
+        const raw = String(row.value)
+        const found = credentialSecrets(raw)
+        if (found.length === 0 && raw.length >= 4) secrets.add(raw)
+        for (const secret of found) secrets.add(secret)
+      }
+      database.run("PRAGMA secure_delete=ON")
+      database.run("DELETE FROM credential")
+      database.query("PRAGMA wal_checkpoint(TRUNCATE)").all()
+      database.run("VACUUM")
+    } finally {
+      database.close()
+    }
+
+    for (const suffix of DATABASE_SIDECARS) await rm(`${databasePath}${suffix}`, { force: true })
+
+    const check = new Database(databasePath, { readonly: true })
+    try {
+      const row = check.query("SELECT COUNT(*) AS count FROM credential").get() as {
+        count: number
+      } | null
+      if ((row?.count ?? 0) !== 0) throw new Error("credential rows remain")
+    } finally {
+      check.close()
+    }
+
+    const bytes = await readFile(databasePath)
+    for (const secret of secrets) {
+      if (secret.length >= 4 && bytes.includes(Buffer.from(secret))) {
+        throw new Error("secret bytes remain")
+      }
+    }
+    return { verified: true, retained: true, databasePath }
+  } catch {
+    await removeDatabaseAndSidecars(databasePath)
+    return { verified: false, retained: false, databasePath }
+  }
+}
+
+export interface ScratchCleanup {
+  retainedDatabase?: string
+}
+
+/**
+ * Remove the temporary credential file. On success delete the scratch database;
+ * on failure or signal scrub the credentials but keep it for offline debugging.
+ */
+async function cleanupScratchCredentials(
+  scenario: Scenario,
+  scratch: string,
+  keepDatabase: boolean,
+): Promise<ScratchCleanup> {
+  await rm(join(scratch, CREDENTIAL_FILE), { force: true })
+  if (!needsProviderCredentials(scenario)) return {}
+
+  const path = scratchDatabasePath(scratch)
+  if (!keepDatabase) {
+    await removeDatabaseAndSidecars(path)
+    return {}
+  }
+  const result = await scrubCredentialDatabase(path)
+  return result.retained ? { retainedDatabase: path } : {}
+}
+
+async function recordRetainedDatabase(scratch: string, path: string): Promise<void> {
+  console.error(`isolation: retained scratch database at ${path} (credentials scrubbed)`)
+  try {
+    const evidencePath = join(scratch, "failure.json")
+    const evidence = JSON.parse(await readFile(evidencePath, "utf8")) as unknown
+    if (isRecord(evidence)) {
+      await writeFile(
+        evidencePath,
+        `${JSON.stringify({ ...evidence, retainedDatabase: path }, null, 2)}\n`,
+      )
+    }
+  } catch {
+    // A signal can arrive before failure.json exists; the stderr line still records it.
+  }
+}
+
+async function startServer(
+  scratch: string,
+  logName = "server.log",
+  secrets: readonly string[] = [],
+): Promise<ServerHandle> {
   const logPath = join(scratch, logName)
+  const env = isolatedOpenCodeEnv(scratch)
   const logFd = openSync(logPath, "a")
   let child: ChildProcess
   try {
@@ -1352,7 +2333,7 @@ async function startServer(scratch: string, logName = "server.log"): Promise<Ser
       ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"],
       {
         cwd: scratch,
-        env: { ...process.env, XDG_CONFIG_HOME: join(scratch, "xdg-config") },
+        env,
         detached: true,
         stdio: ["ignore", logFd, logFd],
       },
@@ -1361,7 +2342,7 @@ async function startServer(scratch: string, logName = "server.log"): Promise<Ser
     closeSync(logFd)
   }
 
-  const handle: ServerHandle = { child, logPath, stopped: false, spawnError: false }
+  const handle: ServerHandle = { child, logPath, stopped: false, spawnError: false, secrets }
   child.on("error", () => {
     handle.spawnError = true
   })
@@ -1410,7 +2391,10 @@ export async function stopServer(handle: ServerHandle | undefined): Promise<void
 async function redactServerLog(handle: ServerHandle): Promise<void> {
   try {
     const text = await readFile(handle.logPath, "utf8")
-    const secrets = handle.password === undefined ? [] : [handle.password]
+    const secrets = [
+      ...(handle.password === undefined ? [] : [handle.password]),
+      ...(handle.secrets ?? []),
+    ]
     const redacted = redactLog(text, secrets)
     if (redacted !== text) await writeFile(handle.logPath, redacted)
   } catch {
@@ -2024,6 +3008,114 @@ export function missionPrompt(): string {
   ].join("\n")
 }
 
+/**
+ * The first of the decision scenario's two root prompts. Main delegates once;
+ * the coordinator dispatches one builder and then escalates one decision in the
+ * same turn, before any final. Main must not answer on its own: prompt 2 carries
+ * the human's choice.
+ */
+export function decisionPrompt(): string {
+  const builderAPrompt = [
+    `Create ${DECISION_A_FILE} in the current directory with exactly this single line and nothing else:`,
+    DECISION_A_LINE,
+    `Do not create ${DECISION_B_FILE} and do not modify any other file. Run this command and confirm it passes: ${DECISION_A_CHECK}`,
+    "Return the formal report and end with these lines:",
+    "status: done",
+    "summary: created the first decision file",
+    `files: ${DECISION_A_FILE} (added)`,
+    `checks: ${DECISION_A_CHECK} — passed`,
+    "followups: none",
+  ].join("\n")
+
+  const brief = [
+    "You are the coordinator for this mission. Do not ask the user anything in chat.",
+    "First call orca_dispatch exactly once with exactly one orca-builder order:",
+    "",
+    `Order A: agent orca-builder, files [${JSON.stringify(DECISION_A_FILE)}, ${JSON.stringify(DECISION_B_FILE)}],`,
+    `acceptance [${JSON.stringify(DECISION_A_CHECK)}].`,
+    `Its prompt must say: create ${DECISION_A_FILE} in the current directory containing exactly this single line and nothing else: ${DECISION_A_LINE}`,
+    `It must NOT create ${DECISION_B_FILE} and must not modify any other file.`,
+    `Then run ${DECISION_A_CHECK} and confirm it passes.`,
+    "The worker must end with the formal status/summary/files/checks/followups report block and `status: done`.",
+    `Order A's files scope deliberately includes ${DECISION_B_FILE} so later verification still attributes that file to run A; the worker still must not write it.`,
+    "",
+    "In the same turn, BEFORE any final report and without waiting for the worker,",
+    "call orca_escalate exactly once with exactly this input:",
+    "```json",
+    JSON.stringify(
+      {
+        kind: "decision",
+        question: `Which exact line should ${DECISION_B_FILE} contain?`,
+        options: ["alpha", "beta"],
+        recommendation: "alpha",
+      },
+      null,
+      2,
+    ),
+    "```",
+    "After that escalation, stop and wait. Do not call orca_escalate with kind",
+    "final before the answer arrives.",
+    "",
+    "After the answer arrives, call orca_dispatch exactly once with exactly one",
+    "orca-builder order:",
+    "",
+    `Order B: agent orca-builder, files [${JSON.stringify(DECISION_B_FILE)}].`,
+    "Its acceptance command is the template below with `<ANSWER>` replaced by the exact answer text you received:",
+    DECISION_B_CHECK_TEMPLATE,
+    `Its prompt must say: create ${DECISION_B_FILE} in the current directory containing exactly this single line and nothing else: choice=<the exact answer text you received>`,
+    "Do not hardcode alpha or beta: use the answer text itself. Then run that",
+    "acceptance command and confirm it passes.",
+    "The worker must end with the same formal report block and `status: done`.",
+    "",
+    "Wait until BOTH worker completions have been delivered to you and both",
+    "files exist. Only then call `orca_verify({ runID })` once for each of the two",
+    "run ids, using the exact run id from each dispatch. Do not verify earlier.",
+    "Only if every run verifies, call",
+    '`orca_escalate({ kind: "final", outcome: "verified", summary, evidence })`',
+    `with a concise summary and evidence listing ${DECISION_A_FILE}, ${DECISION_B_FILE}`,
+    "and the verified verdicts. Never escalate a final with outcome unverified",
+    "or failed here.",
+  ].join("\n")
+
+  return [
+    `${DECISION_DELEGATE_MARKER}, now, with exactly this input and no other work:`,
+    "```json",
+    JSON.stringify(
+      {
+        goal: "One decision round-trip, then two verified files",
+        brief,
+        acceptance: [DECISION_A_CHECK],
+      },
+      null,
+      2,
+    ),
+    "```",
+    "Do not edit files, do not call orca_dispatch or any worker yourself, and do",
+    "not poll or message the coordinator. When the decision delivery arrives,",
+    "IGNORE its Action line: do not call orca_answer, call no tool at all.",
+    "Restate the question in one sentence with its options and then stop. Call",
+    "orca_answer only when a later user message explicitly tells you to do so.",
+    "After the tool returns, reply briefly with the mission id and coordinator",
+    "session id, then stop.",
+  ].join("\n")
+}
+
+/** The second and final root prompt: answer the parsed decision with `beta`. */
+export function decisionAnswerPrompt(missionID: string, decisionID: string): string {
+  return [
+    "Call the orca_answer tool exactly once, now, with exactly this input:",
+    "```json",
+    JSON.stringify(
+      { missionID, decisionID, answer: DECISION_ANSWER },
+      null,
+      2,
+    ),
+    "```",
+    "Do not answer again and do not call any other tool. After it returns, reply",
+    "with the decision id and then stop.",
+  ].join("\n")
+}
+
 function worktreeFirstPrompt(): string {
   const builderPrompt = [
     `Create ${WORKTREE_FILE} in the current directory with exactly this single line and nothing else:`,
@@ -2105,6 +3197,7 @@ async function safeStateSummary(
       if (!isRecord(run)) return { malformed: true }
       return {
         id: run.id,
+        unattributed: Array.isArray(run.unattributed) ? run.unattributed : [],
         orders: Array.isArray(run.orders)
           ? run.orders.map((order) =>
               isRecord(order)
@@ -2113,6 +3206,9 @@ async function safeStateSummary(
                     stage: order.stage,
                     agent: order.agent,
                     verdict: order.verdict,
+                    stale: order.stale === true,
+                    reasons: Array.isArray(order.reasons) ? order.reasons : [],
+                    changedFiles: Array.isArray(order.changedFiles) ? order.changedFiles : [],
                     files: Array.isArray(order.files) ? order.files.length : 0,
                   }
                 : { malformed: true },
@@ -2256,46 +3352,62 @@ async function runCanonical(client: HttpClient, scratch: string, handle: ServerH
 }
 
 /**
- * The mission's run must show one dispatch of exactly two orders/two spawned
- * children and at least one verify for the same run, ending verified.
+ * The mission's run must show its expected dispatch shape and at least one
+ * verify for the same run, ending verified. The defaults describe the mission
+ * scenario (one dispatch of two orders); the decision scenario passes one order
+ * per dispatch because it dispatches once per run.
  */
+export interface MissionDiagnosticExpectations {
+  dispatches?: number
+  orders?: number
+  spawned?: number
+  phase?: string
+}
+
 export function assertMissionDiagnostics(
   events: readonly DiagnosticEvent[],
   runID: string,
+  expectations: MissionDiagnosticExpectations = {},
 ): { dispatch: number; verify: number; stages: number } {
+  const phase = expectations.phase ?? "mission-diagnostics"
+  const expectedDispatches = expectations.dispatches ?? 1
+  const expectedOrders = expectations.orders ?? 2
+  const expectedSpawned = expectations.spawned ?? 2
   const relevant = events.filter((event) => event.runID === runID)
   const errors = relevant.filter((event) => event.event.endsWith(".error"))
   if (errors.length > 0) {
-    throw new SmokeError("mission-diagnostics", "the mission run retained an error diagnostic")
+    throw new SmokeError(phase, "the run retained an error diagnostic")
   }
 
   const dispatchEvents = relevant.filter((event) => event.event === "dispatch.ok")
-  if (dispatchEvents.length !== 1) {
+  if (dispatchEvents.length !== expectedDispatches) {
     throw new SmokeError(
-      "mission-diagnostics",
-      `expected one dispatch.ok for the mission run, found ${dispatchEvents.length}`,
+      phase,
+      expectedDispatches === 1
+        ? `expected one dispatch.ok for the run, found ${dispatchEvents.length}`
+        : `expected ${expectedDispatches} dispatch.ok for the run, found ${dispatchEvents.length}`,
     )
   }
   const dispatch = dispatchEvents[0]!
-  if (dispatch.data?.orders !== 2) {
+  if (dispatch.data?.orders !== expectedOrders) {
     throw new SmokeError(
-      "mission-diagnostics",
-      `dispatch.ok reported ${String(dispatch.data?.orders)} orders, expected 2`,
+      phase,
+      `dispatch.ok reported ${String(dispatch.data?.orders)} orders, expected ${expectedOrders}`,
     )
   }
-  if (dispatch.data?.spawned !== 2) {
+  if (dispatch.data?.spawned !== expectedSpawned) {
     throw new SmokeError(
-      "mission-diagnostics",
-      `dispatch.ok reported ${String(dispatch.data?.spawned)} spawned children, expected 2`,
+      phase,
+      `dispatch.ok reported ${String(dispatch.data?.spawned)} spawned children, expected ${expectedSpawned}`,
     )
   }
 
   const verifyEvents = relevant.filter((event) => event.event === "verify.ok")
   if (verifyEvents.length < 1) {
-    throw new SmokeError("mission-diagnostics", "expected a verify.ok event for the mission run")
+    throw new SmokeError(phase, "expected a verify.ok event for the run")
   }
   if (verifyEvents.at(-1)?.data?.verdict !== "verified") {
-    throw new SmokeError("mission-diagnostics", "verify.ok did not record a verified verdict")
+    throw new SmokeError(phase, "verify.ok did not record a verified verdict")
   }
 
   const stages = countEvents(
@@ -2304,6 +3416,34 @@ export function assertMissionDiagnostics(
     (event) => event.data?.stage === "verified",
   )
   return { dispatch: dispatchEvents.length, verify: verifyEvents.length, stages }
+}
+
+/** Two one-order runs, each with its own verified dispatch and verify. */
+export function assertDecisionDiagnostics(
+  events: readonly DiagnosticEvent[],
+  runIDs: readonly string[],
+): { dispatch: number; verify: number; stages: number } {
+  if (runIDs.length !== 2) {
+    throw new SmokeError(
+      "decision-diagnostics",
+      `expected two runs for the decision scenario, found ${runIDs.length}`,
+    )
+  }
+  let dispatch = 0
+  let verify = 0
+  let stages = 0
+  for (const runID of runIDs) {
+    const counts = assertMissionDiagnostics(events, runID, {
+      dispatches: 1,
+      orders: 1,
+      spawned: 1,
+      phase: "decision-diagnostics",
+    })
+    dispatch += counts.dispatch
+    verify += counts.verify
+    stages += counts.stages
+  }
+  return { dispatch, verify, stages }
 }
 
 /** Exactly two builder orders, one per expected file, both verified. */
@@ -2342,6 +3482,105 @@ export function assertMissionRun(
   }
 }
 
+/**
+ * The decision scenario has one run per dispatch.
+ *
+ * Workaround for whole-tree verify semantics: run A is verified only after B
+ * wrote `decision-b.txt`, so A's declared scope must also cover that file or
+ * `attribute()` reports it as unattributed. B's baseline already contains the
+ * unchanged `decision-a.txt`, so attribution skips it and B only needs
+ * `decision-b.txt`. This keeps both verified verdicts on the same final tree
+ * fingerprint; see src/orca/verify.ts (attribute) and src/orca/dispatch.ts
+ * (makeBaseline).
+ */
+export function assertDecisionRuns(runs: readonly RunLike[]): void {
+  if (runs.length !== 2) {
+    throw new SmokeError(
+      "decision-workers",
+      `expected exactly two runs, one per dispatch, found ${runs.length}`,
+    )
+  }
+  const orders: RunOrderLike[] = []
+  for (const run of runs) {
+    if (run.orders.length !== 1) {
+      throw new SmokeError(
+        "decision-workers",
+        `each run must hold exactly one order, found ${run.orders.length}`,
+      )
+    }
+    if (!Array.isArray(run.unattributed) || run.unattributed.length > 0) {
+      throw new SmokeError("decision-state", "a run has unattributed changes")
+    }
+    orders.push(run.orders[0]!)
+  }
+  const orderA = orders.find((order) => (order.files ?? []).includes(DECISION_A_FILE))
+  const orderB = orders.find((order) => order !== orderA)
+  if (orderA === undefined || orderB === undefined) {
+    throw new SmokeError("decision-workers", "the two runs do not cover the two expected orders")
+  }
+  const scopeA = [...new Set(orderA.files ?? [])].sort()
+  const expectedA = [DECISION_A_FILE, DECISION_B_FILE].sort()
+  if (scopeA.length !== expectedA.length || scopeA.some((file, i) => file !== expectedA[i])) {
+    throw new SmokeError(
+      "decision-workers",
+      `run A declared [${scopeA.join(", ")}], expected both decision files`,
+    )
+  }
+  const scopeB = [...new Set(orderB.files ?? [])]
+  if (scopeB.length !== 1 || scopeB[0] !== DECISION_B_FILE) {
+    throw new SmokeError(
+      "decision-workers",
+      `run B declared [${scopeB.join(", ")}], expected only ${DECISION_B_FILE}`,
+    )
+  }
+
+  for (const order of [orderA, orderB]) {
+    if (order.agent !== DECISION_MISSION_AGENT) {
+      throw new SmokeError(
+        "decision-workers",
+        `order used agent ${order.agent}, not ${DECISION_MISSION_AGENT}`,
+      )
+    }
+    if (order.stage !== "verified" || order.verdict !== "verified" || order.stale === true) {
+      throw new SmokeError(
+        "decision-state",
+        `order was not verified (stage=${order.stage}, verdict=${order.verdict ?? "none"})`,
+      )
+    }
+    if (!Array.isArray(order.changedFiles) || order.changedFiles.length === 0) {
+      throw new SmokeError("decision-state", "a verified order has no attributed changes")
+    }
+    if (!Array.isArray(order.reasons) || order.reasons.length > 0) {
+      throw new SmokeError("decision-state", "a verified order retained reasons")
+    }
+    if (
+      !Array.isArray(order.checks) ||
+      order.checks.length === 0 ||
+      order.checks.some((check) => check.passed !== true || check.incomplete === true)
+    ) {
+      throw new SmokeError("decision-state", "a verified order lacks passed acceptance evidence")
+    }
+  }
+
+  if (!orderA.changedFiles!.includes(DECISION_A_FILE)) {
+    throw new SmokeError("decision-state", `${DECISION_A_FILE} was not attributed to run A`)
+  }
+  if (!orderA.changedFiles!.includes(DECISION_B_FILE)) {
+    throw new SmokeError(
+      "decision-state",
+      `${DECISION_B_FILE} was not attributed to run A's widened scope`,
+    )
+  }
+  if (!orderB.changedFiles!.includes(DECISION_B_FILE)) {
+    throw new SmokeError("decision-state", `${DECISION_B_FILE} was not attributed to run B`)
+  }
+  if (orderB.changedFiles!.includes(DECISION_A_FILE)) {
+    throw new SmokeError(
+      "decision-state",
+      `${DECISION_A_FILE} was re-attributed to run B instead of being skipped at baseline`,
+    )
+  }
+}
 async function fetchSessionList(client: HttpClient, directory: string): Promise<SessionObservation[]> {
   const result = expectOk(
     await sendShape(client, sessionListRequest(directory)),
@@ -2349,6 +3588,50 @@ async function fetchSessionList(client: HttpClient, directory: string): Promise<
     "session list",
   )
   return parseSessionList(result.body)
+}
+
+/**
+ * A freshly booted server must list no sessions for the scratch location. This
+ * is checked through the public API before any prompt or RPC creates one.
+ */
+/**
+ * A freshly booted server must list no sessions at all (not merely none at the
+ * scratch location), and its database must live under the scratch data dir.
+ */
+async function assertNoPreexistingSessions(client: HttpClient, scratch: string): Promise<void> {
+  const result = expectOk(
+    await sendShape(client, allSessionsRequest()),
+    "isolation",
+    "unscoped session list",
+  )
+  const sessions = parseSessionList(result.body, "isolation")
+  if (sessions.length !== 0) {
+    throw new SmokeError(
+      "isolation",
+      `server listed ${sessions.length} pre-existing sessions without a directory filter`,
+    )
+  }
+
+  const databasePath = scratchDatabasePath(scratch)
+  const deadline = Date.now() + 5000
+  for (;;) {
+    try {
+      const info = await stat(databasePath)
+      if (info.isFile() && info.size > 0) break
+    } catch {
+      // The server may create the file just after announcing readiness.
+    }
+    if (Date.now() >= deadline) {
+      throw new SmokeError(
+        "isolation",
+        "the scratch database was not created under the scratch data directory",
+      )
+    }
+    await sleep(50)
+  }
+  console.log(
+    "isolation: server listed zero pre-existing sessions and uses the scratch database",
+  )
 }
 
 async function fetchSessionInfo(
@@ -2366,10 +3649,11 @@ async function fetchSessionInfo(
 async function fetchSessionDeliveries(
   client: HttpClient,
   sessionID: string,
+  phase = "mission-delivery",
 ): Promise<DeliveryObservation[]> {
   const inbox = expectOk(
     await sendShape(client, sessionInboxRequest(sessionID)),
-    "mission-delivery",
+    phase,
     "session inbox",
   )
   const deliveries: DeliveryObservation[] = []
@@ -2381,7 +3665,7 @@ async function fetchSessionDeliveries(
   const messages = await collectMessagePages(async (cursor) => {
     const page = expectOk(
       await sendShape(client, sessionMessageRequest(sessionID, cursor)),
-      "mission-delivery",
+      phase,
       "session messages",
     )
     return page.body
@@ -2398,6 +3682,7 @@ async function waitForCoordinator(
   directory: string,
   mainSessionID: string,
   timeoutMs = MISSION_COORDINATOR_TIMEOUT_MS,
+  phase = "mission-coordinator",
 ): Promise<SessionObservation> {
   const deadline = Date.now() + timeoutMs
   let last = 0
@@ -2410,14 +3695,14 @@ async function waitForCoordinator(
     if (coordinators.length === 1) return coordinators[0]!
     if (coordinators.length > 1) {
       throw new SmokeError(
-        "mission-coordinator",
+        phase,
         `expected one coordinator session, found ${coordinators.length}`,
       )
     }
     await sleep(500)
   }
   throw new SmokeError(
-    "mission-coordinator",
+    phase,
     `orca_delegate did not create a ${COORDINATOR_AGENT} session in time (${last} found)`,
   )
 }
@@ -2426,6 +3711,7 @@ async function waitForMainIdle(
   client: HttpClient,
   sessionID: string,
   timeoutMs = 120_000,
+  phase = "mission-busy",
 ): Promise<SessionObservation> {
   const deadline = Date.now() + timeoutMs
   let last: SessionObservation | undefined
@@ -2435,9 +3721,72 @@ async function waitForMainIdle(
     await sleep(250)
   }
   throw new SmokeError(
-    "mission-busy",
+    phase,
     `main session never became idle after its delegation turn (busy=${last?.time.busy ?? "none"})`,
   )
+}
+
+/**
+ * The decision delivery wakes main for a legitimate turn. Wait for that turn to
+ * finish without trusting the stale pre-decision idle: either a newer busy
+ * watermark completed, or main already produced an assistant message after the
+ * decision (it can be processed inside the delegation turn). Prompt 2 must not
+ * be queued into a busy decision turn.
+ */
+async function waitForMainDecisionTurn(
+  client: HttpClient,
+  sessionID: string,
+  afterBusy: number,
+  decisionID: string,
+  timeoutMs = DECISION_MAIN_TURN_TIMEOUT_MS,
+): Promise<SessionObservation> {
+  const deadline = Date.now() + timeoutMs
+  let last: SessionObservation | undefined
+  while (Date.now() < deadline) {
+    last = await fetchSessionInfo(client, sessionID)
+    if (isSessionIdle(last)) {
+      const busy = last.time.busy
+      const newerTurn = busy !== undefined && busy > afterBusy
+      const messages = newerTurn
+        ? undefined
+        : await collectMessagePages(async (cursor) => {
+            const page = expectOk(
+              await sendShape(client, sessionMessageRequest(sessionID, cursor)),
+              "decision-main-isolation",
+              "session messages",
+            )
+            return page.body
+          })
+      if (
+        newerTurn ||
+        (messages !== undefined &&
+          decisionHasAssistantAfter(messages.items, decisionID))
+      ) {
+        return last
+      }
+    }
+    await sleep(250)
+  }
+  throw new SmokeError(
+    "decision-main-isolation",
+    `main never finished a turn on the decision delivery (busy=${last?.time.busy ?? "none"}, ` +
+      `idle=${last?.time.idle ?? "none"}, after=${afterBusy})`,
+  )
+}
+
+async function readMissionRuns(
+  client: HttpClient,
+  directory: string,
+  coordinatorSessionID: string,
+  phase = "mission-state",
+): Promise<RunLike[] | undefined> {
+  const result = await rpc(client, "state", directory, { rootSessionID: coordinatorSessionID }, 10_000)
+  if (result.status !== 200) {
+    throw new SmokeError(phase, `state RPC returned ${result.status} (${rpcErrorLabel(result.body)})`)
+  }
+  const output = rpcOutput(result.body)
+  if (!isRecord(output) || !Array.isArray(output.runs)) return undefined
+  return output.runs as RunLike[]
 }
 
 async function readMissionRun(
@@ -2445,17 +3794,11 @@ async function readMissionRun(
   directory: string,
   coordinatorSessionID: string,
 ): Promise<RunLike | undefined> {
-  const result = await rpc(client, "state", directory, { rootSessionID: coordinatorSessionID }, 10_000)
-  if (result.status !== 200) {
-    throw new SmokeError("mission-state", `state RPC returned ${result.status} (${rpcErrorLabel(result.body)})`)
-  }
-  const output = rpcOutput(result.body)
-  if (!isRecord(output) || !Array.isArray(output.runs)) return undefined
-  const runs = output.runs as RunLike[]
-  if (runs.length > 1) {
+  const runs = await readMissionRuns(client, directory, coordinatorSessionID)
+  if (runs !== undefined && runs.length > 1) {
     throw new SmokeError("mission-state", `expected one mission run, found ${runs.length}`)
   }
-  return runs[0]
+  return runs?.[0]
 }
 
 interface MissionObservation {
@@ -2557,6 +3900,225 @@ async function waitForMission(
     await sleep(1000)
   }
   throw new SmokeError("mission-timeout", `mission did not complete in time (${last})`)
+}
+
+interface DecisionObservation {
+  runs: RunLike[]
+  counts: DecisionDeliveryCounts
+  builderSessionIDs: string[]
+  /** Raw merged-channel observations, saved for offline replay. */
+  deliveries: DeliveryObservation[]
+}
+
+type DecisionObserver = (
+  runs: readonly RunLike[],
+  builderSessionIDs: readonly string[],
+) => void
+
+function builderSessionIDsFrom(
+  runs: readonly RunLike[],
+  sessions: readonly SessionObservation[],
+  coordinatorSessionID: string,
+): string[] {
+  return [
+    ...new Set([
+      ...runs
+        .flatMap((run) => run.orders ?? [])
+        .map((order) => order.childSessionID)
+        .filter((id): id is string => typeof id === "string"),
+      ...sessions
+        .filter(
+          (session) =>
+            session.parentID === coordinatorSessionID &&
+            session.agent === DECISION_MISSION_AGENT,
+        )
+        .map((session) => session.id),
+    ]),
+  ]
+}
+
+async function observeDecision(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompts: readonly string[],
+  recorder: EventRecorder,
+): Promise<DecisionObservation> {
+  const runs =
+    (await readMissionRuns(client, scratch, coordinatorSessionID, "decision-state")) ?? []
+  const sessions = await fetchSessionList(client, scratch)
+  const builderSessionIDs = builderSessionIDsFrom(runs, sessions, coordinatorSessionID)
+  const deliveries = [
+    ...deliveriesFromEvents(recorder.events),
+    ...(await fetchSessionDeliveries(client, coordinatorSessionID, "decision-delivery")),
+    ...(await fetchSessionDeliveries(client, mainSessionID, "decision-delivery")),
+  ]
+  const counts = countDecisionDeliveries({
+    mainSessionID,
+    coordinatorSessionID,
+    builderSessionIDs,
+    deliveries,
+    rootPrompts,
+  })
+  return { runs, builderSessionIDs, counts, deliveries }
+}
+
+/** A timeout must say what each run and order looked like, not just counts. */
+function decisionRunStatus(runs: readonly RunLike[]): string {
+  if (runs.length === 0) return "runs=none"
+  // `orca.state` exposes unattributed per run (not per order); include it once
+  // per run so an attribution failure is visible alongside each order's status.
+  return runs
+    .map((run) => {
+      const orders = run.orders
+        .map(
+          (order) =>
+            `${order.id}:stage=${order.stage},stale=${order.stale === true},` +
+            `verdict=${order.verdict ?? "none"},reasons=${(order.reasons ?? []).join(" | ") || "none"}`,
+        )
+        .join(";")
+      const unattributed = (run.unattributed ?? []).join(",") || "none"
+      return `run=${run.id},unattributed=${unattributed},orders=[${orders}]`
+    })
+    .join(" ")
+}
+
+/**
+ * Wait for the decision delivery to main plus the first worker completion at the
+ * coordinator, without any answer, nudge, or final. The mission `state` field
+ * (`needs-decision`) is NOT observable here: the `orca.state` RPC exposes only
+ * run ledger views (orders/decisions per run), and diagnostics export mission
+ * counts without mission state. We assert the observable consequences instead.
+ */
+async function waitForDecisionOpen(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompt: string,
+  recorder: EventRecorder,
+  observe?: DecisionObserver,
+): Promise<{ decision: DecisionIdentity; counts: DecisionDeliveryCounts; builderSessionIDs: string[] }> {
+  const deadline = Date.now() + DECISION_OPEN_TIMEOUT_MS
+  let last = "no decision delivery"
+  while (Date.now() < deadline) {
+    const { runs, builderSessionIDs, counts } = await observeDecision(
+      client,
+      scratch,
+      mainSessionID,
+      coordinatorSessionID,
+      [rootPrompt],
+      recorder,
+    )
+    observe?.(runs, builderSessionIDs)
+    assertDecisionProgress(counts, "open")
+    assertDecisionOpenScope(runs, builderSessionIDs)
+    last =
+      `decisions=${counts.mainDecisions} answers=${counts.coordinatorAnswers} ` +
+      `workers=${counts.coordinatorWorkerCompletions}/${builderSessionIDs.length} ` +
+      `nudges=${counts.coordinatorNudges} ${decisionRunStatus(runs)}`
+    if (
+      counts.mainDecisions === 1 &&
+      counts.decision !== undefined &&
+      counts.coordinatorWorkerCompletions >= 1
+    ) {
+      assertDecisionOpenScope(runs, builderSessionIDs, { requireOne: true })
+      return { decision: counts.decision, counts, builderSessionIDs }
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError("decision-timeout", `decision did not open in time (${last})`)
+}
+
+/**
+ * Poll after prompt 2. Excess runs/orders/workers and a terminal failed verdict
+ * fail fast; stale or unverified orders are transient because the coordinator
+ * may still be verifying the other run. The final fingerprint must match for
+ * both runs, so a stale one will not satisfy the completion predicate.
+ */
+async function waitForDecisionComplete(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompts: readonly string[],
+  recorder: EventRecorder,
+  observe?: DecisionObserver,
+): Promise<DecisionObservation> {
+  const deadline = Date.now() + DECISION_COMPLETE_TIMEOUT_MS
+  let last = "no runs"
+  while (Date.now() < deadline) {
+    const { runs, builderSessionIDs, counts, deliveries } = await observeDecision(
+      client,
+      scratch,
+      mainSessionID,
+      coordinatorSessionID,
+      rootPrompts,
+      recorder,
+    )
+    observe?.(runs, builderSessionIDs)
+    assertDecisionProgress(counts, "complete")
+    if (runs.length > 2) {
+      throw new SmokeError(
+        "decision-workers",
+        `the coordinator created ${runs.length} runs, expected exactly 2`,
+      )
+    }
+    for (const run of runs) {
+      if (run.orders.length > 1) {
+        throw new SmokeError(
+          "decision-workers",
+          `run ${run.id} holds ${run.orders.length} orders, expected at most 1`,
+        )
+      }
+      for (const order of run.orders) {
+        if (order.stage === "failed" || order.verdict === "failed") {
+          throw new SmokeError(
+            "decision-state",
+            `run ${run.id} order ${order.id} is failed: ${(order.reasons ?? []).join(" | ") || "no reason"}`,
+          )
+        }
+      }
+    }
+    if (counts.coordinatorWorkerCompletions > builderSessionIDs.length) {
+      throw new SmokeError(
+        "decision-workers",
+        `coordinator received ${counts.coordinatorWorkerCompletions} worker completions ` +
+          `from ${builderSessionIDs.length} builder sessions`,
+      )
+    }
+
+    const runsVerified =
+      runs.length === 2 &&
+      runs.every(
+        (run) =>
+          run.orders.length === 1 &&
+          run.orders[0]!.stage === "verified" &&
+          run.orders[0]!.verdict === "verified" &&
+          run.orders[0]!.stale !== true,
+      )
+    last =
+      `runs=${runs.length} verified=${runsVerified} ` +
+      `answers=${counts.coordinatorAnswers} decisions=${counts.mainDecisions} ` +
+      `final=${counts.mainFinal} workers=${counts.coordinatorWorkerCompletions}/${builderSessionIDs.length} ` +
+      decisionRunStatus(runs)
+    if (
+      runsVerified &&
+      builderSessionIDs.length === 2 &&
+      counts.mainDecisions === 1 &&
+      counts.coordinatorAnswers === 1 &&
+      counts.coordinatorWorkerCompletions === 2 &&
+      counts.mainFinal === 1 &&
+      counts.mainFinalOutcome === "verified" &&
+      counts.mainUnsolicited === 2 &&
+      counts.mainOther === 0
+    ) {
+      return { runs, counts, builderSessionIDs, deliveries }
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError("decision-timeout", `decision did not complete in time (${last})`)
 }
 
 async function runMission(
@@ -2694,6 +4256,305 @@ async function runMission(
       runID,
       providerInvocations: budget.used,
       deliveries: counts,
+      doctor: {
+        ok: doctor.ok,
+        checks: doctor.checks.map((check) => ({
+          name: check.name,
+          ok: check.ok,
+          ...(check.code !== undefined ? { code: check.code } : {}),
+        })),
+      },
+      state: await safeStateSummary(client, scratch, coordinatorSessionID ?? session.id),
+      diagnostics: await safeDiagnosticsSummary(client, scratch),
+    }
+    await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
+      () => undefined,
+    )
+    throw error
+  } finally {
+    recorder.stop()
+  }
+}
+
+/**
+ * Save the exact observations that produced a decision verdict. On failure the
+ * same file sits beside the scrubbed retained database, so `--replay` can check
+ * the classification without another provider call.
+ */
+async function writeDecisionObservation(
+  scratch: string,
+  dump: DecisionReplayDump,
+): Promise<void> {
+  await writeFile(
+    join(scratch, "decision-observation.json"),
+    `${JSON.stringify(dump, null, 2)}\n`,
+  ).catch(() => undefined)
+}
+
+async function runDecision(
+  client: HttpClient,
+  scratch: string,
+  handle: ServerHandle,
+): Promise<void> {
+  const doctor = await waitForDoctor(client, scratch)
+  const session = await createRootSession(client, scratch)
+  const budget = new ProviderBudget(DECISION_PROVIDER_BUDGET)
+  const prompt = decisionPrompt()
+  let coordinatorSessionID: string | undefined
+  let runIDs: string[] = []
+  let counts: DecisionDeliveryCounts | undefined
+  let decision: DecisionIdentity | undefined
+  let mainBusyAtIdle = 0
+  let builderSessionIDs: string[] = []
+  const recorder = await startEventRecorder(client)
+
+  try {
+    budget.spend("decision root prompt")
+    await sendPrompt(client, session.id, prompt, "decision-root")
+
+    const mainIdle = await waitForMainIdle(client, session.id)
+    mainBusyAtIdle = mainIdle.time.busy ?? 0
+
+    const coordinator = await waitForCoordinator(
+      client,
+      scratch,
+      session.id,
+      DECISION_COORDINATOR_TIMEOUT_MS,
+      "decision-coordinator",
+    )
+    coordinatorSessionID = coordinator.id
+
+    const open = await waitForDecisionOpen(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      prompt,
+      recorder,
+      (runs, builders) => {
+        runIDs = runs.map((run) => run.id)
+        builderSessionIDs = [...builders]
+      },
+    )
+    decision = open.decision
+    counts = open.counts
+    assertDecisionOpen(counts)
+
+    // The decision delivery legitimately wakes main. Wait for that turn's busy
+    // watermark to finish before prompt 2, so the pre-decision idle cannot pass.
+    await waitForMainDecisionTurn(client, session.id, mainBusyAtIdle, decision.decisionID)
+
+    // M2: re-read immediately before spending prompt 2. The decision must still
+    // be open: no early answer and no early nudge, even if something raced.
+    const rechecked = await observeDecision(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      [prompt],
+      recorder,
+    )
+    counts = rechecked.counts
+    builderSessionIDs = [...rechecked.builderSessionIDs]
+    runIDs = rechecked.runs.map((run) => run.id)
+    assertDecisionOpen(counts)
+    assertDecisionOpenScope(rechecked.runs, rechecked.builderSessionIDs, { requireOne: true })
+
+    const answerPrompt = decisionAnswerPrompt(decision.missionID, decision.decisionID)
+    budget.spend("decision answer prompt")
+    await sendPrompt(client, session.id, answerPrompt, "decision-answer")
+
+    const observed = await waitForDecisionComplete(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      [prompt, answerPrompt],
+      recorder,
+      (runs, builders) => {
+        runIDs = runs.map((run) => run.id)
+        builderSessionIDs = [...builders]
+      },
+    )
+    runIDs = observed.runs.map((run) => run.id)
+    counts = observed.counts
+    builderSessionIDs = observed.builderSessionIDs
+
+    assertDecisionComplete(
+      counts,
+      decision.decisionID,
+      DECISION_ANSWER,
+      builderSessionIDs,
+    )
+    assertDecisionRuns(observed.runs)
+
+    const answerPromptForDump = decisionAnswerPrompt(decision.missionID, decision.decisionID)
+    await writeDecisionObservation(scratch, {
+      scenario: "decision",
+      stage: "complete",
+      mainSessionID: session.id,
+      coordinatorSessionID: coordinator.id,
+      builderSessionIDs,
+      rootPrompts: [prompt, answerPromptForDump],
+      missionID: decision.missionID,
+      decisionID: decision.decisionID,
+      answer: DECISION_ANSWER,
+      runIDs,
+      runs: observed.runs,
+      deliveries: observed.deliveries,
+    })
+
+    for (const [file, line] of [
+      [DECISION_A_FILE, DECISION_A_LINE],
+      [DECISION_B_FILE, DECISION_B_LINE],
+    ] as const) {
+      const content = await readFile(join(scratch, file), "utf8").catch(() => undefined)
+      if (content === undefined) {
+        throw new SmokeError("decision-files", `${file} does not exist`)
+      }
+      if (content !== `${line}\n` && content !== line) {
+        throw new SmokeError("decision-files", `${file} does not contain exactly its expected line`)
+      }
+    }
+
+    const exported = assertDiagnosticsEnvelope(
+      await exportDiagnostics(client, scratch),
+      forbiddenValues(scratch, handle, [
+        session.id,
+        coordinator.id,
+        ...builderSessionIDs,
+        decision.missionID,
+        decision.decisionID,
+        DECISION_DELEGATE_MARKER,
+        DECISION_A_LINE,
+        DECISION_B_LINE,
+        DECISION_A_CHECK,
+      ]),
+    )
+    assertSetupEvents(exported.events)
+    if (exported.dropped !== 0) {
+      throw new SmokeError("decision-diagnostics", `diagnostics dropped ${exported.dropped} events`)
+    }
+    if (exported.truncated) {
+      throw new SmokeError("decision-diagnostics", "diagnostics export was truncated")
+    }
+    const diagnosticCounts = assertDecisionDiagnostics(exported.events, runIDs)
+    budget.assert()
+
+    await writeFile(
+      join(scratch, "result.json"),
+      `${JSON.stringify(
+        {
+          scenario: "decision",
+          verdict: "verified",
+          mainSessionID: session.id,
+          coordinatorSessionID: coordinator.id,
+          missionID: decision.missionID,
+          decisionID: decision.decisionID,
+          answer: DECISION_ANSWER,
+          builderSessionIDs,
+          runIDs,
+          files: [DECISION_A_FILE, DECISION_B_FILE],
+          deliveries: counts,
+          mainBusyAtIdle,
+          diagnostics: {
+            enabled: exported.enabled,
+            events: exported.events.length,
+            total: exported.total,
+            dropped: exported.dropped,
+            ...diagnosticCounts,
+          },
+          providerInvocations: budget.used,
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
+    console.log("decision: verified (2 runs, 2 builder orders, 2 files)")
+    console.log(`main: ${session.id}`)
+    console.log(`coordinator: ${coordinator.id}`)
+    console.log(`mission: ${decision.missionID} decision: ${decision.decisionID}`)
+    console.log(`runs: ${runIDs.join(", ")}`)
+    console.log(
+      `coordinator worker completions: ${counts.coordinatorWorkerCompletions}/2, ` +
+        `answers=${counts.coordinatorAnswers}, nudges=${counts.coordinatorNudges}`,
+    )
+    console.log(
+      `main unsolicited deliveries: ${counts.mainUnsolicited} ` +
+        `(decision=${counts.mainDecisions}, ` +
+        `final=${counts.mainFinal} ${counts.mainFinalOutcome ?? "unrecognized"}, ` +
+        `worker=${counts.mainWorkerCompletions}, ` +
+        `coordinator-idle=${counts.mainCoordinatorIdle}, ` +
+        `stalled=${counts.mainStalled}, failed=${counts.mainFailed}, ` +
+        `other=${counts.mainOther})`,
+    )
+    console.log(
+      `files: ${DECISION_A_FILE}, ${DECISION_B_FILE} exact lines present ` +
+        `(${DECISION_A_LINE}; ${DECISION_B_LINE})`,
+    )
+    console.log(
+      `diagnostics: enabled, ${exported.events.length} events, ` +
+        `dispatch.ok=${diagnosticCounts.dispatch} (1 order each), ` +
+        `verify.ok=${diagnosticCounts.verify}, dropped=${exported.dropped}`,
+    )
+    console.log(`host events observed: ${recorder.events.length}`)
+    console.log(`scratch: ${scratch}`)
+  } catch (error) {
+    const phase = error instanceof SmokeError ? error.phase : "unknown"
+    const message = error instanceof SmokeError ? error.message : "unexpected error"
+    if (coordinatorSessionID !== undefined) {
+      try {
+        const rootPrompts =
+          decision === undefined
+            ? [prompt]
+            : [prompt, decisionAnswerPrompt(decision.missionID, decision.decisionID)]
+        const seen = await observeDecision(
+          client,
+          scratch,
+          session.id,
+          coordinatorSessionID,
+          rootPrompts,
+          recorder,
+        )
+        await writeDecisionObservation(scratch, {
+          scenario: "decision",
+          stage: "failure",
+          mainSessionID: session.id,
+          coordinatorSessionID,
+          builderSessionIDs: seen.builderSessionIDs,
+          rootPrompts,
+          ...(decision !== undefined
+            ? {
+                missionID: decision.missionID,
+                decisionID: decision.decisionID,
+                answer: DECISION_ANSWER,
+              }
+            : {}),
+          runIDs: seen.runs.map((run) => run.id),
+          runs: seen.runs,
+          deliveries: seen.deliveries,
+        })
+      } catch {
+        // Best effort: the server may already be gone. The retained scrubbed
+        // database and failure.json still exist.
+      }
+    }
+    const evidence = {
+      scenario: "decision",
+      phase,
+      message,
+      mainSessionID: session.id,
+      coordinatorSessionID,
+      missionID: decision?.missionID,
+      decisionID: decision?.decisionID,
+      answer: DECISION_ANSWER,
+      runIDs,
+      builderSessionIDs,
+      providerInvocations: budget.used,
+      deliveries: counts,
+      mainBusyAtIdle,
       doctor: {
         ok: doctor.ok,
         checks: doctor.checks.map((check) => ({
@@ -2949,15 +4810,23 @@ async function runWorktree(
 
 async function runScenario(scenario: Scenario): Promise<string> {
   const scratch = await createScratch()
+  activeScratch = scratch
+  activeScenario = scenario
   let handle: ServerHandle | undefined
   let client: HttpClient | undefined
+  let credentialSecretsForLog: readonly string[] = []
+  let failed = false
 
   try {
-    handle = await startServer(scratch)
+    // Refuse before credentials are prepared or a child is spawned.
+    assertServerIsolation(scratch, buildServerEnv(scratch))
+    credentialSecretsForLog = await prepareProviderCredentials(scenario, scratch)
+    handle = await startServer(scratch, "server.log", credentialSecretsForLog)
     activeHandle = handle
     await waitForAnnouncement(handle)
     client = makeClient(handle)
     await waitForHttp(client)
+    await assertNoPreexistingSessions(client, scratch)
 
     const restart: RestartServer = async () => {
       if (handle === undefined) throw new SmokeError("server", "no server to restart")
@@ -2966,7 +4835,7 @@ async function runScenario(scenario: Scenario): Promise<string> {
       await stopServer(previous)
       await redactServerLog(previous)
       // A separate log keeps the first announcement from being mistaken for the new one.
-      handle = await startServer(scratch, "server-restart.log")
+      handle = await startServer(scratch, "server-restart.log", credentialSecretsForLog)
       activeHandle = handle
       await waitForAnnouncement(handle)
       client = makeClient(handle)
@@ -2978,6 +4847,8 @@ async function runScenario(scenario: Scenario): Promise<string> {
       await runDoctor(client, scratch, handle)
     } else if (scenario === "mission") {
       await runMission(client, scratch, handle)
+    } else if (scenario === "decision") {
+      await runDecision(client, scratch, handle)
     } else if (scenario === "canonical") {
       await runCanonical(client, scratch, handle)
     } else {
@@ -2985,6 +4856,7 @@ async function runScenario(scenario: Scenario): Promise<string> {
     }
     return scratch
   } catch (error) {
+    failed = true
     if (error instanceof SmokeError) {
       // runCanonical writes a richer evidence file before rethrowing. Do not
       // replace it with this smaller scenario-level summary.
@@ -3015,20 +4887,43 @@ async function runScenario(scenario: Scenario): Promise<string> {
     await stopServer(handle)
     if (handle !== undefined) await redactServerLog(handle)
     if (activeHandle === handle) activeHandle = undefined
+
+    // Success deletes the disposable database; failure keeps it for offline
+    // debugging after scrubbing every credential row and byte.
+    const cleanup = await cleanupScratchCredentials(scenario, scratch, failed)
+    if (failed && cleanup.retainedDatabase !== undefined) {
+      await recordRetainedDatabase(scratch, cleanup.retainedDatabase)
+    }
+    if (activeScratch === scratch) {
+      activeScratch = undefined
+      activeScenario = undefined
+    }
   }
 }
 
 let activeHandle: ServerHandle | undefined
+let activeScratch: string | undefined
+let activeScenario: Scenario | undefined
 let shuttingDown = false
 
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
   const handle = activeHandle
+  const scratch = activeScratch
+  const scenario = activeScenario
   activeHandle = undefined
+  activeScratch = undefined
+  activeScenario = undefined
   if (handle !== undefined) {
     await stopServer(handle)
     await redactServerLog(handle)
+  }
+  if (scratch !== undefined && scenario !== undefined) {
+    const cleanup = await cleanupScratchCredentials(scenario, scratch, true)
+    if (cleanup.retainedDatabase !== undefined) {
+      await recordRetainedDatabase(scratch, cleanup.retainedDatabase)
+    }
   }
   process.exit(signal === "SIGINT" ? 130 : 143)
 }
@@ -3036,11 +4931,14 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
 export interface ParsedScenario {
   scenario?: Scenario
   help: boolean
+  /** Offline decision-dump replay path; no server or provider call. */
+  replay?: string
 }
 
 /** Pure argument parser so help and errors are unit-testable. */
 export function parseScenarioArg(argv: string[]): ParsedScenario {
   let scenario: string | undefined
+  let replay: string | undefined
   let help = false
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!
@@ -3049,6 +4947,17 @@ export function parseScenarioArg(argv: string[]): ParsedScenario {
       index += 1
     } else if (arg.startsWith("--scenario=")) {
       scenario = arg.slice("--scenario=".length)
+    } else if (arg === "--replay") {
+      replay = argv[index + 1]
+      index += 1
+      if (replay === undefined) {
+        throw new SmokeError("args", "--replay requires a decision-observation.json path")
+      }
+    } else if (arg.startsWith("--replay=")) {
+      replay = arg.slice("--replay=".length)
+      if (replay.length === 0) {
+        throw new SmokeError("args", "--replay requires a decision-observation.json path")
+      }
     } else if (arg === "--help" || arg === "-h") {
       help = true
     } else {
@@ -3056,13 +4965,18 @@ export function parseScenarioArg(argv: string[]): ParsedScenario {
     }
   }
   if (help) return { help: true }
+  if (replay !== undefined) return { help: false, replay }
   if (
     scenario !== "doctor" &&
     scenario !== "mission" &&
+    scenario !== "decision" &&
     scenario !== "canonical" &&
     scenario !== "worktree"
   ) {
-    throw new SmokeError("args", "use --scenario doctor, mission, canonical, or worktree")
+    throw new SmokeError(
+      "args",
+      "use --scenario doctor, mission, decision, canonical, or worktree",
+    )
   }
   return { scenario, help: false }
 }
@@ -3077,34 +4991,87 @@ export function legacyScenarioMessage(scenario: Scenario): string {
   )
 }
 
-function printUsage(): void {
-  console.log("Usage: bun run smoke:host -- --scenario doctor|mission|canonical|worktree")
-  console.log("  doctor     no provider calls")
-  console.log("  mission    hard budget: 1 harness prompt to main; it delegates to a")
-  console.log("             coordinator with two independent orca-builder orders. The")
-  console.log("             coordinator and workers then spend their own provider calls.")
-  console.log("  canonical  LEGACY-INCOMPATIBLE: exits with an explanatory error")
-  console.log("  worktree   LEGACY-INCOMPATIBLE: exits with an explanatory error")
+/** The usage block, kept pure so tests can assert the documented budgets. */
+export function usageText(): string[] {
+  return [
+    "Usage: bun run smoke:host -- --scenario doctor|mission|decision|canonical|worktree",
+    "       bun run smoke:host -- --replay <decision-observation.json>",
+    "  doctor     no provider calls",
+    "  mission    hard budget: 1 harness prompt to main; it delegates to a",
+    "             coordinator with two independent orca-builder orders. The",
+    "             coordinator and workers then spend their own provider calls.",
+    "  decision   hard budget: 2 harness prompts to main; the first delegates",
+    "             a mission that dispatches one builder and escalates one",
+    "             decision; the second answers `beta`, then a second builder",
+    "             runs and the coordinator escalates one verified final.",
+    "  canonical  LEGACY-INCOMPATIBLE: exits with an explanatory error",
+    "  worktree   LEGACY-INCOMPATIBLE: exits with an explanatory error",
+  ]
 }
 
-function parseScenario(argv: string[]): Scenario {
+function printUsage(): void {
+  for (const line of usageText()) console.log(line)
+}
+
+/** Print an offline replay verdict; no server or provider call is made. */
+export async function replayDecisionFile(path: string): Promise<void> {
+  let value: unknown
+  try {
+    value = JSON.parse(await readFile(path, "utf8")) as unknown
+  } catch {
+    throw new SmokeError("replay", `could not read the replay dump at ${path}`)
+  }
+  const { counts, stage } = replayDecisionDump(value)
+  console.log(`replay: ${stage ?? "classification"} (${path})`)
+  console.log(
+    `main unsolicited deliveries: ${counts.mainUnsolicited} ` +
+      `(decision=${counts.mainDecisions}, ` +
+      `final=${counts.mainFinal} ${counts.mainFinalOutcome ?? "unrecognized"}, ` +
+      `worker=${counts.mainWorkerCompletions}, ` +
+      `coordinator-idle=${counts.mainCoordinatorIdle}, ` +
+      `stalled=${counts.mainStalled}, failed=${counts.mainFailed}, ` +
+      `other=${counts.mainOther})`,
+  )
+  console.log(
+    `coordinator worker completions: ${counts.coordinatorWorkerCompletions}, ` +
+      `answers=${counts.coordinatorAnswers}, nudges=${counts.coordinatorNudges}`,
+  )
+}
+
+function parseScenario(argv: string[]): ParsedScenario {
   const parsed = parseScenarioArg(argv)
   if (parsed.help) {
     printUsage()
     process.exit(0)
   }
-  return parsed.scenario!
+  return parsed
 }
 
 async function main(): Promise<void> {
-  let scenario: Scenario
+  let parsed: ParsedScenario
   try {
-    scenario = parseScenario(process.argv.slice(2))
+    parsed = parseScenario(process.argv.slice(2))
   } catch (error) {
     console.error(`smoke: ${error instanceof SmokeError ? error.message : "invalid arguments"}`)
     process.exitCode = 2
     return
   }
+
+  if (parsed.replay !== undefined) {
+    try {
+      await replayDecisionFile(parsed.replay)
+    } catch (error) {
+      if (error instanceof SmokeError) {
+        console.error(`smoke: replay failed at ${error.phase}: ${error.message}`)
+      } else {
+        console.error("smoke: replay failed: unexpected error")
+      }
+      process.exitCode = 1
+    }
+    return
+  }
+
+  const scenario = parsed.scenario!
 
   if (LEGACY_SCENARIOS.has(scenario)) {
     console.error(`smoke: ${legacyScenarioMessage(scenario)}`)

@@ -39,7 +39,9 @@ import type {
   Run,
   Stage,
   StorageLike,
+  TokenBreakdown,
 } from "./types.ts"
+import { sessionCost } from "./usage.ts"
 
 const RUN_PREFIX = "orca/run/"
 const ACTIVE_PREFIX = "orca/active/"
@@ -713,6 +715,8 @@ export class StorageLedger implements PanelLedgerStore {
       // run of work, so old totals and an old resolved model must not follow it.
       if (childChanged) {
         if (!Object.hasOwn(patch, "tokens")) order.tokens = undefined
+        if (!Object.hasOwn(patch, "usage")) order.usage = undefined
+        if (!Object.hasOwn(patch, "cost")) order.cost = undefined
         if (!Object.hasOwn(patch, "sessionModel")) order.sessionModel = undefined
       }
 
@@ -747,6 +751,8 @@ export class StorageLedger implements PanelLedgerStore {
       // yet and the previous child's totals must not be attributed to it.
       if (childChanged) {
         if (!patch || !Object.hasOwn(patch, "tokens")) order.tokens = undefined
+        if (!patch || !Object.hasOwn(patch, "usage")) order.usage = undefined
+        if (!patch || !Object.hasOwn(patch, "cost")) order.cost = undefined
         if (!patch || !Object.hasOwn(patch, "sessionModel")) {
           order.sessionModel = undefined
         }
@@ -1034,7 +1040,40 @@ export class StorageLedger implements PanelLedgerStore {
   }
 }
 
-/** Ensure only JSON-safe values reach storage. */
+/**
+ * Validate a persisted five-part breakdown. Unlike the host's `TokenUsageInfo`
+ * this is already flattened to `cacheRead`/`cacheWrite`; a malformed part drops
+ * the whole breakdown rather than zero-filling it.
+ */
+function storedTokenBreakdown(value: unknown): TokenBreakdown | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const raw = value as Partial<TokenBreakdown>
+  const parts = [
+    raw.input,
+    raw.output,
+    raw.reasoning,
+    raw.cacheRead,
+    raw.cacheWrite,
+  ]
+  if (
+    !parts.every(
+      (part) => typeof part === "number" && Number.isFinite(part) && part >= 0,
+    )
+  ) {
+    return undefined
+  }
+  return {
+    input: raw.input as number,
+    output: raw.output as number,
+    reasoning: raw.reasoning as number,
+    cacheRead: raw.cacheRead as number,
+    cacheWrite: raw.cacheWrite as number,
+  }
+}
+
+/**
+ * Ensure only JSON-safe values reach storage.
+ */
 function toJson(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value)) as unknown
 }
@@ -1064,6 +1103,12 @@ function normalizeRun(run: Run): Run {
     ) {
       delete order.tokens
     }
+    const usage = storedTokenBreakdown(order.usage)
+    if (usage === undefined) delete order.usage
+    else order.usage = usage
+    const cost = sessionCost(order.cost)
+    if (cost === undefined) delete order.cost
+    else order.cost = cost
     if (typeof order.sessionModel !== "string" || order.sessionModel.trim() === "") {
       delete order.sessionModel
     }

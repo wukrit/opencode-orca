@@ -12,7 +12,7 @@ import type { OrcaContext } from "./context.ts"
 import type { Order, ReportStatus, Run, Stage } from "./types.ts"
 import type { LedgerStore } from "./types.ts"
 import { emitDiagnostic } from "./diagnostics.ts"
-import { formatModelRef, persistSessionUsage, tokenTotal } from "./usage.ts"
+import { formatModelRef, mergeSessionUsage, persistSessionUsage, usageFromSession } from "./usage.ts"
 
 const MAX_NOTE = 500
 const MAX_PENDING_REPORTS = 100
@@ -1183,18 +1183,20 @@ export async function trackSessions(
     if (type === "session.usage.updated") {
       const childSessionID = data?.sessionID as string | undefined
       if (!childSessionID) return
-      // The host reports an absolute per-session total, so a duplicate event is
-      // idempotent and must replace a stored value rather than add to it.
-      const tokens = tokenTotal(data?.tokens)
-      if (tokens === undefined) return
+      // The host reports an absolute per-session total and cost, so a duplicate
+      // event is idempotent and must replace stored values rather than add to
+      // them. Unknown tokens and an absent cost stay unknown.
+      const incoming = usageFromSession({
+        tokens: data?.tokens,
+        cost: data?.cost,
+      })
+      if (incoming.tokens === undefined && incoming.cost === undefined) return
 
       const found = await store.findByChild(childSessionID)
-      if (
-        !found ||
-        (found.order.tokens !== undefined && found.order.tokens >= tokens)
-      ) {
-        return
-      }
+      if (!found) return
+      // Cheap early return: probe the same merge on a copy so a duplicate or
+      // stale event does not take the run's write queue.
+      if (!mergeSessionUsage({ ...found.order }, incoming)) return
 
       await store.update(found.run.id, (run) => {
         const order = run.orders.find(
@@ -1203,8 +1205,7 @@ export async function trackSessions(
             candidate.childSessionID === childSessionID,
         )
         if (!order) return
-        if (order.tokens !== undefined && order.tokens >= tokens) return
-        order.tokens = tokens
+        mergeSessionUsage(order, incoming)
       })
       return
     }

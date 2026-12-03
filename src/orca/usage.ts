@@ -14,28 +14,18 @@
  */
 
 import type { OrcaContext } from "./context.ts"
-import type { LedgerStore, Order, Run } from "./types.ts"
+import type { LedgerStore, Order, Run, TokenBreakdown } from "./types.ts"
 
-/** The actual model and total tokens a child session reports, when available. */
+/** The actual model and usage a child session reports, when available. */
 export interface SessionUsage {
   /** Actual model id in `provider/model#variant` form. */
   model?: string
   /** Total tokens: input + output + reasoning + cache read + cache write. */
   tokens?: number
-}
-
-/**
- * Validated host token usage. The shape mirrors `TokenUsageInfo`; it is local so
- * this module stays free of host imports and can be unit-tested in isolation.
- */
-interface TokenUsageInfo {
-  input: number
-  output: number
-  reasoning: number
-  cache: {
-    read: number
-    write: number
-  }
+  /** The host's five-part breakdown. Absent while unknown. */
+  usage?: TokenBreakdown
+  /** Host-reported cumulative USD cost. A real `0` is known; absent is unknown. */
+  cost?: number
 }
 
 /** Most child sessions one state request may hydrate. */
@@ -119,18 +109,33 @@ function count(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
 }
 
-/** Validate every normalized field before any of them can be summed. */
-function tokenUsage(value: unknown): TokenUsageInfo | undefined {
+/** Validate a host cost. A finite number >= 0 is known; anything else is unknown. */
+export function sessionCost(value: unknown): number | undefined {
+  return count(value) ? value : undefined
+}
+
+/**
+ * Validate the host's five-part usage object. Every field must be present and a
+ * finite number >= 0; a malformed object is unknown, not zero. A complete
+ * all-zero object is valid.
+ */
+export function tokenBreakdown(value: unknown): TokenBreakdown | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
-  const raw = value as Partial<TokenUsageInfo>
+  const raw = value as {
+    input?: unknown
+    output?: unknown
+    reasoning?: unknown
+    cache?: unknown
+  }
   const cache = raw.cache
   if (!cache || typeof cache !== "object" || Array.isArray(cache)) return undefined
+  const cached = cache as { read?: unknown; write?: unknown }
   if (
     !count(raw.input) ||
     !count(raw.output) ||
     !count(raw.reasoning) ||
-    !count(cache.read) ||
-    !count(cache.write)
+    !count(cached.read) ||
+    !count(cached.write)
   ) {
     return undefined
   }
@@ -138,8 +143,15 @@ function tokenUsage(value: unknown): TokenUsageInfo | undefined {
     input: raw.input,
     output: raw.output,
     reasoning: raw.reasoning,
-    cache: { read: cache.read, write: cache.write },
+    cacheRead: cached.read,
+    cacheWrite: cached.write,
   }
+}
+
+function breakdownTotal(usage: TokenBreakdown): number {
+  return (
+    usage.input + usage.output + usage.reasoning + usage.cacheRead + usage.cacheWrite
+  )
 }
 
 /**
@@ -147,11 +159,9 @@ function tokenUsage(value: unknown): TokenUsageInfo | undefined {
  * the host did not report a complete usage object; it is not zero.
  */
 export function tokenTotal(value: unknown): number | undefined {
-  const usage = tokenUsage(value)
+  const usage = tokenBreakdown(value)
   if (!usage) return undefined
-  return (
-    usage.input + usage.output + usage.reasoning + usage.cache.read + usage.cache.write
-  )
+  return breakdownTotal(usage)
 }
 
 /** Format a host `ModelRef` as the same `provider/model#variant` order input uses. */
@@ -174,40 +184,104 @@ export function formatModelRef(value: unknown): string | undefined {
 }
 
 /**
- * Read model and usage from a host `SessionInfo`. Missing or malformed fields are
- * omitted; a complete zero-token object remains `{ tokens: 0 }`.
+ * Read model, usage, and cost from a host `SessionInfo`. Missing or malformed
+ * fields are omitted; a complete zero-token object remains `{ tokens: 0 }` and a
+ * real zero cost remains `{ cost: 0 }`.
  */
 export function usageFromSession(session: unknown): SessionUsage {
   if (!session || typeof session !== "object" || Array.isArray(session)) return {}
-  const raw = session as { model?: unknown; tokens?: unknown }
+  const raw = session as { model?: unknown; tokens?: unknown; cost?: unknown }
   const model = formatModelRef(raw.model)
-  const tokens = tokenTotal(raw.tokens)
+  const usage = tokenBreakdown(raw.tokens)
+  const tokens = usage !== undefined ? breakdownTotal(usage) : undefined
+  const cost = sessionCost(raw.cost)
   return {
     ...(model !== undefined ? { model } : {}),
     ...(tokens !== undefined ? { tokens } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+    ...(cost !== undefined ? { cost } : {}),
   }
+}
+
+/**
+ * Merge one host report into an order. This is the single rule set shared by
+ * bind seeds, live usage events, hydration, and persistence:
+ *
+ * - a model only fills a gap; a newer selected-model event always wins;
+ * - every breakdown part is cumulative and only moves forward;
+ * - the total never regresses and, with a breakdown, is at least the merged sum;
+ * - cost only moves forward; a real 0 is stored, an absent cost is left alone;
+ * - missing or malformed fields stay unknown rather than becoming zero.
+ *
+ * Returns true when anything changed.
+ */
+export function mergeSessionUsage(order: Order, incoming: SessionUsage): boolean {
+  let changed = false
+
+  // A snapshot can fill a model the order does not know yet, but it must not
+  // replace one a newer `session.model.selected` event already recorded.
+  if (incoming.model !== undefined && order.sessionModel === undefined) {
+    order.sessionModel = incoming.model
+    changed = true
+  }
+
+  const incomingUsage = incoming.usage
+  if (incomingUsage !== undefined) {
+    const stored = order.usage
+    const merged: TokenBreakdown = {
+      input: stored ? Math.max(stored.input, incomingUsage.input) : incomingUsage.input,
+      output: stored ? Math.max(stored.output, incomingUsage.output) : incomingUsage.output,
+      reasoning: stored
+        ? Math.max(stored.reasoning, incomingUsage.reasoning)
+        : incomingUsage.reasoning,
+      cacheRead: stored
+        ? Math.max(stored.cacheRead, incomingUsage.cacheRead)
+        : incomingUsage.cacheRead,
+      cacheWrite: stored
+        ? Math.max(stored.cacheWrite, incomingUsage.cacheWrite)
+        : incomingUsage.cacheWrite,
+    }
+    if (
+      stored === undefined ||
+      merged.input !== stored.input ||
+      merged.output !== stored.output ||
+      merged.reasoning !== stored.reasoning ||
+      merged.cacheRead !== stored.cacheRead ||
+      merged.cacheWrite !== stored.cacheWrite
+    ) {
+      order.usage = merged
+      changed = true
+    }
+
+    // A stale legacy total can be higher than the first breakdown the host
+    // reports, so the total is the max of the two rather than the sum alone.
+    const total = breakdownTotal(merged)
+    if (order.tokens === undefined || total > order.tokens) {
+      order.tokens = total
+      changed = true
+    }
+  } else if (
+    incoming.tokens !== undefined &&
+    (order.tokens === undefined || incoming.tokens > order.tokens)
+  ) {
+    order.tokens = incoming.tokens
+    changed = true
+  }
+
+  if (
+    incoming.cost !== undefined &&
+    (order.cost === undefined || incoming.cost > order.cost)
+  ) {
+    order.cost = incoming.cost
+    changed = true
+  }
+
+  return changed
 }
 
 /** True when applying a session's stats changed the order. */
 export function applySessionUsage(order: Order, session: unknown): boolean {
-  const usage = usageFromSession(session)
-  let changed = false
-  // A snapshot can fill a model the order does not know yet, but it must not
-  // replace one a newer `session.model.selected` event already recorded.
-  if (usage.model !== undefined && order.sessionModel === undefined) {
-    order.sessionModel = usage.model
-    changed = true
-  }
-  // Token totals are cumulative for one child session. A stale snapshot or a
-  // late event may be lower than what is stored, so it only moves forward.
-  if (
-    usage.tokens !== undefined &&
-    (order.tokens === undefined || usage.tokens > order.tokens)
-  ) {
-    order.tokens = usage.tokens
-    changed = true
-  }
-  return changed
+  return mergeSessionUsage(order, usageFromSession(session))
 }
 
 /**
@@ -226,7 +300,13 @@ export async function persistSessionUsage(
 ): Promise<boolean> {
   if (signal?.aborted) return false
   const usage = usageFromSession(session)
-  if (usage.model === undefined && usage.tokens === undefined) return false
+  if (
+    usage.model === undefined &&
+    usage.tokens === undefined &&
+    usage.cost === undefined
+  ) {
+    return false
+  }
 
   let applied = false
   try {
@@ -237,7 +317,7 @@ export async function persistSessionUsage(
           candidate.id === orderID && candidate.childSessionID === childSessionID,
       )
       if (!order) return
-      applied = applySessionUsage(order, session)
+      applied = mergeSessionUsage(order, usage)
     })
   } catch (error) {
     console.warn("[orca] failed to persist child session usage", error)
@@ -292,13 +372,12 @@ export async function seedSessionUsage(
   }
 }
 
-/** A child binding still missing model or usage that a state read may hydrate. */
+/** A child binding still missing model, usage, or cost that a state read may hydrate. */
 interface UsageCandidate {
   childSessionID: string
   run: Run
   order: Order
 }
-
 const hydrationAttempts = new WeakMap<OrcaContext, Map<string, number>>()
 
 function attemptsFor(ctx: OrcaContext): Map<string, number> {
@@ -369,8 +448,8 @@ function indexSessions(value: unknown, into: Map<string, unknown>): void {
 }
 
 /**
- * Fill model and token usage on panel runs that predate the feature or missed a
- * live `session.usage.updated` event.
+ * Fill model, token breakdown, total, and cost on panel runs that predate the
+ * feature or missed a live `session.usage.updated` event.
  *
  * The preferred path is one bounded `session.list({ parentID })` call for the
  * root's children. Children a list cannot see (an independent or moved session)
@@ -396,7 +475,14 @@ export async function hydrateMissingUsage(
     for (const order of run.orders) {
       const childSessionID = order.childSessionID
       if (!childSessionID) continue
-      if (order.sessionModel !== undefined && order.tokens !== undefined) continue
+      if (
+        order.sessionModel !== undefined &&
+        order.tokens !== undefined &&
+        order.usage !== undefined &&
+        order.cost !== undefined
+      ) {
+        continue
+      }
       if (recentlyAttempted(ctx, childSessionID, now)) continue
       if (candidates.size >= MAX_USAGE_HYDRATION) break
       if (!candidates.has(childSessionID)) {
@@ -478,24 +564,18 @@ export async function hydrateMissingUsage(
       const session = sessions.get(candidate.childSessionID)
       if (!session) continue
       const usage = usageFromSession(session)
-      if (usage.model === undefined && usage.tokens === undefined) continue
-
-      let changed = false
-      // Hydration only fills a gap; a live model event is newer than a list
-      // snapshot. Token totals are cumulative for one child, so a larger total
-      // may replace a stale partial one but a smaller snapshot never rewinds it.
-      if (usage.model !== undefined && candidate.order.sessionModel === undefined) {
-        candidate.order.sessionModel = usage.model
-        changed = true
-      }
       if (
-        usage.tokens !== undefined &&
-        (candidate.order.tokens === undefined || usage.tokens > candidate.order.tokens)
+        usage.model === undefined &&
+        usage.tokens === undefined &&
+        usage.cost === undefined
       ) {
-        candidate.order.tokens = usage.tokens
-        changed = true
+        continue
       }
-      if (!changed) continue
+
+      // Hydration uses the same merge rules as live events: it only fills a
+      // model gap, every usage part and cost only move forward, and a legacy
+      // total-only record gains a breakdown without losing its higher total.
+      if (!mergeSessionUsage(candidate.order, usage)) continue
 
       byRunID.set(candidate.run.id, candidate.run)
       let runPatches = patches.get(candidate.run.id)
@@ -517,15 +597,7 @@ export async function hydrateMissingUsage(
             (entry) => entry.run.id === runID && entry.order.id === orderID,
           )
           if (!candidate || target.childSessionID !== candidate.childSessionID) continue
-          if (usage.model !== undefined && target.sessionModel === undefined) {
-            target.sessionModel = usage.model
-          }
-          if (
-            usage.tokens !== undefined &&
-            (target.tokens === undefined || usage.tokens > target.tokens)
-          ) {
-            target.tokens = usage.tokens
-          }
+          mergeSessionUsage(target, usage)
         }
       })
       try {

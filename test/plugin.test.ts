@@ -1089,6 +1089,7 @@ describe("orca.state usage hydration", () => {
             id: "ses_child_usage",
             model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
             tokens: tokenUsage,
+            cost: 0.25,
           },
         ],
         cursor: {},
@@ -1105,12 +1106,22 @@ describe("orca.state usage hydration", () => {
       expect(view.orders[0]).toMatchObject({
         model: "opencode-go/deepseek-v4.1-flash",
         tokens: 150,
+        usage: { input: 10, output: 20, reasoning: 30, cacheRead: 40, cacheWrite: 50 },
+        cost: 0.25,
       })
 
       const stored = harness.values.get(`orca/run/${run.id}`) as Run
       expect(stored.orders[0]!.model).toBe("requested/model#high")
       expect(stored.orders[0]!.sessionModel).toBe("opencode-go/deepseek-v4.1-flash")
       expect(stored.orders[0]!.tokens).toBe(150)
+      expect(stored.orders[0]!.usage).toEqual({
+        input: 10,
+        output: 20,
+        reasoning: 30,
+        cacheRead: 40,
+        cacheWrite: 50,
+      })
+      expect(stored.orders[0]!.cost).toBe(0.25)
     } finally {
       await cleanup()
     }
@@ -1206,6 +1217,7 @@ describe("orca.state usage hydration", () => {
           id: "ses_child_zero",
           model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          cost: 0,
         },
       ],
       cursor: {},
@@ -1218,6 +1230,14 @@ describe("orca.state usage hydration", () => {
       const output = await handlers.state({ rootSessionID: "ses_root" }, {} as any)
       assertSchema(runViewSchema, output.runs[0])
       expect(output.runs[0].orders[0].tokens).toBe(0)
+      expect(output.runs[0].orders[0].usage).toEqual({
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      })
+      expect(output.runs[0].orders[0].cost).toBe(0)
     } finally {
       await cleanup()
     }
@@ -1229,6 +1249,14 @@ describe("orca.state usage hydration", () => {
     run.orders[0]!.childSessionID = "ses_old_child"
     run.orders[0]!.sessionModel = "opencode-go/old-model"
     run.orders[0]!.tokens = 99
+    run.orders[0]!.usage = {
+      input: 1,
+      output: 2,
+      reasoning: 3,
+      cacheRead: 4,
+      cacheWrite: 5,
+    }
+    run.orders[0]!.cost = 0.5
     registerRun(harness, run)
 
     const cleanup = await plugin.setup(harness.ctx)
@@ -1242,6 +1270,8 @@ describe("orca.state usage hydration", () => {
       const stored = harness.values.get(`orca/run/${run.id}`) as Run
       expect(stored.orders[0]!.childSessionID).toBe("ses_new_child")
       expect(stored.orders[0]!.tokens).toBeUndefined()
+      expect(stored.orders[0]!.usage).toBeUndefined()
+      expect(stored.orders[0]!.cost).toBeUndefined()
       expect(stored.orders[0]!.sessionModel).toBeUndefined()
     } finally {
       await cleanup()

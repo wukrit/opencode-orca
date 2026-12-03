@@ -37,6 +37,25 @@ export const orderViewSchema = {
       description:
         "Total tokens used by the bound child session: input + output + reasoning + cache read + cache write. Omitted when unavailable, never zero-filled.",
     },
+    usage: {
+      type: "object",
+      description:
+        "Host-reported five-part token breakdown for the bound child session. Omitted when unavailable; never zero-filled.",
+      properties: {
+        input: { type: "number" },
+        output: { type: "number" },
+        reasoning: { type: "number" },
+        cacheRead: { type: "number" },
+        cacheWrite: { type: "number" },
+      },
+      required: ["input", "output", "reasoning", "cacheRead", "cacheWrite"],
+      additionalProperties: false,
+    },
+    cost: {
+      type: "number",
+      description:
+        "Host-reported cumulative USD cost of the bound child session. A real 0 is kept; omitted when the host has not reported one.",
+    },
     childSessionID: { type: "string" },
     verdict: { type: "string", enum: ["verified", "unverified", "failed"] },
     note: { type: "string" },

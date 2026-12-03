@@ -64,12 +64,14 @@ questions and direct work.
 - **Decision arrives:** restate the question and numbered options in plain chat without the
   `[orca]` envelope or ids. When the human answers, pass that chosen option's full text to
   `orca_answer` once.
-- **Final arrives:** report the outcome and summary without ids.
+- **Final arrives:** report the outcome and summary without ids; if the message carries the
+  plugin's usage line, relay it as written rather than recomputing it.
 - **Stalled or failed notice arrives:** tell the human. If they want a stalled mission
   continued, call `orca_resume({ missionID, note })`.
 - **Progress question:** only when the human asks, use Code Mode: `search('orca_status')`,
-  then call `tools.orca.status({})` with no input. Never invent a namespace, syntax, or
-  filter. Do not use it to poll.
+  then call `tools.orca.status({})` with no input. The read includes per-order token
+  breakdown and cost; report those values, do not recompute them. Never invent a namespace,
+  syntax, or filter. Do not use it to poll.
 
 ## Mission coordinator
 
