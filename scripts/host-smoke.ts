@@ -27,11 +27,35 @@
  *              escalates one verified final. The harness proves exactly one
  *              answer, both exact files, two verified runs, two unsolicited
  *              main deliveries (decision + final), and no dropped diagnostics.
- *   canonical  LEGACY-INCOMPATIBLE after the coordinator refactor: main can no
- *              longer call `orca_dispatch` directly. Exits with an explanatory
- *              error before spending anything; use `mission`.
- *   worktree   LEGACY-INCOMPATIBLE for the same reason. Exits with an
- *              explanatory error before spending anything; use `mission`.
+ *   canonical  one provider prompt to main. Main delegates a mission; the
+ *              coordinator dispatches one read-only orca-researcher order,
+ *              verifies it with the non-mutating default check, and escalates
+ *              one verified final. Main receives only that final.
+ *   worktree   one provider prompt to main in a linked worktree. The
+ *              coordinator runs one writing orca-builder order, verifies it and
+ *              escalates one final. An external edit makes the persisted
+ *              verdict stale; a server restart preserves it with no replayed
+ *              deliveries. No extra prompt is spent on the restart.
+ *   stalled-resume two provider prompts to main, a hard budget. Prompt 1
+ *              delegates a mission whose coordinator does nothing until the
+ *              literal word RESUME-NOTE arrives. It is nudged once, then the
+ *              mission stalls and main receives one stalled notice. Prompt 2
+ *              calls orca_resume with a RESUME-NOTE that makes the coordinator
+ *              dispatch one builder, verify, and escalate one verified final.
+ *   failed     one provider prompt to main. The coordinator is told to start a
+ *              long local command; the harness interrupts that execution with a
+ *              non-shutdown reason. Main receives exactly one failed notice and
+ *              no decision or final. The dispatch-rejected assertion is skipped
+ *              because exercising it would spend another provider prompt.
+ *   restart    two provider prompts to main. Main delegates the decision
+ *              mission, then the isolated smoke server is stopped and started
+ *              on the same scratch data while the decision is open. The
+ *              decision is not redelivered, the coordinator is not nudged or
+ *              stalled, and prompt 2 answers it exactly once for one final.
+ *
+ * `--plugin-dir <path>` (or ORCA_SMOKE_PLUGIN_DIR) makes the isolated server
+ * load a frozen plugin snapshot instead of this source worktree. The default is
+ * still the checkout that owns this script.
  *
  * Nothing here changes global OpenCode config. The scratch project points at the
  * absolute source worktree plugin, sets all four XDG roots (config, data, state,
@@ -106,14 +130,55 @@ const WORKTREE_CONTENT = "orca worktree smoke"
 // One line, exact text, nothing else. `grep -c ''` counts a final unterminated line.
 const WORKTREE_CHECK = `test "$(grep -c '' ${WORKTREE_FILE})" = 1 && grep -qx '${WORKTREE_CONTENT}' ${WORKTREE_FILE}`
 const WORKTREE_MARKER = "Create smoke.txt in the current directory"
+const STALLED_FILE = "stalled-resume.txt"
+const STALLED_LINE = "resumed 5e8b"
+const STALLED_CHECK = `test "$(grep -c '' ${STALLED_FILE})" = 1 && grep -qx '${STALLED_LINE}' ${STALLED_FILE}`
+const STALLED_DELEGATE_MARKER = "Call the orca_delegate tool exactly once"
+const RESUME_NOTE_WORD = "RESUME-NOTE"
+const FAILED_DELAY_MS = 3_000
+/** Default plugin directory for the scratch config: this source worktree. */
+export const DEFAULT_PLUGIN_DIR = SOURCE_ROOT
 
-type Scenario = "doctor" | "canonical" | "worktree" | "mission" | "decision"
-
-/** Scenarios that assumed main could call `orca_dispatch` directly. */
-export const LEGACY_SCENARIOS: ReadonlySet<Scenario> = new Set(["canonical", "worktree"])
+type Scenario =
+  | "doctor"
+  | "canonical"
+  | "worktree"
+  | "mission"
+  | "decision"
+  | "stalled-resume"
+  | "failed"
+  | "restart"
 
 /** The scenarios this harness will start without extra approval. */
-export const ACTIVE_SCENARIOS: ReadonlySet<Scenario> = new Set(["doctor", "mission", "decision"])
+export const ACTIVE_SCENARIOS: ReadonlySet<Scenario> = new Set([
+  "doctor",
+  "mission",
+  "decision",
+  "canonical",
+  "worktree",
+  "stalled-resume",
+  "failed",
+  "restart",
+])
+
+/**
+ * The hard number of harness prompts sent to the main session per scenario.
+ * The coordinator and workers spend their own provider calls beyond this cap.
+ */
+export const SCENARIO_PROMPT_BUDGETS: Readonly<Record<Scenario, number>> = {
+  doctor: 0,
+  mission: 1,
+  decision: 2,
+  canonical: 1,
+  worktree: 1,
+  "stalled-resume": 2,
+  failed: 1,
+  restart: 2,
+}
+
+export function scenarioPromptBudget(scenario: Scenario): number {
+  return SCENARIO_PROMPT_BUDGETS[scenario]
+}
 
 /**
  * The OpenCode integration that owns the credentials behind the `opencode-go`
@@ -997,12 +1062,13 @@ function isCoordinatorIdle(
 }
 
 const FINAL_LINE = /^\[orca\] Mission mis_[a-z0-9]+ finished: (verified|unverified|failed)$/
-const STALLED_LINE = /^\[orca\] Mission mis_[a-z0-9]+ stalled\.$/
-const FAILED_LINE = /^\[orca\] Mission mis_[a-z0-9]+ failed\.$/
+const STALLED_HEADING = /^\[orca\] Mission (mis_[a-z0-9]+) stalled\.$/
+const FAILED_LINE = /^\[orca\] Mission (mis_[a-z0-9]+) failed\.$/
 const DECISION_LINE =
   /^\[orca\] Decision needed — mission (mis_[a-z0-9]+) \/ decision (dec_[a-z0-9]+)$/
 const ANSWER_LINE = /^\[orca\] Answer for decision (dec_[a-z0-9]+): (.*)$/
 const NUDGE_PREFIX = "[orca] Coordinator check:"
+const RESUME_LINE = /^\[orca\] Mission (mis_[a-z0-9]+) resumed by the human\.$/
 
 function firstLine(text: string): string {
   return text.trim().split(/\r?\n/, 1)[0] ?? ""
@@ -1077,11 +1143,31 @@ function finalOutcome(delivery: DeliveryObservation): MissionFinalOutcome | unde
 }
 
 function isStalledNotice(delivery: DeliveryObservation): boolean {
-  return STALLED_LINE.test(firstLine(delivery.text))
+  return STALLED_HEADING.test(firstLine(delivery.text))
 }
 
 function isFailedNotice(delivery: DeliveryObservation): boolean {
   return FAILED_LINE.test(firstLine(delivery.text))
+}
+
+/** Export the notice classifiers so every counter shares one definition. */
+export const classifyStalledNotice = isStalledNotice
+export const classifyFailedNotice = isFailedNotice
+
+/** The mission id carried by a stalled or failed notice to main. */
+export function noticeMissionID(delivery: DeliveryObservation): string | undefined {
+  const line = firstLine(delivery.text)
+  return STALLED_HEADING.exec(line)?.[1] ?? FAILED_LINE.exec(line)?.[1]
+}
+
+/** The mission id carried by a human resume prompt to the coordinator. */
+export function resumeMissionID(delivery: DeliveryObservation): string | undefined {
+  return RESUME_LINE.exec(firstLine(delivery.text))?.[1]
+}
+
+/** True when a coordinator prompt is the human's resume wake-up. */
+export function isCoordinatorResume(delivery: DeliveryObservation): boolean {
+  return resumeMissionID(delivery) !== undefined
 }
 
 /**
@@ -1357,6 +1443,38 @@ export interface DecisionDeliveryCounts {
  * delivery while two genuine messages with identical text count twice.
  */
 export function countDecisionDeliveries(input: DecisionDeliveryInput): DecisionDeliveryCounts {
+  const {
+    coordinatorResumes: _coordinatorResumes,
+    coordinatorResumeMissionIDs: _coordinatorResumeMissionIDs,
+    ...counts
+  } = countMissionControlDeliveries(input)
+  return counts
+}
+
+/** The shared control-channel shape for every coordinator mission scenario. */
+export interface MissionControlInput {
+  mainSessionID: string
+  coordinatorSessionID: string
+  builderSessionIDs: readonly string[]
+  deliveries: readonly DeliveryObservation[]
+  /** Every harness prompt sent to main; they are not unsolicited deliveries. */
+  rootPrompts?: readonly string[]
+}
+
+export interface MissionControlCounts extends DecisionDeliveryCounts {
+  /** Human resume wake-ups delivered to the coordinator. */
+  coordinatorResumes: number
+  coordinatorResumeMissionIDs: string[]
+}
+
+/**
+ * Classify one mission's control deliveries from a de-duplicated set of
+ * inbox/message observations. This is the single counter behind the decision,
+ * stalled-resume and failed scenarios so their invariants cannot drift apart.
+ */
+export function countMissionControlDeliveries(
+  input: MissionControlInput,
+): MissionControlCounts {
   const unique = mergeDeliveryChannels(input.deliveries)
   const expectedBuilders = [...new Set(input.builderSessionIDs)]
   const inbound = new Set(["user", "synthetic"])
@@ -1380,6 +1498,9 @@ export function countDecisionDeliveries(input: DecisionDeliveryInput): DecisionD
     .filter((answer): answer is DecisionAnswer => answer !== undefined)
   const coordinatorAnswerIDs = coordinatorAnswers.map((answer) => answer.decisionID)
   const coordinatorNudges = coordinatorInbound.filter(isCoordinatorNudge).length
+  const coordinatorResumeMissionIDs = coordinatorInbound
+    .map(resumeMissionID)
+    .filter((id): id is string => id !== undefined)
 
   const roots = new Set((input.rootPrompts ?? []).map(normalized))
   const mainDeliveries = unique.filter(
@@ -1424,12 +1545,394 @@ export function countDecisionDeliveries(input: DecisionDeliveryInput): DecisionD
     coordinatorAnswerIDs,
     coordinatorAnswerValues: coordinatorAnswers.map((answer) => answer.answer),
     coordinatorNudges,
+    coordinatorResumes: coordinatorResumeMissionIDs.length,
+    coordinatorResumeMissionIDs,
     mainFinal,
     ...(mainFinalOutcome !== undefined ? { mainFinalOutcome } : {}),
     mainStalled: stalled.length,
     mainFailed: failed.length,
     mainOther: other.length,
     mainUnsolicited: mainDeliveries.length,
+  }
+}
+
+/** The first stalled window: one nudge, then exactly one stalled notice. */
+export function assertStalledWindow(counts: MissionControlCounts): void {
+  if (counts.coordinatorNudges !== 1) {
+    throw new SmokeError(
+      "stalled-nudge",
+      `the coordinator received ${counts.coordinatorNudges} nudges, expected exactly 1`,
+    )
+  }
+  if (counts.coordinatorResumes !== 0) {
+    throw new SmokeError(
+      "stalled-resume",
+      `the coordinator received ${counts.coordinatorResumes} resume prompts before the human resumed`,
+    )
+  }
+  if (counts.coordinatorAnswers !== 0) {
+    throw new SmokeError("stalled-answer", "the coordinator received an answer before the resume")
+  }
+  if (counts.mainStalled !== 1) {
+    throw new SmokeError(
+      "stalled-notice",
+      `main received ${counts.mainStalled} stalled notices, expected exactly 1`,
+    )
+  }
+  if (counts.mainFailed > 0) {
+    throw new SmokeError("stalled-notice", `main received ${counts.mainFailed} failed notices`)
+  }
+  if (counts.mainFinal > 0) {
+    throw new SmokeError("stalled-final", "main received a final before the resume")
+  }
+  if (counts.mainDecisions > 0) {
+    throw new SmokeError("stalled-decision", "main received a decision from a no-op mission")
+  }
+  if (counts.mainWorkerCompletions > 0 || counts.mainCoordinatorIdle > 0) {
+    throw new SmokeError(
+      "stalled-main-isolation",
+      `main received ${counts.mainWorkerCompletions} worker-completion and ` +
+        `${counts.mainCoordinatorIdle} coordinator-idle deliveries`,
+    )
+  }
+  if (counts.mainOther > 0) {
+    throw new SmokeError(
+      "stalled-other",
+      `main received ${counts.mainOther} unsolicited deliveries other than the stalled notice`,
+    )
+  }
+  if (counts.mainUnsolicited !== 1) {
+    throw new SmokeError(
+      "stalled-other",
+      `main received ${counts.mainUnsolicited} unsolicited deliveries, expected only the stalled notice`,
+    )
+  }
+}
+
+/** After the human resume: one resume, one verified final, no second nudge. */
+export function assertStalledResumeComplete(
+  counts: MissionControlCounts,
+  builderSessionIDs: readonly string[] = [],
+): void {
+  if (counts.coordinatorNudges !== 1) {
+    throw new SmokeError(
+      "stalled-nudge",
+      `the coordinator received ${counts.coordinatorNudges} nudges, expected exactly 1`,
+    )
+  }
+  if (counts.coordinatorResumes !== 1) {
+    throw new SmokeError(
+      "stalled-resume",
+      `the coordinator received ${counts.coordinatorResumes} resume prompts, expected exactly 1`,
+    )
+  }
+  if (counts.coordinatorAnswers !== 0) {
+    throw new SmokeError("stalled-answer", "the coordinator received an answer in a stalled-resume mission")
+  }
+  if (counts.mainStalled !== 1) {
+    throw new SmokeError(
+      "stalled-notice",
+      `main received ${counts.mainStalled} stalled notices, expected exactly 1`,
+    )
+  }
+  if (counts.mainFailed > 0) {
+    throw new SmokeError("stalled-notice", `main received ${counts.mainFailed} failed notices`)
+  }
+  if (counts.mainDecisions > 0) {
+    throw new SmokeError("stalled-decision", "main received a decision from a no-op mission")
+  }
+  if (counts.mainFinal !== 1) {
+    throw new SmokeError(
+      "stalled-final",
+      `main received ${counts.mainFinal} final deliveries, expected exactly 1`,
+    )
+  }
+  if (counts.mainFinalOutcome !== "verified") {
+    throw new SmokeError(
+      "stalled-final",
+      `final outcome was ${counts.mainFinalOutcome ?? "unrecognized"}, expected verified`,
+    )
+  }
+  if (counts.mainWorkerCompletions > 0 || counts.mainCoordinatorIdle > 0) {
+    throw new SmokeError(
+      "stalled-main-isolation",
+      `main received ${counts.mainWorkerCompletions} worker-completion and ` +
+        `${counts.mainCoordinatorIdle} coordinator-idle deliveries`,
+    )
+  }
+  if (counts.mainOther > 0) {
+    throw new SmokeError(
+      "stalled-other",
+      `main received ${counts.mainOther} deliveries that are not the stalled notice or final`,
+    )
+  }
+  if (counts.mainUnsolicited !== 2) {
+    throw new SmokeError(
+      "stalled-other",
+      `main received ${counts.mainUnsolicited} unsolicited deliveries, expected stalled notice + final`,
+    )
+  }
+  const expected = [...new Set(builderSessionIDs)]
+  const missing = expected.filter((id) => !counts.coordinatorBuilderIDs.includes(id))
+  if (
+    (expected.length > 0 && counts.coordinatorWorkerCompletions !== expected.length) ||
+    missing.length > 0
+  ) {
+    throw new SmokeError(
+      "stalled-workers",
+      `coordinator received ${counts.coordinatorWorkerCompletions}/${expected.length} worker completions`,
+    )
+  }
+}
+
+/**
+ * The terminal shape of a coordinated single-run mission: exactly one run,
+ * exactly one order, exactly one worker session, and exactly one worker
+ * completion observed at the coordinator. Callers use this before reading
+ * `runs[0]` so a second run or order cannot hide behind the first.
+ */
+export function assertSingleRunMission(
+  runs: readonly RunLike[],
+  builderSessionIDs: readonly string[],
+  coordinatorWorkerCompletions: number,
+): RunLike {
+  if (runs.length !== 1) {
+    throw new SmokeError(
+      "mission-single-run",
+      `expected exactly one run, found ${runs.length}`,
+    )
+  }
+  const run = runs[0]!
+  if (run.orders.length !== 1) {
+    throw new SmokeError(
+      "mission-single-order",
+      `expected exactly one order in the run, found ${run.orders.length}`,
+    )
+  }
+  const uniqueBuilders = [...new Set(builderSessionIDs)]
+  if (uniqueBuilders.length !== 1) {
+    throw new SmokeError(
+      "mission-single-worker",
+      `expected exactly one worker session, found ${uniqueBuilders.length}`,
+    )
+  }
+  const childSessionID = run.orders[0]!.childSessionID
+  if (childSessionID === undefined || !uniqueBuilders.includes(childSessionID)) {
+    throw new SmokeError(
+      "mission-single-worker",
+      "the run's order is not bound to the one worker session",
+    )
+  }
+  if (coordinatorWorkerCompletions !== 1) {
+    throw new SmokeError(
+      "mission-single-worker",
+      `coordinator received ${coordinatorWorkerCompletions} worker completions, expected exactly 1`,
+    )
+  }
+  return run
+}
+
+/** A failed mission wakes main once, and never with a decision or final. */
+export function assertFailedWindow(counts: MissionControlCounts): void {
+  if (counts.mainFailed !== 1) {
+    throw new SmokeError(
+      "failed-notice",
+      `main received ${counts.mainFailed} failed notices, expected exactly 1`,
+    )
+  }
+  if (counts.mainStalled > 0) {
+    throw new SmokeError("failed-notice", `main received ${counts.mainStalled} stalled notices`)
+  }
+  if (counts.mainFinal > 0) {
+    throw new SmokeError("failed-final", "main received a final after the failure notice")
+  }
+  if (counts.mainDecisions > 0) {
+    throw new SmokeError("failed-decision", "main received a decision after the failure notice")
+  }
+  if (counts.mainWorkerCompletions > 0 || counts.mainCoordinatorIdle > 0) {
+    throw new SmokeError(
+      "failed-main-isolation",
+      `main received ${counts.mainWorkerCompletions} worker-completion and ` +
+        `${counts.mainCoordinatorIdle} coordinator-idle deliveries`,
+    )
+  }
+  if (counts.mainOther > 0) {
+    throw new SmokeError(
+      "failed-other",
+      `main received ${counts.mainOther} unsolicited deliveries other than the failed notice`,
+    )
+  }
+  if (counts.mainUnsolicited !== 1) {
+    throw new SmokeError(
+      "failed-other",
+      `main received ${counts.mainUnsolicited} unsolicited deliveries, expected only the failed notice`,
+    )
+  }
+}
+
+/**
+ * A restart must not replay a delivered item. Comparing the multiset of
+ * content keys is stricter than comparing counts: a duplicate decision plus a
+ * lost final keeps the count stable but changes the keys. Runtime callers pass
+ * `inboundOnly` and the two session ids so assistant turns produced at
+ * different times are not mistaken for redelivered control items.
+ */
+export function assertNoReplayedDeliveries(
+  before: readonly DeliveryObservation[],
+  after: readonly DeliveryObservation[],
+  options: {
+    sessionIDs?: readonly string[]
+    rootPrompts?: readonly string[]
+    inboundOnly?: boolean
+  } = {},
+): void {
+  const sessions = options.sessionIDs === undefined ? undefined : new Set(options.sessionIDs)
+  const roots = new Set((options.rootPrompts ?? []).map(normalized))
+  const inbound = new Set(["user", "synthetic"])
+  const relevant = (list: readonly DeliveryObservation[]): DeliveryObservation[] =>
+    list.filter(
+      (delivery) =>
+        (sessions === undefined || sessions.has(delivery.sessionID)) &&
+        (!options.inboundOnly || inbound.has(delivery.type)) &&
+        !roots.has(normalized(delivery.text)),
+    )
+  const keyOf = (delivery: DeliveryObservation): string => deliveryContentKey(delivery)
+  const sorted = (list: readonly DeliveryObservation[]): string[] =>
+    list.map(keyOf).sort()
+  const left = sorted(mergeDeliveryChannels(relevant(before)))
+  const right = sorted(mergeDeliveryChannels(relevant(after)))
+  if (left.length !== right.length) {
+    throw new SmokeError(
+      "restart-redelivery",
+      `the restart changed deliveries from ${left.length} to ${right.length}`,
+    )
+  }
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) {
+      throw new SmokeError("restart-redelivery", "the restart replayed or changed a delivery")
+    }
+  }
+}
+
+/**
+ * The decision round-trip after a server restart: the same mission ids, the
+ * same one decision, no nudge/stall while the decision waits, then one answer
+ * and one verified final.
+ */
+export function assertRestartDecisionComplete(
+  counts: MissionControlCounts,
+  expected: { missionID: string; decisionID: string; answer: string; builderSessionIDs: readonly string[] },
+): void {
+  if (counts.mainDecisions !== 1) {
+    throw new SmokeError(
+      "restart-decision",
+      `main received ${counts.mainDecisions} decision deliveries after restart, expected exactly 1`,
+    )
+  }
+  if (counts.decision?.missionID !== expected.missionID) {
+    throw new SmokeError("restart-mission", "the decision named a different mission after restart")
+  }
+  if (counts.decision?.decisionID !== expected.decisionID) {
+    throw new SmokeError("restart-decision", "the decision id changed after restart")
+  }
+  if (counts.mainStalled > 0 || counts.mainFailed > 0) {
+    throw new SmokeError(
+      "restart-notice",
+      `main received ${counts.mainStalled} stalled and ${counts.mainFailed} failed notices while a decision waited`,
+    )
+  }
+  if (counts.coordinatorNudges > 0) {
+    throw new SmokeError(
+      "restart-nudge",
+      `the coordinator received ${counts.coordinatorNudges} nudges while the decision waited`,
+    )
+  }
+  if (counts.coordinatorAnswers !== 1) {
+    throw new SmokeError(
+      "restart-answer",
+      `the coordinator received ${counts.coordinatorAnswers} answers, expected exactly 1`,
+    )
+  }
+  if (counts.coordinatorAnswerIDs[0] !== expected.decisionID) {
+    throw new SmokeError("restart-answer", "the answer named a different decision")
+  }
+  if (counts.coordinatorAnswerValues[0] !== expected.answer) {
+    throw new SmokeError("restart-answer", "the answer text changed")
+  }
+  if (counts.mainFinal !== 1 || counts.mainFinalOutcome !== "verified") {
+    throw new SmokeError(
+      "restart-final",
+      `main received ${counts.mainFinal} finals (${counts.mainFinalOutcome ?? "none"}), expected one verified`,
+    )
+  }
+  if (counts.mainOther > 0) {
+    throw new SmokeError(
+      "restart-other",
+      `main received ${counts.mainOther} deliveries that are not the decision or final`,
+    )
+  }
+  if (counts.mainUnsolicited !== 2) {
+    throw new SmokeError(
+      "restart-other",
+      `main received ${counts.mainUnsolicited} unsolicited deliveries, expected decision + final`,
+    )
+  }
+  const expectedBuilders = [...new Set(expected.builderSessionIDs)]
+  const missing = expectedBuilders.filter((id) => !counts.coordinatorBuilderIDs.includes(id))
+  if (
+    expectedBuilders.length === 0 ||
+    counts.coordinatorWorkerCompletions !== expectedBuilders.length ||
+    missing.length > 0
+  ) {
+    throw new SmokeError(
+      "restart-workers",
+      `coordinator received ${counts.coordinatorWorkerCompletions}/${expectedBuilders.length} worker completions`,
+    )
+  }
+}
+
+/**
+ * After the restart and the answer, every pre-restart run id must still exist,
+ * the mission/decision ids must be unchanged, and the settled mission must have
+ * exactly the expected number of runs (two for the decision round-trip).
+ */
+export function assertRestartRunsSurvived(
+  expected: {
+    runIDs: readonly string[]
+    missionID: string
+    decisionID: string
+    expectedRunCount: number
+  },
+  actual: {
+    runIDs: readonly string[]
+    missionID?: string
+    decisionID?: string
+  },
+): void {
+  if (actual.missionID !== expected.missionID) {
+    throw new SmokeError(
+      "restart-mission",
+      "the mission id changed after the restart and answer",
+    )
+  }
+  if (actual.decisionID !== expected.decisionID) {
+    throw new SmokeError(
+      "restart-decision",
+      "the decision id changed after the restart and answer",
+    )
+  }
+  if (actual.runIDs.length !== expected.expectedRunCount) {
+    throw new SmokeError(
+      "restart-run-count",
+      `the settled mission has ${actual.runIDs.length} runs, expected ${expected.expectedRunCount}`,
+    )
+  }
+  const missing = [...new Set(expected.runIDs)].filter((id) => !actual.runIDs.includes(id))
+  if (missing.length > 0) {
+    throw new SmokeError(
+      "restart-runs",
+      `${missing.length} pre-restart run ids are missing after the answer`,
+    )
   }
 }
 
@@ -1441,8 +1944,12 @@ export function countDecisionDeliveries(input: DecisionDeliveryInput): DecisionD
  */
 export interface DecisionReplayDump {
   scenario?: string
-  /** Which window the dump captured; only open/complete are asserted. */
-  stage?: "open" | "complete" | "failure"
+  /**
+   * Which window the dump captured. `open`/`complete` belong to decision and
+   * restart, `stalled` to the stalled-resume window, and `failure` is evidence
+   * only (classification is still replayable).
+   */
+  stage?: "open" | "complete" | "failure" | "stalled"
   mainSessionID: string
   coordinatorSessionID: string
   builderSessionIDs: string[]
@@ -1494,7 +2001,10 @@ export function parseDecisionReplayDump(value: unknown): DecisionReplayDump {
   if (!Array.isArray(value.deliveries) || !value.deliveries.every(isDeliveryObservation)) {
     throw new SmokeError("replay", "the replay dump has an invalid deliveries array")
   }
-  if (value.stage !== undefined && !["open", "complete", "failure"].includes(String(value.stage))) {
+  if (
+    value.stage !== undefined &&
+    !["open", "complete", "failure", "stalled"].includes(String(value.stage))
+  ) {
     throw new SmokeError("replay", `the replay dump has an unknown stage ${String(value.stage)}`)
   }
   if (value.runs !== undefined && !Array.isArray(value.runs)) {
@@ -1510,7 +2020,7 @@ export function parseDecisionReplayDump(value: unknown): DecisionReplayDump {
 }
 
 export interface DecisionReplayResult {
-  counts: DecisionDeliveryCounts
+  counts: MissionControlCounts
   stage: DecisionReplayDump["stage"]
 }
 
@@ -1520,7 +2030,39 @@ export interface DecisionReplayResult {
  */
 export function replayDecisionDump(value: unknown): DecisionReplayResult {
   const dump = parseDecisionReplayDump(value)
-  const counts = countDecisionDeliveries(dump)
+
+  if (dump.scenario === "stalled-resume") {
+    const counts = countMissionControlDeliveries(dump)
+    if (dump.stage === "stalled") {
+      assertStalledWindow(counts)
+    } else if (dump.stage === "complete") {
+      assertStalledResumeComplete(counts, dump.builderSessionIDs)
+    }
+    return { counts, stage: dump.stage }
+  }
+  if (dump.scenario === "failed") {
+    const counts = countMissionControlDeliveries(dump)
+    assertFailedWindow(counts)
+    return { counts, stage: dump.stage }
+  }
+  if (dump.scenario === "restart") {
+    const counts = countMissionControlDeliveries(dump)
+    if (dump.stage === "complete") {
+      if (dump.missionID === undefined || dump.decisionID === undefined || dump.answer === undefined) {
+        throw new SmokeError("replay", "a restart dump needs missionID, decisionID and answer")
+      }
+      assertRestartDecisionComplete(counts, {
+        missionID: dump.missionID,
+        decisionID: dump.decisionID,
+        answer: dump.answer,
+        builderSessionIDs: dump.builderSessionIDs,
+      })
+      if (dump.runs !== undefined) assertDecisionRuns(dump.runs)
+    }
+    return { counts, stage: dump.stage }
+  }
+
+  const counts = countMissionControlDeliveries(dump)
   if (dump.stage === "complete") {
     if (dump.decisionID === undefined || dump.answer === undefined) {
       throw new SmokeError("replay", "a complete dump needs decisionID and answer")
@@ -1756,6 +2298,81 @@ export function assertStaleWorktreeView(
   }
 }
 
+/** A bounded projection of the `missions` RPC used by the lifecycle scenarios. */
+export interface MissionTimelineObservation {
+  id: string
+  state: string
+  notices: string[]
+  finalOutcome?: string
+  runs: Array<{ id: string; orders: Array<{ id: string; stage: string; stale?: boolean }> }>
+}
+
+/** Parse the `missions` RPC output without inventing state it does not carry. */
+export function parseMissionTimelines(value: unknown): MissionTimelineObservation[] {
+  const output = rpcOutput(value)
+  if (!isRecord(output) || !Array.isArray(output.missions)) {
+    throw new SmokeError("mission-timeline", "missions RPC returned a malformed list")
+  }
+  return output.missions.map((entry) => {
+    if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.state !== "string") {
+      throw new SmokeError("mission-timeline", "missions RPC returned a malformed mission")
+    }
+    const notices = Array.isArray(entry.notices)
+      ? entry.notices.flatMap((notice) =>
+          isRecord(notice) && typeof notice.kind === "string" ? [notice.kind] : [],
+        )
+      : []
+    const runs = Array.isArray(entry.runs)
+      ? entry.runs.flatMap((run) => {
+          if (!isRecord(run) || typeof run.id !== "string") return []
+          const orders = Array.isArray(run.orders)
+            ? run.orders.flatMap((order) => {
+                if (!isRecord(order) || typeof order.id !== "string") return []
+                return [
+                  {
+                    id: order.id,
+                    stage: typeof order.stage === "string" ? order.stage : "unknown",
+                    ...(typeof order.stale === "boolean" ? { stale: order.stale } : {}),
+                  },
+                ]
+              })
+            : []
+          return [{ id: run.id, orders }]
+        })
+      : []
+    const final =
+      isRecord(entry.final) && typeof entry.final.outcome === "string"
+        ? entry.final.outcome
+        : undefined
+    return {
+      id: entry.id,
+      state: entry.state,
+      notices,
+      ...(final !== undefined ? { finalOutcome: final } : {}),
+      runs,
+    }
+  })
+}
+
+/** Find one mission timeline and require its lifecycle state. */
+export function assertMissionState(
+  timelines: readonly MissionTimelineObservation[],
+  missionID: string,
+  expected: string,
+): MissionTimelineObservation {
+  const mission = timelines.find((entry) => entry.id === missionID)
+  if (mission === undefined) {
+    throw new SmokeError("mission-state", `mission ${missionID} is missing from the timeline`)
+  }
+  if (mission.state !== expected) {
+    throw new SmokeError(
+      "mission-state",
+      `mission ${missionID} is ${mission.state}, expected ${expected}`,
+    )
+  }
+  return mission
+}
+
 /** Diagnostics are per server context; a restart must not replay the old run. */
 export function assertNoReplayedRunEvents(
   events: readonly DiagnosticEvent[],
@@ -1768,7 +2385,10 @@ export function assertNoReplayedRunEvents(
 }
 
 /** The scratch config points at this source worktree and keeps diagnostics opt-in. */
-export function buildSmokeConfig(sourceRoot: string): Record<string, unknown> {
+export function buildSmokeConfig(
+  sourceRoot: string,
+  pluginDir: string = sourceRoot,
+): Record<string, unknown> {
   return {
     $schema: "https://opencode.ai/config.json",
     default_agent: CANONICAL_AGENT,
@@ -1784,7 +2404,7 @@ export function buildSmokeConfig(sourceRoot: string): Record<string, unknown> {
     ),
     plugins: [
       {
-        package: sourceRoot,
+        package: pluginDir,
         options: {
           diagnostics: {
             enabled: true,
@@ -2019,8 +2639,25 @@ function assertProspectiveScratch(scratch: string): void {
   assertServerIsolation(scratch, buildServerEnv(scratch))
 }
 
-async function createScratch(): Promise<string> {
-  // Refuse before mkdir/mkdtemp/write: the prospective child of the smoke root
+/** Refuse a plugin path that cannot be loaded before any scratch or provider work. */
+export async function assertPluginDir(pluginDir: string): Promise<string> {
+  if (typeof pluginDir !== "string" || pluginDir.trim().length === 0) {
+    throw new SmokeError("plugin-dir", "--plugin-dir needs a non-empty directory path")
+  }
+  const resolved = resolve(pluginDir)
+  let info
+  try {
+    info = await stat(resolved)
+  } catch {
+    throw new SmokeError("plugin-dir", `the plugin directory does not exist: ${resolved}`)
+  }
+  if (!info.isDirectory()) {
+    throw new SmokeError("plugin-dir", `the plugin path is not a directory: ${resolved}`)
+  }
+  return resolved
+}
+
+async function createScratch(pluginDir: string = DEFAULT_PLUGIN_DIR): Promise<string> {  // Refuse before mkdir/mkdtemp/write: the prospective child of the smoke root
   // must not resolve into or below any real OpenCode directory.
   assertScratchRootIsolation(SMOKE_ROOT)
   assertProspectiveScratch(join(SMOKE_ROOT, "orca-host-smoke-prospective"))
@@ -2035,7 +2672,7 @@ async function createScratch(): Promise<string> {
   }
   await writeFile(
     join(scratch, "opencode.json"),
-    `${JSON.stringify(buildSmokeConfig(SOURCE_ROOT), null, 2)}\n`,
+    `${JSON.stringify(buildSmokeConfig(SOURCE_ROOT, pluginDir), null, 2)}\n`,
   )
   await writeFile(
     join(scratch, "README.md"),
@@ -2057,6 +2694,7 @@ async function createScratch(): Promise<string> {
       "result.json",
       "failure.json",
       "decision-observation.json",
+      "mission-observation.json",
       "diagnostics-before-restart.json",
     ].join("\n") + "\n",
   )
@@ -2228,6 +2866,9 @@ export async function scrubCredentialDatabase(
   try {
     await stat(databasePath)
   } catch {
+    // The main file may already be gone while SQLite sidecars still carry
+    // credential bytes. Remove them before declaring the database clean.
+    for (const suffix of DATABASE_SIDECARS) await rm(`${databasePath}${suffix}`, { force: true })
     return { verified: true, retained: false, databasePath }
   }
 
@@ -2774,17 +3415,6 @@ async function sendPrompt(
   }
 }
 
-/** Best effort only: queueing a second prompt while a turn ends is still valid. */
-async function bestEffortIdle(client: HttpClient, sessionID: string): Promise<void> {
-  await httpRequest(
-    client,
-    "POST",
-    `/api/experimental/session/${sessionID}/wait`,
-    undefined,
-    60_000,
-  ).catch(() => undefined)
-}
-
 function pickRun(output: unknown): RunLike | undefined {
   if (!isRecord(output) || !Array.isArray(output.runs)) return undefined
   const runs = output.runs as RunLike[]
@@ -2862,15 +3492,33 @@ async function waitForStale(
   throw new SmokeError("stale", `the run did not become stale in time (${last})`)
 }
 
-function assertReadOnlyOrder(order: RunOrderLike): void {
+/**
+ * Canonical's read-only order: the researcher agent, no declared files, and
+ * exactly the configured non-mutating default check (not merely any passing
+ * check).
+ */
+export function assertCanonicalOrder(order: RunOrderLike): void {
   if (order.agent !== READ_ONLY_AGENT) {
-    throw new SmokeError("dispatch", `order used agent ${order.agent}, not ${READ_ONLY_AGENT}`)
+    throw new SmokeError("canonical-dispatch", `order used agent ${order.agent}, not ${READ_ONLY_AGENT}`)
   }
   if (!Array.isArray(order.files) || order.files.length !== 0) {
-    throw new SmokeError("dispatch", "the read-only order declared files")
+    throw new SmokeError("canonical-dispatch", "the read-only order declared files")
   }
-  if (order.stage !== "returned") {
-    throw new SmokeError("dispatch", `the child did not return a report (stage ${order.stage})`)
+  if (!Array.isArray(order.checks) || order.checks.length !== 1) {
+    throw new SmokeError(
+      "canonical-verify",
+      `expected exactly the configured default check, found ${order.checks?.length ?? 0} checks`,
+    )
+  }
+  const check = order.checks[0]!
+  if (check.name !== DEFAULT_CHECK) {
+    throw new SmokeError(
+      "canonical-verify",
+      `the passed check was ${JSON.stringify(check.name ?? "")}, expected the default check`,
+    )
+  }
+  if (check.passed !== true || check.incomplete === true) {
+    throw new SmokeError("canonical-verify", "the default check did not pass")
   }
 }
 
@@ -2909,52 +3557,6 @@ export function assertWorktreeVerified(run: RunLike): void {
   if (!Array.isArray(order.changedFiles) || !order.changedFiles.includes(WORKTREE_FILE)) {
     throw new SmokeError("verify", `${WORKTREE_FILE} was not attributed to the order`)
   }
-}
-
-function firstPrompt(): string {
-  const researcherPrompt = [
-    "Inspect the current directory using only native read-only tools (read, glob, grep).",
-    "Read README.md and opencode.json. Do not use shell, edit, write, execute, or subagent tools.",
-    "Return the formal report and end with these lines:",
-    "status: done",
-    "summary: <one line>",
-    "files: <files read>",
-    "checks: <what you checked>",
-    "followups: none",
-  ].join("\n")
-
-  return [
-    `${DISPATCH_MARKER}, now, with exactly this input and no other work:`,
-    "```json",
-    JSON.stringify(
-      {
-        orders: [
-          {
-            id: SMOKE_ORDER_ID,
-            goal: "Inspect the scratch directory read-only",
-            files: [],
-            acceptance: [],
-            agent: READ_ONLY_AGENT,
-            prompt: researcherPrompt,
-          },
-        ],
-      },
-      null,
-      2,
-    ),
-    "```",
-    "Do not edit files. Do not call orca_verify yet. After the tool returns, reply briefly with the run id.",
-  ].join("\n")
-}
-
-function secondPrompt(runID: string): string {
-  return [
-    "Call the orca_verify tool exactly once, now, with exactly this input:",
-    "```json",
-    JSON.stringify({ runID }, null, 2),
-    "```",
-    "Do not dispatch new work and do not call any other tool. After it returns, reply with the verdict on one line.",
-  ].join("\n")
 }
 
 /**
@@ -3116,7 +3718,64 @@ export function decisionAnswerPrompt(missionID: string, decisionID: string): str
   ].join("\n")
 }
 
-function worktreeFirstPrompt(): string {
+/**
+ * Canonical, ported to the coordinator: main delegates one read-only
+ * researcher order. The coordinator verifies with the configured default check
+ * (a read-only `git status --porcelain`) and escalates one verified final.
+ */
+export function canonicalPrompt(): string {
+  const researcherPrompt = [
+    "Inspect the current directory using only native read-only tools (read, glob, grep).",
+    "Read README.md and opencode.json. Do not use shell, edit, write, execute, or subagent tools.",
+    "Return the formal report and end with these lines:",
+    "status: done",
+    "summary: <one line>",
+    "files: <files read>",
+    "checks: <what you checked>",
+    "followups: none",
+  ].join("\n")
+
+  const brief = [
+    "You are the coordinator for this mission. Do not ask the user anything.",
+    "Call orca_dispatch exactly once with exactly one read-only orca-researcher order:",
+    "",
+    `Order id ${SMOKE_ORDER_ID}, agent orca-researcher, goal "Inspect the scratch directory read-only",`,
+    "files [], acceptance [].",
+    "Its prompt must be exactly the following text:",
+    researcherPrompt,
+    "",
+    "orca_dispatch returns the run id. Wait for the worker completion, then call",
+    "`orca_verify({ runID })` exactly once with that run id. The order has no explicit",
+    "acceptance list, so verify runs the configured default check, which is read-only",
+    "and must pass. Only if verify returns `verified`, call",
+    '`orca_escalate({ kind: "final", outcome: "verified", summary, evidence })`',
+    "with a concise summary and the verified verdict as evidence.",
+  ].join("\n")
+
+  return [
+    `${STALLED_DELEGATE_MARKER}, now, with exactly this input and no other work:`,
+    "```json",
+    JSON.stringify(
+      {
+        goal: "One read-only researcher order, then one final report",
+        brief,
+        acceptance: [],
+      },
+      null,
+      2,
+    ),
+    "```",
+    "Do not edit files, do not call orca_dispatch or any worker yourself, and do",
+    "not poll or message the coordinator. After the tool returns, reply briefly",
+    "with the mission id and coordinator session id, then stop.",
+  ].join("\n")
+}
+
+/**
+ * Worktree, ported to the coordinator: main delegates one builder order whose
+ * content is written in the linked checkout, then the coordinator verifies it.
+ */
+export function worktreeDelegatePrompt(): string {
   const builderPrompt = [
     `Create ${WORKTREE_FILE} in the current directory with exactly this single line and nothing else:`,
     WORKTREE_CONTENT,
@@ -3129,29 +3788,142 @@ function worktreeFirstPrompt(): string {
     "followups: none",
   ].join("\n")
 
+  const brief = [
+    "You are the coordinator for this mission. Do not ask the user anything.",
+    "Call orca_dispatch exactly once with exactly one orca-builder order:",
+    "",
+    `Order id ${WORKTREE_ORDER_ID}, agent orca-builder, files [${JSON.stringify(WORKTREE_FILE)}],`,
+    `acceptance [${JSON.stringify(WORKTREE_CHECK)}].`,
+    "Its prompt must be exactly the following text:",
+    builderPrompt,
+    "",
+    "orca_dispatch returns the run id. Wait for the worker completion, then call",
+    "`orca_verify({ runID })` exactly once with that run id. Only if verify returns",
+    "`verified`, call",
+    '`orca_escalate({ kind: "final", outcome: "verified", summary, evidence })`',
+    `with a concise summary and evidence naming ${WORKTREE_FILE} and the verified verdict.`,
+  ].join("\n")
+
   return [
-    `${DISPATCH_MARKER}, now, with exactly this input and no other work:`,
+    `${STALLED_DELEGATE_MARKER}, now, with exactly this input and no other work:`,
     "```json",
     JSON.stringify(
       {
-        orders: [
-          {
-            id: WORKTREE_ORDER_ID,
-            goal: `Write ${WORKTREE_FILE} in the linked worktree`,
-            files: [WORKTREE_FILE],
-            acceptance: [WORKTREE_CHECK],
-            agent: WORKTREE_AGENT,
-            prompt: builderPrompt,
-          },
-        ],
+        goal: `Write and verify ${WORKTREE_FILE} in the linked worktree`,
+        brief,
+        acceptance: [WORKTREE_CHECK],
       },
       null,
       2,
     ),
     "```",
-    "Do not call orca_verify yet. After the tool returns, reply briefly with the run id.",
+    "Do not edit files, do not call orca_dispatch or any worker yourself, and do",
+    "not poll or message the coordinator. After the tool returns, reply briefly",
+    "with the mission id and coordinator session id, then stop.",
   ].join("\n")
 }
+
+/** The resume note the second main prompt asks `orca_resume` to send. */
+export function stalledResumeNote(): string {
+  return [
+    `${RESUME_NOTE_WORD}: continue the mission now.`,
+    "Call orca_dispatch exactly once with exactly one orca-builder order:",
+    `Order files [${JSON.stringify(STALLED_FILE)}], acceptance [${JSON.stringify(STALLED_CHECK)}].`,
+    `Its prompt must say: create ${STALLED_FILE} in the current directory containing exactly this single line and nothing else: ${STALLED_LINE}`,
+    `Then run ${STALLED_CHECK} and confirm it passes.`,
+    "The worker must end with the formal status/summary/files/checks/followups report block and `status: done`.",
+    "When the worker completion arrives, call `orca_verify({ runID })` once with that run id.",
+    "Only if verify returns `verified`, call",
+    '`orca_escalate({ kind: "final", outcome: "verified", summary, evidence })`',
+    "with a concise summary and the verified verdict as evidence.",
+  ].join("\n")
+}
+
+/**
+ * First stalled-resume prompt: delegate a mission whose coordinator must do
+ * nothing until the human resume note arrives. The deterministic gate is a
+ * literal word, so the first turn and the nudge turn behave identically.
+ */
+export function stalledResumePrompt(): string {
+  const brief = [
+    "You are the coordinator for this mission. Do not ask the user anything.",
+    `Until a message containing the exact word ${RESUME_NOTE_WORD} arrives, reply with`,
+    'exactly the single word `waiting` and call no tools at all. Do not dispatch,',
+    "do not verify, do not escalate, and do not edit anything on those turns.",
+    "",
+    `After a message containing ${RESUME_NOTE_WORD} arrives, follow the note exactly:`,
+    "dispatch one orca-builder order, verify it, and escalate one final report.",
+    "If the note is missing the instructions, reply `waiting` and call no tools.",
+  ].join("\n")
+
+  return [
+    `${STALLED_DELEGATE_MARKER}, now, with exactly this input and no other work:`,
+    "```json",
+    JSON.stringify(
+      {
+        goal: "Wait for a human resume, then write one file and report",
+        brief,
+        acceptance: [],
+      },
+      null,
+      2,
+    ),
+    "```",
+    "Do not edit files, do not call orca_dispatch or any worker yourself, and do",
+    "not poll or message the coordinator. After the tool returns, reply briefly",
+    "with the mission id and coordinator session id, then stop.",
+  ].join("\n")
+}
+
+/** Second stalled-resume prompt: resume the mission with the deterministic note. */
+export function stalledResumeAnswerPrompt(missionID: string): string {
+  return [
+    "Call the orca_resume tool exactly once, now, with exactly this input:",
+    "```json",
+    JSON.stringify({ missionID, note: stalledResumeNote() }, null, 2),
+    "```",
+    "Do not resume again and do not call any other tool. After it returns, reply",
+    "with the mission id and then stop.",
+  ].join("\n")
+}
+
+/**
+ * Failed: the coordinator is told to begin a long-running local command so the
+ * harness has a deterministic execution to interrupt. The interrupt is the
+ * failure mechanism; nothing in the repository is touched.
+ */
+export function failedPrompt(): string {
+  const brief = [
+    "You are the coordinator for this mission. Do not ask the user anything.",
+    "First call the shell tool exactly once with this command and wait for it:",
+    "```",
+    "sleep 180",
+    "```",
+    "Do not dispatch workers, verify, escalate, or edit any file before that",
+    "command returns. This mission intentionally stays in one long execution.",
+  ].join("\n")
+
+  return [
+    `${STALLED_DELEGATE_MARKER}, now, with exactly this input and no other work:`,
+    "```json",
+    JSON.stringify(
+      {
+        goal: "Run one long local command, then stop",
+        brief,
+        acceptance: [],
+      },
+      null,
+      2,
+    ),
+    "```",
+    "Do not edit files, do not call orca_dispatch or any worker yourself, and do",
+    "not poll or message the coordinator. After the tool returns, reply briefly",
+    "with the mission id and coordinator session id, then stop.",
+  ].join("\n")
+}
+
+/** The restart scenario reuses the decision round-trip verbatim. */
+export const restartPrompt = decisionPrompt
 
 async function safeDiagnosticsSummary(
   client: HttpClient,
@@ -3221,6 +3993,27 @@ async function safeStateSummary(
   }
 }
 
+/** The one delivery-count line every new mission scenario prints. */
+export function formatControlCounts(counts: MissionControlCounts): string {
+  return (
+    `main unsolicited deliveries: ${counts.mainUnsolicited} ` +
+    `(decision=${counts.mainDecisions}, ` +
+    `final=${counts.mainFinal} ${counts.mainFinalOutcome ?? "unrecognized"}, ` +
+    `worker=${counts.mainWorkerCompletions}, ` +
+    `coordinator-idle=${counts.mainCoordinatorIdle}, ` +
+    `stalled=${counts.mainStalled}, failed=${counts.mainFailed}, ` +
+    `other=${counts.mainOther}); ` +
+    `coordinator: nudges=${counts.coordinatorNudges}, ` +
+    `answers=${counts.coordinatorAnswers}, ` +
+    `resume=${counts.coordinatorResumes}, ` +
+    `worker-completions=${counts.coordinatorWorkerCompletions}`
+  )
+}
+
+function printControlCounts(counts: MissionControlCounts): string {
+  return formatControlCounts(counts)
+}
+
 async function runDoctor(client: HttpClient, scratch: string, handle: ServerHandle): Promise<void> {
   const doctor = await waitForDoctor(client, scratch)
   const exported = assertDiagnosticsEnvelope(
@@ -3236,51 +4029,86 @@ async function runDoctor(client: HttpClient, scratch: string, handle: ServerHand
   console.log(`scratch: ${scratch}`)
 }
 
-async function runCanonical(client: HttpClient, scratch: string, handle: ServerHandle): Promise<void> {
+async function runCanonical(
+  client: HttpClient,
+  scratch: string,
+  handle: ServerHandle,
+): Promise<void> {
   const doctor = await waitForDoctor(client, scratch)
   const session = await createRootSession(client, scratch)
+  const budget = new ProviderBudget(scenarioPromptBudget("canonical"))
+  const prompt = canonicalPrompt()
+  let coordinatorSessionID: string | undefined
+  let missionID: string | undefined
   let runID: string | undefined
-  let childSessionID: string | undefined
-  let orderID: string | undefined
-  let providerInvocations = 0
-
-  const spendProvider = (phase: string): void => {
-    if (providerInvocations >= PROVIDER_BUDGET) {
-      throw new SmokeError("budget", `provider budget exhausted before ${phase}`)
-    }
-    providerInvocations += 1
-  }
+  let counts: MissionControlCounts | undefined
+  let builderSessionIDs: string[] = []
+  const recorder = await startEventRecorder(client)
 
   try {
-    spendProvider("dispatch")
-    await sendPrompt(client, session.id, firstPrompt(), "dispatch")
-    const run = await waitForRun(client, scratch, session.id, "child", 300_000)
-    runID = run.id
+    budget.spend("canonical root prompt")
+    await sendPrompt(client, session.id, prompt, "canonical-root")
+
+    const mainIdle = await waitForMainIdle(client, session.id, 120_000, "canonical-main")
+    const coordinator = await waitForCoordinator(
+      client,
+      scratch,
+      session.id,
+      MISSION_COORDINATOR_TIMEOUT_MS,
+      "canonical-coordinator",
+    )
+    coordinatorSessionID = coordinator.id
+
+    const observed = await waitForSingleVerifiedMission(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      prompt,
+      recorder,
+      READ_ONLY_AGENT,
+      "canonical",
+    )
+    missionID = observed.missionID
+    runID = observed.runs[0]!.id
+    counts = observed.counts
+    builderSessionIDs = observed.builderSessionIDs
+
+    const run = assertSingleRunMission(
+      observed.runs,
+      observed.builderSessionIDs,
+      observed.counts.coordinatorWorkerCompletions,
+    )
     const order = run.orders[0]!
-    orderID = order.id
-    childSessionID = order.childSessionID
-    assertReadOnlyOrder(order)
-
-    await bestEffortIdle(client, session.id)
-
-    spendProvider("verify")
-    await sendPrompt(client, session.id, secondPrompt(runID), "verify")
-    const verified = await waitForRun(client, scratch, session.id, "verify", 240_000)
-    assertVerified(verified)
+    assertCanonicalOrder(order)
+    if (!Array.isArray(run.unattributed) || run.unattributed.length > 0) {
+      throw new SmokeError("canonical-verify", "the read-only run has unattributed changes")
+    }
 
     const exported = assertDiagnosticsEnvelope(
       await exportDiagnostics(client, scratch),
       forbiddenValues(scratch, handle, [
         session.id,
-        childSessionID ?? "",
-        PROMPT_MARKER,
-        DISPATCH_MARKER,
+        coordinator.id,
+        ...builderSessionIDs,
+        missionID,
+        STALLED_DELEGATE_MARKER,
         DEFAULT_CHECK,
         "Inspect the scratch directory read-only",
       ]),
     )
     assertSetupEvents(exported.events)
-    const counts = assertCanonicalDiagnostics(exported.events, runID, orderID)
+    if (exported.dropped !== 0) {
+      throw new SmokeError("canonical-diagnostics", `diagnostics dropped ${exported.dropped} events`)
+    }
+    const diagnosticCounts = assertMissionDiagnostics(exported.events, runID, {
+      dispatches: 1,
+      orders: 1,
+      spawned: 1,
+      phase: "canonical-diagnostics",
+    })
+    const canonicalCounts = assertCanonicalDiagnostics(exported.events, runID, order.id)
+    budget.assert()
 
     await writeFile(
       join(scratch, "result.json"),
@@ -3288,17 +4116,21 @@ async function runCanonical(client: HttpClient, scratch: string, handle: ServerH
         {
           scenario: "canonical",
           verdict: "verified",
-          sessionID: session.id,
+          mainSessionID: session.id,
+          coordinatorSessionID: coordinator.id,
+          missionID,
           runID,
-          orderID,
-          childSessionID,
+          orderID: order.id,
+          childSessionID: order.childSessionID,
+          deliveries: counts,
           diagnostics: {
             enabled: exported.enabled,
             events: exported.events.length,
             total: exported.total,
             dropped: exported.dropped,
-            ...counts,
+            ...diagnosticCounts,
           },
+          providerInvocations: budget.used,
         },
         null,
         2,
@@ -3306,33 +4138,35 @@ async function runCanonical(client: HttpClient, scratch: string, handle: ServerH
     )
 
     console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
-    console.log("canonical: verified")
-    console.log(`session: ${session.id} run: ${runID}`)
-    console.log(`orders: 1 (${READ_ONLY_AGENT}, ${order.files.length} files)`)
-    console.log(`checks: ${order.checks?.length ?? 0} passed`)
+    console.log("canonical: verified (1 read-only researcher order through the coordinator)")
+    console.log(`main: ${session.id}`)
+    console.log(`coordinator: ${coordinator.id}`)
+    console.log(`mission: ${missionID} run: ${runID}`)
+    console.log(`orders: 1 (${READ_ONLY_AGENT}, ${order.files.length} files, default check passed)`)
+    console.log(printControlCounts(counts))
     console.log(
       `diagnostics: enabled, ${exported.events.length} events, ` +
-        `dispatch.ok=${counts.dispatch}, track.report=${counts.track}, ` +
-        `verify.ok=${counts.verify}, dropped=${exported.dropped}`,
+        `dispatch.ok=${diagnosticCounts.dispatch} (1 order, 1 child), ` +
+        `verify.ok=${diagnosticCounts.verify}, dropped=${exported.dropped}`,
     )
+    console.log(`main busy while coordinator worked: no (busy at ${mainIdle.time.busy ?? 0})`)
+    console.log(`host events observed: ${recorder.events.length}`)
     console.log(`scratch: ${scratch}`)
   } catch (error) {
     const phase = error instanceof SmokeError ? error.phase : "unknown"
     const message = error instanceof SmokeError ? error.message : "unexpected error"
-    const diagnostics = await safeDiagnosticsSummary(client, scratch)
-    if (runID === undefined && isRecord(diagnostics) && Array.isArray(diagnostics.runIDs)) {
-      const recovered = diagnostics.runIDs.find((value): value is string => typeof value === "string")
-      if (recovered !== undefined) runID = recovered
-    }
+    console.error(`deliveries: ${counts === undefined ? "unavailable" : formatControlCounts(counts)}`)
     const evidence = {
       scenario: "canonical",
       phase,
       message,
-      sessionID: session.id,
+      mainSessionID: session.id,
+      coordinatorSessionID,
+      missionID,
       runID,
-      orderID,
-      childSessionID,
-      providerInvocations,
+      builderSessionIDs,
+      providerInvocations: budget.used,
+      deliveries: counts,
       doctor: {
         ok: doctor.ok,
         checks: doctor.checks.map((check) => ({
@@ -3341,13 +4175,15 @@ async function runCanonical(client: HttpClient, scratch: string, handle: ServerH
           ...(check.code !== undefined ? { code: check.code } : {}),
         })),
       },
-      state: await safeStateSummary(client, scratch, session.id),
-      diagnostics,
+      state: await safeStateSummary(client, scratch, coordinatorSessionID ?? session.id),
+      diagnostics: await safeDiagnosticsSummary(client, scratch),
     }
     await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
       () => undefined,
     )
     throw error
+  } finally {
+    recorder.stop()
   }
 }
 
@@ -3727,6 +4563,31 @@ async function waitForMainIdle(
 }
 
 /**
+ * A delivered notice wakes main. Wait for that turn to finish, identified by a
+ * strictly newer busy watermark than the delegation turn, before prompt 2.
+ */
+async function waitForMainNewTurn(
+  client: HttpClient,
+  sessionID: string,
+  afterBusy: number,
+  timeoutMs = DECISION_MAIN_TURN_TIMEOUT_MS,
+  phase = "mission-main-turn",
+): Promise<SessionObservation> {
+  const deadline = Date.now() + timeoutMs
+  let last: SessionObservation | undefined
+  while (Date.now() < deadline) {
+    last = await fetchSessionInfo(client, sessionID)
+    const busy = last.time.busy
+    if (isSessionIdle(last) && busy !== undefined && busy > afterBusy) return last
+    await sleep(250)
+  }
+  throw new SmokeError(
+    phase,
+    `main never finished a turn after the notice (busy=${last?.time.busy ?? "none"}, after=${afterBusy})`,
+  )
+}
+
+/**
  * The decision delivery wakes main for a legitimate turn. Wait for that turn to
  * finish without trusting the stale pre-decision idle: either a newer busy
  * watermark completed, or main already produced an assistant message after the
@@ -3774,8 +4635,24 @@ async function waitForMainDecisionTurn(
   )
 }
 
-async function readMissionRuns(
+/** Read the bounded mission timeline for a main session. */
+async function readMissionTimelines(
   client: HttpClient,
+  directory: string,
+  mainSessionID: string,
+  phase = "mission-timeline",
+): Promise<MissionTimelineObservation[]> {
+  const result = await rpc(client, "missions", directory, { mainSessionID }, 10_000)
+  if (result.status !== 200) {
+    throw new SmokeError(
+      phase,
+      `missions RPC returned ${result.status} (${rpcErrorLabel(result.body)})`,
+    )
+  }
+  return parseMissionTimelines(result.body)
+}
+
+async function readMissionRuns(  client: HttpClient,
   directory: string,
   coordinatorSessionID: string,
   phase = "mission-state",
@@ -3965,6 +4842,313 @@ async function observeDecision(
 }
 
 /** A timeout must say what each run and order looked like, not just counts. */
+/** Every child session of the coordinator, regardless of worker agent. */
+function childSessionIDsFrom(
+  runs: readonly RunLike[],
+  sessions: readonly SessionObservation[],
+  coordinatorSessionID: string,
+): string[] {
+  return [
+    ...new Set([
+      ...runs
+        .flatMap((run) => run.orders ?? [])
+        .map((order) => order.childSessionID)
+        .filter((id): id is string => typeof id === "string"),
+      ...sessions
+        .filter((session) => session.parentID === coordinatorSessionID)
+        .map((session) => session.id),
+    ]),
+  ]
+}
+
+interface ControlObservation {
+  runs: RunLike[]
+  counts: MissionControlCounts
+  builderSessionIDs: string[]
+  deliveries: DeliveryObservation[]
+  missions: MissionTimelineObservation[]
+}
+
+async function observeControl(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompts: readonly string[],
+  recorder: EventRecorder,
+  phase = "mission-delivery",
+): Promise<ControlObservation> {
+  const runs =
+    (await readMissionRuns(client, scratch, coordinatorSessionID, "mission-state")) ?? []
+  const sessions = await fetchSessionList(client, scratch)
+  const builderSessionIDs = childSessionIDsFrom(runs, sessions, coordinatorSessionID)
+  const deliveries = [
+    ...deliveriesFromEvents(recorder.events),
+    ...(await fetchSessionDeliveries(client, coordinatorSessionID, phase)),
+    ...(await fetchSessionDeliveries(client, mainSessionID, phase)),
+  ]
+  const counts = countMissionControlDeliveries({
+    mainSessionID,
+    coordinatorSessionID,
+    builderSessionIDs,
+    deliveries,
+    rootPrompts,
+  })
+  const missions = await readMissionTimelines(client, scratch, mainSessionID)
+  return { runs, counts, builderSessionIDs, deliveries, missions }
+}
+
+function missionOf(
+  observations: MissionTimelineObservation[],
+  missionID: string | undefined,
+): MissionTimelineObservation | undefined {
+  if (missionID !== undefined) {
+    return observations.find((entry) => entry.id === missionID)
+  }
+  return observations.length === 1 ? observations[0] : undefined
+}
+
+/**
+ * Wait for the first stalled window: the coordinator must be nudged exactly
+ * once, then the mission stalls and main receives exactly one stalled notice.
+ */
+async function waitForStalledWindow(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompt: string,
+  recorder: EventRecorder,
+): Promise<ControlObservation & { missionID: string }> {
+  const deadline = Date.now() + MISSION_COMPLETE_TIMEOUT_MS
+  let last = "no mission"
+  while (Date.now() < deadline) {
+    const observed = await observeControl(
+      client,
+      scratch,
+      mainSessionID,
+      coordinatorSessionID,
+      [rootPrompt],
+      recorder,
+      "stalled-delivery",
+    )
+    const mission = missionOf(observed.missions, undefined)
+    if (mission !== undefined) {
+      // Extra nudges/stalled notices are impossible, fail fast.
+      if (observed.counts.coordinatorNudges > 1 || observed.counts.mainStalled > 1) {
+        assertStalledWindow({ ...observed.counts, coordinatorNudges: 2 })
+      }
+      if (observed.counts.mainFinal > 0 || observed.counts.mainFailed > 0) {
+        throw new SmokeError(
+          "stalled-notice",
+          "the no-op mission produced a final or failed notice instead of stalling",
+        )
+      }
+      last =
+        `state=${mission.state} nudges=${observed.counts.coordinatorNudges} ` +
+        `stalled=${observed.counts.mainStalled} final=${observed.counts.mainFinal}`
+      if (mission.state === "stalled" && observed.counts.mainStalled === 1) {
+        assertStalledWindow(observed.counts)
+        assertMissionState(observed.missions, mission.id, "stalled")
+        return { ...observed, missionID: mission.id }
+      }
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError("stalled-timeout", `the mission did not stall in time (${last})`)
+}
+
+/** Wait for the resumed mission's one verified run, one builder and one final. */
+async function waitForResumedComplete(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  missionID: string,
+  rootPrompts: readonly string[],
+  recorder: EventRecorder,
+): Promise<ControlObservation> {
+  const deadline = Date.now() + MISSION_COMPLETE_TIMEOUT_MS
+  let last = "no run"
+  while (Date.now() < deadline) {
+    const observed = await observeControl(
+      client,
+      scratch,
+      mainSessionID,
+      coordinatorSessionID,
+      rootPrompts,
+      recorder,
+      "stalled-resume-delivery",
+    )
+    const mission = missionOf(observed.missions, missionID)
+    if (observed.runs.length > 1) {
+      throw new SmokeError(
+        "stalled-resume-runs",
+        `the mission has ${observed.runs.length} runs, expected exactly 1`,
+      )
+    }
+    const run = observed.runs[0]
+    const verified =
+      run !== undefined &&
+      run.orders.length === 1 &&
+      run.orders[0]!.stage === "verified" &&
+      run.orders[0]!.verdict === "verified" &&
+      run.orders[0]!.stale !== true
+    last =
+      `state=${mission?.state ?? "none"} verified=${verified} ` +
+      `resumes=${observed.counts.coordinatorResumes} final=${observed.counts.mainFinal} ` +
+      `workers=${observed.counts.coordinatorWorkerCompletions}/${observed.builderSessionIDs.length}`
+    if (
+      verified &&
+      mission?.state === "done" &&
+      observed.counts.mainFinal === 1 &&
+      observed.counts.coordinatorResumes === 1
+    ) {
+      assertSingleRunMission(
+        observed.runs,
+        observed.builderSessionIDs,
+        observed.counts.coordinatorWorkerCompletions,
+      )
+      assertStalledResumeComplete(observed.counts, observed.builderSessionIDs)
+      return observed
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError("stalled-resume-timeout", `the mission did not finish in time (${last})`)
+}
+
+/** Wait for the failure notice, then re-read after a grace window. */
+async function waitForFailedWindow(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompt: string,
+  recorder: EventRecorder,
+): Promise<ControlObservation & { missionID: string }> {
+  const deadline = Date.now() + MISSION_COMPLETE_TIMEOUT_MS
+  let last = "no mission"
+  while (Date.now() < deadline) {
+    const observed = await observeControl(
+      client,
+      scratch,
+      mainSessionID,
+      coordinatorSessionID,
+      [rootPrompt],
+      recorder,
+      "failed-delivery",
+    )
+    const mission = missionOf(observed.missions, undefined)
+    if (mission !== undefined) {
+      if (observed.counts.mainFailed > 1) {
+        throw new SmokeError(
+          "failed-notice",
+          `main received ${observed.counts.mainFailed} failed notices, expected exactly 1`,
+        )
+      }
+      last =
+        `state=${mission.state} failed=${observed.counts.mainFailed} ` +
+        `final=${observed.counts.mainFinal} decisions=${observed.counts.mainDecisions}`
+      if (mission.state === "failed" && observed.counts.mainFailed === 1) {
+        await sleep(FAILED_DELAY_MS)
+        const settled = await observeControl(
+          client,
+          scratch,
+          mainSessionID,
+          coordinatorSessionID,
+          [rootPrompt],
+          recorder,
+          "failed-delivery",
+        )
+        assertFailedWindow(settled.counts)
+        assertMissionState(settled.missions, mission.id, "failed")
+        return { ...settled, missionID: mission.id }
+      }
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError("failed-timeout", `the mission did not fail in time (${last})`)
+}
+
+/**
+ * Wait for one coordinated mission with a single run. Shared by canonical
+ * (read-only researcher) and worktree (one builder) so their delivery
+ * invariants are identical.
+ */
+async function waitForSingleVerifiedMission(
+  client: HttpClient,
+  scratch: string,
+  mainSessionID: string,
+  coordinatorSessionID: string,
+  rootPrompt: string,
+  recorder: EventRecorder,
+  expectedAgent: string,
+  phase: string,
+): Promise<ControlObservation & { missionID: string }> {
+  const deadline = Date.now() + MISSION_COMPLETE_TIMEOUT_MS
+  let last = "no run"
+  while (Date.now() < deadline) {
+    const observed = await observeControl(
+      client,
+      scratch,
+      mainSessionID,
+      coordinatorSessionID,
+      [rootPrompt],
+      recorder,
+      phase,
+    )
+    const mission = missionOf(observed.missions, undefined)
+    if (observed.runs.length > 1) {
+      throw new SmokeError(phase, `the mission has ${observed.runs.length} runs, expected exactly 1`)
+    }
+    const run = observed.runs[0]
+    const verified =
+      run !== undefined &&
+      run.orders.length === 1 &&
+      run.orders[0]!.stage === "verified" &&
+      run.orders[0]!.verdict === "verified" &&
+      run.orders[0]!.stale !== true
+    if (run !== undefined && run.orders.length > 1) {
+      throw new SmokeError(phase, `the run holds ${run.orders.length} orders, expected exactly 1`)
+    }
+    if (observed.counts.mainFinal > 1) {
+      throw new SmokeError(
+        phase,
+        `main received ${observed.counts.mainFinal} finals, expected exactly 1`,
+      )
+    }
+    if (observed.counts.mainStalled > 0 || observed.counts.mainFailed > 0) {
+      throw new SmokeError(phase, "main received a stalled or failed notice instead of a final")
+    }
+    if (observed.counts.mainWorkerCompletions > 0 || observed.counts.mainCoordinatorIdle > 0) {
+      throw new SmokeError(phase, "main received worker or coordinator-idle deliveries")
+    }
+    last =
+      `state=${mission?.state ?? "none"} verified=${verified} ` +
+      `workers=${observed.counts.coordinatorWorkerCompletions}/${observed.builderSessionIDs.length} ` +
+      `final=${observed.counts.mainFinal}`
+    if (
+      run !== undefined &&
+      verified &&
+      run.orders[0]!.agent === expectedAgent &&
+      mission?.state === "done" &&
+      observed.counts.mainFinal === 1 &&
+      observed.counts.mainFinalOutcome === "verified" &&
+      observed.counts.mainOther === 0 &&
+      observed.counts.mainUnsolicited === 1
+    ) {
+      assertSingleRunMission(
+        observed.runs,
+        observed.builderSessionIDs,
+        observed.counts.coordinatorWorkerCompletions,
+      )
+      return { ...observed, missionID: mission.id }
+    }
+    await sleep(1000)
+  }
+  throw new SmokeError(`${phase}-timeout`, `the mission did not finish in time (${last})`)
+}
+
 function decisionRunStatus(runs: readonly RunLike[]): string {
   if (runs.length === 0) return "runs=none"
   // `orca.state` exposes unattributed per run (not per order); include it once
@@ -4291,6 +5475,20 @@ async function writeDecisionObservation(
   ).catch(() => undefined)
 }
 
+/**
+ * Save the exact lifecycle observations that produced a stalled-resume,
+ * failed, or restart verdict, so `--replay` can re-check them offline.
+ */
+async function writeMissionObservation(
+  scratch: string,
+  dump: DecisionReplayDump,
+): Promise<void> {
+  await writeFile(
+    join(scratch, "mission-observation.json"),
+    `${JSON.stringify(dump, null, 2)}\n`,
+  ).catch(() => undefined)
+}
+
 async function runDecision(
   client: HttpClient,
   scratch: string,
@@ -4575,16 +5773,681 @@ async function runDecision(
   }
 }
 
+async function runStalledResume(
+  client: HttpClient,
+  scratch: string,
+  handle: ServerHandle,
+): Promise<void> {
+  const doctor = await waitForDoctor(client, scratch)
+  const session = await createRootSession(client, scratch)
+  const budget = new ProviderBudget(scenarioPromptBudget("stalled-resume"))
+  const prompt = stalledResumePrompt()
+  let coordinatorSessionID: string | undefined
+  let missionID: string | undefined
+  let runID: string | undefined
+  let counts: MissionControlCounts | undefined
+  let builderSessionIDs: string[] = []
+  let rootPrompts: string[] = [prompt]
+  const recorder = await startEventRecorder(client)
+
+  try {
+    budget.spend("stalled-resume root prompt")
+    await sendPrompt(client, session.id, prompt, "stalled-root")
+
+    const mainIdle = await waitForMainIdle(client, session.id, 120_000, "stalled-main")
+    const mainBusyAtIdle = mainIdle.time.busy ?? 0
+    const coordinator = await waitForCoordinator(
+      client,
+      scratch,
+      session.id,
+      MISSION_COORDINATOR_TIMEOUT_MS,
+      "stalled-coordinator",
+    )
+    coordinatorSessionID = coordinator.id
+
+    const stalled = await waitForStalledWindow(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      prompt,
+      recorder,
+    )
+    missionID = stalled.missionID
+    counts = stalled.counts
+    assertStalledWindow(counts)
+    if (!counts.mainUnsolicited) {
+      throw new SmokeError("stalled-notice", "the stalled notice was not the one delivery")
+    }
+
+    // Let main finish its notice turn before the human resume prompt.
+    await waitForMainNewTurn(client, session.id, mainBusyAtIdle, DECISION_MAIN_TURN_TIMEOUT_MS, "stalled-main-turn")
+
+    const resumePrompt = stalledResumeAnswerPrompt(missionID)
+    rootPrompts = [prompt, resumePrompt]
+    budget.spend("stalled-resume resume prompt")
+    await sendPrompt(client, session.id, resumePrompt, "stalled-resume")
+
+    const resumed = await waitForResumedComplete(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      missionID,
+      rootPrompts,
+      recorder,
+    )
+    counts = resumed.counts
+    builderSessionIDs = resumed.builderSessionIDs
+    runID = resumed.runs[0]!.id
+
+    const run = assertSingleRunMission(
+      resumed.runs,
+      resumed.builderSessionIDs,
+      resumed.counts.coordinatorWorkerCompletions,
+    )
+    const order = run.orders[0]!
+    if (order.agent !== MISSION_AGENT) {
+      throw new SmokeError("stalled-workers", `order used agent ${order.agent}, not ${MISSION_AGENT}`)
+    }
+    if (order.files.length !== 1 || order.files[0] !== STALLED_FILE) {
+      throw new SmokeError("stalled-workers", `the order did not declare only ${STALLED_FILE}`)
+    }
+    if (!Array.isArray(order.changedFiles) || !order.changedFiles.includes(STALLED_FILE)) {
+      throw new SmokeError("stalled-workers", `${STALLED_FILE} was not attributed to the order`)
+    }
+    const content = await readFile(join(scratch, STALLED_FILE), "utf8").catch(() => undefined)
+    if (content === undefined) {
+      throw new SmokeError("stalled-files", `${STALLED_FILE} does not exist after the resume`)
+    }
+    if (content !== `${STALLED_LINE}\n` && content !== STALLED_LINE) {
+      throw new SmokeError("stalled-files", `${STALLED_FILE} does not contain exactly its line`)
+    }
+
+    const exported = assertDiagnosticsEnvelope(
+      await exportDiagnostics(client, scratch),
+      forbiddenValues(scratch, handle, [
+        session.id,
+        coordinator.id,
+        ...builderSessionIDs,
+        missionID,
+        STALLED_DELEGATE_MARKER,
+        RESUME_NOTE_WORD,
+        STALLED_LINE,
+        STALLED_CHECK,
+      ]),
+    )
+    assertSetupEvents(exported.events)
+    if (exported.dropped !== 0) {
+      throw new SmokeError(
+        "stalled-diagnostics",
+        `diagnostics dropped ${exported.dropped} events`,
+      )
+    }
+    const diagnosticCounts = assertMissionDiagnostics(exported.events, runID, {
+      dispatches: 1,
+      orders: 1,
+      spawned: 1,
+      phase: "stalled-diagnostics",
+    })
+    budget.assert()
+
+    await writeMissionObservation(scratch, {
+      scenario: "stalled-resume",
+      stage: "complete",
+      mainSessionID: session.id,
+      coordinatorSessionID: coordinator.id,
+      builderSessionIDs,
+      rootPrompts,
+      missionID,
+      runIDs: [runID],
+      runs: resumed.runs,
+      deliveries: resumed.deliveries,
+    })
+
+    await writeFile(
+      join(scratch, "result.json"),
+      `${JSON.stringify(
+        {
+          scenario: "stalled-resume",
+          verdict: "verified",
+          mainSessionID: session.id,
+          coordinatorSessionID: coordinator.id,
+          missionID,
+          runID,
+          builderSessionIDs,
+          deliveries: counts,
+          diagnostics: {
+            enabled: exported.enabled,
+            events: exported.events.length,
+            total: exported.total,
+            dropped: exported.dropped,
+            ...diagnosticCounts,
+          },
+          providerInvocations: budget.used,
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
+    console.log("stalled-resume: verified (one nudge, one stall notice, one resume, one final)")
+    console.log(`main: ${session.id}`)
+    console.log(`coordinator: ${coordinator.id}`)
+    console.log(`mission: ${missionID} run: ${runID}`)
+    console.log(`file: ${STALLED_FILE} exact line present after resume`)
+    console.log(printControlCounts(counts))
+    console.log(
+      `diagnostics: enabled, ${exported.events.length} events, ` +
+        `dispatch.ok=${diagnosticCounts.dispatch} (1 order, 1 child), ` +
+        `verify.ok=${diagnosticCounts.verify}, dropped=${exported.dropped}`,
+    )
+    console.log(`host events observed: ${recorder.events.length}`)
+    console.log(`scratch: ${scratch}`)
+  } catch (error) {
+    const phase = error instanceof SmokeError ? error.phase : "unknown"
+    const message = error instanceof SmokeError ? error.message : "unexpected error"
+    console.error(`deliveries: ${counts === undefined ? "unavailable" : formatControlCounts(counts)}`)
+    const evidence = {
+      scenario: "stalled-resume",
+      phase,
+      message,
+      mainSessionID: session.id,
+      coordinatorSessionID,
+      missionID,
+      runID,
+      builderSessionIDs,
+      providerInvocations: budget.used,
+      rootPrompts: rootPrompts.map((text) => (text.length > 0 ? "<root prompt>" : text)),
+      deliveries: counts,
+      doctor: {
+        ok: doctor.ok,
+        checks: doctor.checks.map((check) => ({
+          name: check.name,
+          ok: check.ok,
+          ...(check.code !== undefined ? { code: check.code } : {}),
+        })),
+      },
+      state: await safeStateSummary(client, scratch, coordinatorSessionID ?? session.id),
+      diagnostics: await safeDiagnosticsSummary(client, scratch),
+    }
+    await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
+      () => undefined,
+    )
+    throw error
+  } finally {
+    recorder.stop()
+  }
+}
+
+async function runFailed(
+  client: HttpClient,
+  scratch: string,
+  handle: ServerHandle,
+): Promise<void> {
+  const doctor = await waitForDoctor(client, scratch)
+  const session = await createRootSession(client, scratch)
+  const budget = new ProviderBudget(scenarioPromptBudget("failed"))
+  const prompt = failedPrompt()
+  let coordinatorSessionID: string | undefined
+  let missionID: string | undefined
+  let counts: MissionControlCounts | undefined
+  let buildSessionIDs: string[] = []
+  let interruptResult: string | undefined
+  let dispatchRejected: boolean | undefined
+  const recorder = await startEventRecorder(client)
+
+  try {
+    budget.spend("failed root prompt")
+    await sendPrompt(client, session.id, prompt, "failed-root")
+
+    await waitForMainIdle(client, session.id, 120_000, "failed-main")
+    const coordinator = await waitForCoordinator(
+      client,
+      scratch,
+      session.id,
+      MISSION_COORDINATOR_TIMEOUT_MS,
+      "failed-coordinator",
+    )
+    coordinatorSessionID = coordinator.id
+
+    // Interrupt only once the coordinator is actually executing, so the host
+    // emits a real non-shutdown interruption for the plugin to classify.
+    const deadline = Date.now() + MISSION_COORDINATOR_TIMEOUT_MS
+    let interrupted = false
+    while (Date.now() < deadline) {
+      const info = await fetchSessionInfo(client, coordinator.id)
+      if (!isSessionIdle(info)) {
+        const result = expectOk(
+          await httpRequest(client, "POST", `/api/session/${coordinator.id}/interrupt`, undefined, 20_000),
+          "failed-interrupt",
+          "session interrupt",
+        )
+        const data = isRecord(result.body) && isRecord(result.body.data) ? result.body.data : undefined
+        interruptResult = isRecord(data) ? `interrupted=${String(data.interrupted)}` : "interrupted"
+        interrupted = true
+        break
+      }
+      await sleep(100)
+    }
+    if (!interrupted) {
+      throw new SmokeError("failed-interrupt", "the coordinator never started an execution to interrupt")
+    }
+
+    const failed = await waitForFailedWindow(
+      client,
+      scratch,
+      session.id,
+      coordinator.id,
+      prompt,
+      recorder,
+    )
+    missionID = failed.missionID
+    counts = failed.counts
+    buildSessionIDs = failed.builderSessionIDs
+
+    // The dispatch rejection cannot be exercised without prompting the failed
+    // coordinator again, which would spend an unapproved provider call. Record
+    // explicitly that it was skipped rather than implied.
+    dispatchRejected = false
+
+    const exported = assertDiagnosticsEnvelope(
+      await exportDiagnostics(client, scratch),
+      forbiddenValues(scratch, handle, [session.id, coordinator.id, missionID, STALLED_DELEGATE_MARKER]),
+    )
+    assertSetupEvents(exported.events)
+    budget.assert()
+
+    await writeMissionObservation(scratch, {
+      scenario: "failed",
+      stage: "complete",
+      mainSessionID: session.id,
+      coordinatorSessionID: coordinator.id,
+      builderSessionIDs: buildSessionIDs,
+      rootPrompts: [prompt],
+      missionID,
+      deliveries: failed.deliveries,
+    })
+
+    await writeFile(
+      join(scratch, "result.json"),
+      `${JSON.stringify(
+        {
+          scenario: "failed",
+          verdict: "failed",
+          mainSessionID: session.id,
+          coordinatorSessionID: coordinator.id,
+          missionID,
+          deliveries: counts,
+          interrupt: interruptResult,
+          dispatchRejectedExercised: dispatchRejected,
+          providerInvocations: budget.used,
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
+    console.log("failed: failed (one interrupt, one failed notice, no decision or final)")
+    console.log(`main: ${session.id}`)
+    console.log(`coordinator: ${coordinator.id}`)
+    console.log(`mission: ${missionID}`)
+    console.log(`interrupt: ${interruptResult ?? "none"}`)
+    console.log(`dispatch-rejected assertion: skipped (would spend another provider prompt)`)
+    console.log(printControlCounts(counts))
+    console.log(`scratch: ${scratch}`)
+  } catch (error) {
+    const phase = error instanceof SmokeError ? error.phase : "unknown"
+    const message = error instanceof SmokeError ? error.message : "unexpected error"
+    console.error(`deliveries: ${counts === undefined ? "unavailable" : formatControlCounts(counts)}`)
+    const evidence = {
+      scenario: "failed",
+      phase,
+      message,
+      mainSessionID: session.id,
+      coordinatorSessionID,
+      missionID,
+      buildSessionIDs,
+      providerInvocations: budget.used,
+      interrupt: interruptResult,
+      deliveries: counts,
+      doctor: {
+        ok: doctor.ok,
+        checks: doctor.checks.map((check) => ({
+          name: check.name,
+          ok: check.ok,
+          ...(check.code !== undefined ? { code: check.code } : {}),
+        })),
+      },
+      state: await safeStateSummary(client, scratch, coordinatorSessionID ?? session.id),
+      diagnostics: await safeDiagnosticsSummary(client, scratch),
+    }
+    await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
+      () => undefined,
+    )
+    throw error
+  } finally {
+    recorder.stop()
+  }
+}
+
+async function runRestart(
+  initial: { client: HttpClient; handle: ServerHandle },
+  scratch: string,
+  restart: RestartServer,
+): Promise<void> {
+  let active = initial
+  const doctor = await waitForDoctor(active.client, scratch)
+  const session = await createRootSession(active.client, scratch)
+  const budget = new ProviderBudget(scenarioPromptBudget("restart"))
+  const prompt = restartPrompt()
+  let coordinatorSessionID: string | undefined
+  let missionID: string | undefined
+  let decision: DecisionIdentity | undefined
+  let counts: MissionControlCounts | undefined
+  let builderSessionIDs: string[] = []
+  let runIDs: string[] = []
+  let rootPrompts: string[] = [prompt]
+  let beforeRestart: DeliveryObservation[] = []
+  let recorder = await startEventRecorder(active.client)
+
+  try {
+    budget.spend("restart root prompt")
+    await sendPrompt(active.client, session.id, prompt, "restart-root")
+
+    const mainIdle = await waitForMainIdle(active.client, session.id, 120_000, "restart-main")
+    const mainBusyAtIdle = mainIdle.time.busy ?? 0
+    const coordinator = await waitForCoordinator(
+      active.client,
+      scratch,
+      session.id,
+      DECISION_COORDINATOR_TIMEOUT_MS,
+      "restart-coordinator",
+    )
+    coordinatorSessionID = coordinator.id
+
+    const open = await waitForDecisionOpen(
+      active.client,
+      scratch,
+      session.id,
+      coordinator.id,
+      prompt,
+      recorder,
+      (runs, builders) => {
+        runIDs = runs.map((run) => run.id)
+        builderSessionIDs = [...builders]
+      },
+    )
+    decision = open.decision
+    counts = {
+      ...open.counts,
+      coordinatorResumes: 0,
+      coordinatorResumeMissionIDs: [],
+    }
+    assertDecisionOpen(open.counts)
+    await waitForMainDecisionTurn(active.client, session.id, mainBusyAtIdle, decision.decisionID)
+
+    const before = await observeControl(
+      active.client,
+      scratch,
+      session.id,
+      coordinator.id,
+      [prompt],
+      recorder,
+      "restart-delivery",
+    )
+    beforeRestart = before.deliveries
+    counts = before.counts
+    builderSessionIDs = [...before.builderSessionIDs]
+    runIDs = before.runs.map((run) => run.id)
+    const preRestartRunIDs = [...runIDs]
+    if (counts.coordinatorNudges > 0) {
+      throw new SmokeError(
+        "restart-nudge",
+        `the coordinator received ${counts.coordinatorNudges} nudges while the decision waited`,
+      )
+    }
+
+    // Restart the isolated smoke server on the same scratch data.
+    recorder.stop()
+    active = await restart()
+    recorder = await startEventRecorder(active.client)
+    await primeVcs(active.client, scratch)
+
+    const restoredDoctor = await waitForDoctor(active.client, scratch)
+    if (!restoredDoctor.ok) {
+      throw new SmokeError("restart-doctor", "doctor was not healthy after the restart")
+    }
+
+    const after = await observeControl(
+      active.client,
+      scratch,
+      session.id,
+      coordinator.id,
+      [prompt],
+      recorder,
+      "restart-delivery",
+    )
+    counts = after.counts
+    builderSessionIDs = [...after.builderSessionIDs]
+    const afterRunIDs = after.runs.map((run) => run.id)
+    if (afterRunIDs.length !== runIDs.length || afterRunIDs.some((id) => !runIDs.includes(id))) {
+      throw new SmokeError("restart-state", "the mission runs did not survive the restart with the same ids")
+    }
+    const mission = missionOf(after.missions, decision.missionID)
+    if (mission === undefined) {
+      throw new SmokeError("restart-state", "the mission did not survive the restart")
+    }
+    if (mission.state !== "needs-decision") {
+      throw new SmokeError(
+        "restart-state",
+        `the restored mission was ${mission.state}, expected needs-decision`,
+      )
+    }
+    assertNoReplayedDeliveries(beforeRestart, after.deliveries, {
+      sessionIDs: [session.id, coordinator.id],
+      rootPrompts: [prompt],
+      inboundOnly: true,
+    })
+    if (counts.mainDecisions !== 1) {
+      throw new SmokeError(
+        "restart-decision",
+        `the decision was delivered ${counts.mainDecisions} times across the restart`,
+      )
+    }
+    if (counts.coordinatorNudges > 0 || counts.mainStalled > 0 || counts.mainFailed > 0) {
+      throw new SmokeError(
+        "restart-notice",
+        "a coordinator waiting on a decision was nudged, stalled, or failed after restart",
+      )
+    }
+    if (counts.coordinatorAnswers > 0) {
+      throw new SmokeError("restart-answer", "an answer was delivered before prompt 2")
+    }
+
+    const answerPrompt = decisionAnswerPrompt(decision.missionID, decision.decisionID)
+    rootPrompts = [prompt, answerPrompt]
+    budget.spend("restart answer prompt")
+    await sendPrompt(active.client, session.id, answerPrompt, "restart-answer")
+
+    const complete = await waitForDecisionComplete(
+      active.client,
+      scratch,
+      session.id,
+      coordinator.id,
+      rootPrompts,
+      recorder,
+      (runs, builders) => {
+        runIDs = runs.map((run) => run.id)
+        builderSessionIDs = [...builders]
+      },
+    )
+    builderSessionIDs = [...complete.builderSessionIDs]
+    runIDs = complete.runs.map((run) => run.id)
+
+    const settled = await observeControl(
+      active.client,
+      scratch,
+      session.id,
+      coordinator.id,
+      rootPrompts,
+      recorder,
+      "restart-delivery",
+    )
+    counts = settled.counts
+    builderSessionIDs = [...settled.builderSessionIDs]
+
+    assertRestartDecisionComplete(counts, {
+      missionID: decision.missionID,
+      decisionID: decision.decisionID,
+      answer: DECISION_ANSWER,
+      builderSessionIDs,
+    })
+    assertRestartRunsSurvived(
+      {
+        runIDs: preRestartRunIDs,
+        missionID: decision.missionID,
+        decisionID: decision.decisionID,
+        expectedRunCount: 2,
+      },
+      {
+        runIDs,
+        ...(counts.decision !== undefined
+          ? { missionID: counts.decision.missionID, decisionID: counts.decision.decisionID }
+          : {}),
+      },
+    )
+    assertDecisionRuns(complete.runs)
+
+    const finalTimelines = await readMissionTimelines(active.client, scratch, session.id)
+    const finished = missionOf(finalTimelines, decision.missionID)
+    if (finished?.state !== "done" || finished.finalOutcome !== "verified") {
+      throw new SmokeError(
+        "restart-final",
+        `the mission ended as ${finished?.state ?? "missing"}/${finished?.finalOutcome ?? "none"}`,
+      )
+    }
+
+    for (const [file, line] of [
+      [DECISION_A_FILE, DECISION_A_LINE],
+      [DECISION_B_FILE, DECISION_B_LINE],
+    ] as const) {
+      const content = await readFile(join(scratch, file), "utf8").catch(() => undefined)
+      if (content !== `${line}\n` && content !== line) {
+        throw new SmokeError("restart-files", `${file} does not contain exactly its expected line`)
+      }
+    }
+
+    const exported = assertDiagnosticsEnvelope(
+      await exportDiagnostics(active.client, scratch),
+      forbiddenValues(scratch, active.handle, [
+        session.id,
+        coordinator.id,
+        ...builderSessionIDs,
+        decision.missionID,
+        decision.decisionID,
+        STALLED_DELEGATE_MARKER,
+        DECISION_A_LINE,
+        DECISION_B_LINE,
+      ]),
+    )
+    assertSetupEvents(exported.events)
+    budget.assert()
+
+    await writeMissionObservation(scratch, {
+      scenario: "restart",
+      stage: "complete",
+      mainSessionID: session.id,
+      coordinatorSessionID: coordinator.id,
+      builderSessionIDs,
+      rootPrompts,
+      missionID: decision.missionID,
+      decisionID: decision.decisionID,
+      answer: DECISION_ANSWER,
+      runIDs,
+      runs: complete.runs,
+      deliveries: settled.deliveries,
+    })
+
+    await writeFile(
+      join(scratch, "result.json"),
+      `${JSON.stringify(
+        {
+          scenario: "restart",
+          verdict: "verified",
+          restarted: true,
+          mainSessionID: session.id,
+          coordinatorSessionID: coordinator.id,
+          missionID: decision.missionID,
+          decisionID: decision.decisionID,
+          answer: DECISION_ANSWER,
+          builderSessionIDs,
+          runIDs,
+          deliveries: counts,
+          providerInvocations: budget.used,
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
+    console.log("restart: verified (decision survived, one answer, one final)")
+    console.log(`main: ${session.id}`)
+    console.log(`coordinator: ${coordinator.id}`)
+    console.log(`mission: ${decision.missionID} decision: ${decision.decisionID}`)
+    console.log(`runs survived: ${runIDs.join(", ")}`)
+    console.log(printControlCounts(counts))
+    console.log(`scratch: ${scratch}`)
+  } catch (error) {
+    const phase = error instanceof SmokeError ? error.phase : "unknown"
+    const message = error instanceof SmokeError ? error.message : "unexpected error"
+    console.error(`deliveries: ${counts === undefined ? "unavailable" : formatControlCounts(counts)}`)
+    const evidence = {
+      scenario: "restart",
+      phase,
+      message,
+      mainSessionID: session.id,
+      coordinatorSessionID,
+      missionID: decision?.missionID,
+      decisionID: decision?.decisionID,
+      runIDs,
+      builderSessionIDs,
+      providerInvocations: budget.used,
+      deliveries: counts,
+      doctor: {
+        ok: doctor.ok,
+        checks: doctor.checks.map((check) => ({
+          name: check.name,
+          ok: check.ok,
+          ...(check.code !== undefined ? { code: check.code } : {}),
+        })),
+      },
+      state: await safeStateSummary(active.client, scratch, coordinatorSessionID ?? session.id),
+      diagnostics: await safeDiagnosticsSummary(active.client, scratch),
+    }
+    await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
+      () => undefined,
+    )
+    throw error
+  } finally {
+    recorder.stop()
+  }
+}
+
 type RestartServer = () => Promise<{ client: HttpClient; handle: ServerHandle }>
 
 /**
- * Linked-worktree end-to-end smoke:
+ * Linked-worktree mission smoke:
  * 1. create the checkout through OpenCode's worktree inventory (not raw git);
  * 2. prove doctor is healthy at that location;
- * 3. spend exactly two provider prompts: dispatch one writing builder order and
- *    verify it in the same root session;
+ * 3. spend one harness prompt: main delegates, the coordinator dispatches one
+ *    writing builder, verifies it, and escalates one final;
  * 4. edit the file externally and prove state is stale with no verdict;
- * 5. restart the server and prove doctor, storage, and the stale view survive.
+ * 5. restart the server and prove doctor, storage, the stale view and the
+ *    delivered set survive with no replayed delivery.
  */
 async function runWorktree(
   initial: { client: HttpClient; handle: ServerHandle },
@@ -4594,10 +6457,16 @@ async function runWorktree(
   let active = initial
   let linked: string | undefined
   let sessionID: string | undefined
+  let coordinatorSessionID: string | undefined
   let runID: string | undefined
   let orderID: string | undefined
   let childSessionID: string | undefined
-  let providerInvocations = 0
+  let missionID: string | undefined
+  let counts: MissionControlCounts | undefined
+  let beforeRestart: DeliveryObservation[] = []
+  const budget = new ProviderBudget(scenarioPromptBudget("worktree"))
+  const prompt = worktreeDelegatePrompt()
+  let recorder = await startEventRecorder(active.client)
 
   try {
     const canonicalLocation = await fetchLocation(active.client, scratch)
@@ -4633,67 +6502,87 @@ async function runWorktree(
 
     const session = await createRootSession(active.client, linked)
     sessionID = session.id
+    await primeVcs(active.client, linked)
 
-    const spendProvider = (phase: string): void => {
-      if (providerInvocations >= PROVIDER_BUDGET) {
-        throw new SmokeError("budget", `provider budget exhausted before ${phase}`)
-      }
-      providerInvocations += 1
-    }
+    budget.spend("worktree root prompt")
+    await sendPrompt(active.client, session.id, prompt, "worktree-root")
+    const mainIdle = await waitForMainIdle(active.client, session.id, 120_000, "worktree-main")
+    const coordinator = await waitForCoordinator(
+      active.client,
+      linked,
+      session.id,
+      MISSION_COORDINATOR_TIMEOUT_MS,
+      "worktree-coordinator",
+    )
+    coordinatorSessionID = coordinator.id
 
-    spendProvider("dispatch")
-    await sendPrompt(active.client, session.id, worktreeFirstPrompt(), "dispatch")
-    const dispatched = await waitForRun(active.client, linked, session.id, "child", 300_000)
-    runID = dispatched.id
-    const order = dispatched.orders[0]!
-    orderID = order.id
-    childSessionID = order.childSessionID
-    if (order.agent !== WORKTREE_AGENT) {
-      throw new SmokeError("dispatch", `order used agent ${order.agent}, not ${WORKTREE_AGENT}`)
-    }
-    if (order.files.length !== 1 || order.files[0] !== WORKTREE_FILE) {
-      throw new SmokeError("dispatch", `the order did not declare only ${WORKTREE_FILE}`)
-    }
-
-    await bestEffortIdle(active.client, session.id)
-
-    spendProvider("verify")
-    await sendPrompt(active.client, session.id, secondPrompt(runID), "verify")
-    const verified = await waitForRun(active.client, linked, session.id, "verify", 240_000)
-    assertWorktreeVerified(verified)
+    const observed = await waitForSingleVerifiedMission(
+      active.client,
+      linked,
+      session.id,
+      coordinator.id,
+      prompt,
+      recorder,
+      WORKTREE_AGENT,
+      "worktree",
+    )
+    missionID = observed.missionID
+    counts = observed.counts
+    const run = assertSingleRunMission(
+      observed.runs,
+      observed.builderSessionIDs,
+      observed.counts.coordinatorWorkerCompletions,
+    )
+    runID = run.id
+    orderID = run.orders[0]!.id
+    childSessionID = run.orders[0]!.childSessionID
+    assertWorktreeVerified(run)
 
     const exported = assertDiagnosticsEnvelope(
       await exportDiagnostics(active.client, linked),
       forbiddenValues(scratch, active.handle, [
         linked,
         session.id,
+        coordinator.id,
         childSessionID ?? "",
+        missionID,
         WORKTREE_MARKER,
         WORKTREE_CONTENT,
         WORKTREE_CHECK,
-        DISPATCH_MARKER,
+        STALLED_DELEGATE_MARKER,
       ]),
     )
     assertSetupEvents(exported.events)
-    const counts = assertCanonicalDiagnostics(exported.events, runID, orderID)
-    if (counts.track !== 1) {
-      throw new SmokeError(
-        "diagnostics",
-        `expected one track.report event, found ${counts.track}`,
-      )
-    }
+    const diagnosticCounts = assertMissionDiagnostics(exported.events, runID, {
+      dispatches: 1,
+      orders: 1,
+      spawned: 1,
+      phase: "worktree-diagnostics",
+    })
 
-    // Diagnostics are in-memory only; keep the pre-restart evidence on disk.
     await writeFile(
       join(scratch, "diagnostics-before-restart.json"),
       `${JSON.stringify(exported, null, 2)}\n`,
     )
 
     await writeFile(join(linked, WORKTREE_FILE), `${WORKTREE_CONTENT} edited\n`)
-    const stale = await waitForStale(active.client, linked, session.id)
-    assertStaleWorktreeView(stale, { revision: verified.revision, file: WORKTREE_FILE })
+    const stale = await waitForStale(active.client, linked, coordinator.id)
+    assertStaleWorktreeView(stale, { revision: run.revision, file: WORKTREE_FILE })
 
+    const before = await observeControl(
+      active.client,
+      linked,
+      session.id,
+      coordinator.id,
+      [prompt],
+      recorder,
+      "worktree-delivery",
+    )
+    beforeRestart = before.deliveries
+
+    recorder.stop()
     active = await restart()
+    recorder = await startEventRecorder(active.client)
     await primeVcs(active.client, linked)
 
     const restartedDoctor = await waitForDoctor(active.client, linked)
@@ -4702,30 +6591,55 @@ async function runWorktree(
       throw new SmokeError("restart", "doctor did not confirm linked-worktree support after restart")
     }
 
-    const persisted = await readRun(active.client, linked, session.id)
+    const persisted = await readMissionRun(active.client, linked, coordinator.id)
     if (persisted === undefined) {
       throw new SmokeError("restart", "the run did not survive the server restart")
     }
     if (persisted.id !== runID || persisted.orders[0]?.id !== orderID) {
       throw new SmokeError("restart", "a different run or order survived the restart")
     }
-    assertStaleWorktreeView(persisted, { revision: verified.revision, file: WORKTREE_FILE })
+    assertStaleWorktreeView(persisted, { revision: run.revision, file: WORKTREE_FILE })
+
+    const after = await observeControl(
+      active.client,
+      linked,
+      session.id,
+      coordinator.id,
+      [prompt],
+      recorder,
+      "worktree-delivery",
+    )
+    assertNoReplayedDeliveries(beforeRestart, after.deliveries, {
+      sessionIDs: [session.id, coordinator.id],
+      rootPrompts: [prompt],
+      inboundOnly: true,
+    })
+    const mission = missionOf(after.missions, missionID)
+    if (mission?.state !== "done" || mission.finalOutcome !== "verified") {
+      throw new SmokeError(
+        "restart",
+        `the mission ended as ${mission?.state ?? "missing"}/${mission?.finalOutcome ?? "none"}`,
+      )
+    }
+    counts = after.counts
 
     const afterRestart = assertDiagnosticsEnvelope(
       await exportDiagnostics(active.client, linked),
       forbiddenValues(scratch, active.handle, [
         linked,
         session.id,
+        coordinator.id,
         childSessionID ?? "",
+        missionID,
         WORKTREE_MARKER,
         WORKTREE_CONTENT,
         WORKTREE_CHECK,
-        DISPATCH_MARKER,
+        STALLED_DELEGATE_MARKER,
       ]),
     )
     assertSetupEvents(afterRestart.events)
     assertNoReplayedRunEvents(afterRestart.events, runID)
-    assertProviderBudget(providerInvocations)
+    budget.assert()
 
     await writeFile(
       join(scratch, "result.json"),
@@ -4735,26 +6649,31 @@ async function runWorktree(
           verdict: "verified",
           stale: true,
           restarted: true,
-          revision: verified.revision,
-          sessionID: session.id,
+          revision: run.revision,
+          mainSessionID: session.id,
+          coordinatorSessionID: coordinator.id,
+          missionID,
           runID,
           orderID,
           childSessionID,
           worktree: linked,
           inventory: inventory.length,
+          deliveries: counts,
           diagnostics: {
             enabled: exported.enabled,
             events: exported.events.length,
             total: exported.total,
             dropped: exported.dropped,
-            ...counts,
+            ...diagnosticCounts,
           },
           afterRestart: {
             runs: 1,
             orders: 1,
             events: afterRestart.events.length,
             replayedRunEvents: 0,
+            replayedDeliveries: 0,
           },
+          providerInvocations: budget.used,
         },
         null,
         2,
@@ -4765,14 +6684,17 @@ async function runWorktree(
     console.log(
       `worktree: healthy (${restartedDoctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks, worktree ok)`,
     )
-    console.log(`session: ${session.id} run: ${runID}`)
+    console.log(`main: ${session.id}`)
+    console.log(`coordinator: ${coordinator.id}`)
+    console.log(`mission: ${missionID} run: ${runID}`)
     console.log(`verdict: verified (${WORKTREE_FILE} attributed, 0 unattributed)`)
-    console.log(`stale: true (revision ${verified.revision} unchanged)`)
-    console.log(`restart: healthy, view persisted, replayed run events 0`)
+    console.log(`stale: true (revision ${run.revision} unchanged)`)
+    console.log(`restart: healthy, view persisted, replayed deliveries 0, replayed run events 0`)
+    console.log(printControlCounts(counts))
     console.log(
       `diagnostics: ${exported.events.length} events, ` +
-        `dispatch.ok=${counts.dispatch}, track.report=${counts.track}, ` +
-        `verify.ok=${counts.verify}, dropped=${exported.dropped}`,
+        `dispatch.ok=${diagnosticCounts.dispatch}, ` +
+        `verify.ok=${diagnosticCounts.verify}, dropped=${exported.dropped}`,
     )
     console.log(`scratch: ${scratch}`)
     console.log(`linked: ${linked}`)
@@ -4785,31 +6707,40 @@ async function runWorktree(
       const recovered = diagnostics.runIDs.find((value): value is string => typeof value === "string")
       if (recovered !== undefined) runID = recovered
     }
+    console.error(`deliveries: ${counts === undefined ? "unavailable" : formatControlCounts(counts)}`)
     const evidence = {
       scenario: "worktree",
       phase,
       message,
-      sessionID,
+      mainSessionID: sessionID,
+      coordinatorSessionID,
+      missionID,
       runID,
       orderID,
       childSessionID,
-      providerInvocations,
+      providerInvocations: budget.used,
       worktree: linked,
+      deliveries: counts,
       state:
         sessionID === undefined
           ? undefined
-          : await safeStateSummary(active.client, directory, sessionID),
+          : await safeStateSummary(active.client, directory, coordinatorSessionID ?? sessionID),
       diagnostics,
     }
     await writeFile(join(scratch, "failure.json"), `${JSON.stringify(evidence, null, 2)}\n`).catch(
       () => undefined,
     )
     throw error
+  } finally {
+    recorder.stop()
   }
 }
 
-async function runScenario(scenario: Scenario): Promise<string> {
-  const scratch = await createScratch()
+async function runScenario(
+  scenario: Scenario,
+  pluginDir: string = DEFAULT_PLUGIN_DIR,
+): Promise<string> {
+  const scratch = await createScratch(pluginDir)
   activeScratch = scratch
   activeScenario = scenario
   let handle: ServerHandle | undefined
@@ -4831,9 +6762,11 @@ async function runScenario(scenario: Scenario): Promise<string> {
     const restart: RestartServer = async () => {
       if (handle === undefined) throw new SmokeError("server", "no server to restart")
       const previous = handle
-      activeHandle = undefined
+      // Keep the previous handle reachable from `activeHandle` until it has been
+      // stopped AND redacted. A signal in this window must still scrub the log.
       await stopServer(previous)
       await redactServerLog(previous)
+      if (activeHandle === previous) activeHandle = undefined
       // A separate log keeps the first announcement from being mistaken for the new one.
       handle = await startServer(scratch, "server-restart.log", credentialSecretsForLog)
       activeHandle = handle
@@ -4851,6 +6784,12 @@ async function runScenario(scenario: Scenario): Promise<string> {
       await runDecision(client, scratch, handle)
     } else if (scenario === "canonical") {
       await runCanonical(client, scratch, handle)
+    } else if (scenario === "stalled-resume") {
+      await runStalledResume(client, scratch, handle)
+    } else if (scenario === "failed") {
+      await runFailed(client, scratch, handle)
+    } else if (scenario === "restart") {
+      await runRestart({ client, handle }, scratch, restart)
     } else {
       await runWorktree({ client, handle }, scratch, restart)
     }
@@ -4933,13 +6872,23 @@ export interface ParsedScenario {
   help: boolean
   /** Offline decision-dump replay path; no server or provider call. */
   replay?: string
+  /** Plugin directory the isolated server loads instead of this source tree. */
+  pluginDir?: string
 }
 
 /** Pure argument parser so help and errors are unit-testable. */
 export function parseScenarioArg(argv: string[]): ParsedScenario {
   let scenario: string | undefined
   let replay: string | undefined
+  let pluginDir: string | undefined
   let help = false
+  const readValue = (name: string, index: number): string => {
+    const value = argv[index + 1]
+    if (value === undefined || value.length === 0 || value.startsWith("--")) {
+      throw new SmokeError("args", `${name} requires a value`)
+    }
+    return value
+  }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!
     if (arg === "--scenario") {
@@ -4958,6 +6907,14 @@ export function parseScenarioArg(argv: string[]): ParsedScenario {
       if (replay.length === 0) {
         throw new SmokeError("args", "--replay requires a decision-observation.json path")
       }
+    } else if (arg === "--plugin-dir") {
+      pluginDir = readValue("--plugin-dir", index)
+      index += 1
+    } else if (arg.startsWith("--plugin-dir=")) {
+      pluginDir = arg.slice("--plugin-dir=".length)
+      if (pluginDir.length === 0) {
+        throw new SmokeError("args", "--plugin-dir requires a value")
+      }
     } else if (arg === "--help" || arg === "-h") {
       help = true
     } else {
@@ -4965,47 +6922,57 @@ export function parseScenarioArg(argv: string[]): ParsedScenario {
     }
   }
   if (help) return { help: true }
-  if (replay !== undefined) return { help: false, replay }
-  if (
-    scenario !== "doctor" &&
-    scenario !== "mission" &&
-    scenario !== "decision" &&
-    scenario !== "canonical" &&
-    scenario !== "worktree"
-  ) {
-    throw new SmokeError(
-      "args",
-      "use --scenario doctor, mission, decision, canonical, or worktree",
-    )
+  if (replay !== undefined) {
+    return { help: false, replay, ...(pluginDir !== undefined ? { pluginDir } : {}) }
   }
-  return { scenario, help: false }
-}
-
-/** Informational text for a scenario that the coordinator refactor made invalid. */
-export function legacyScenarioMessage(scenario: Scenario): string {
-  return (
-    `${scenario} is legacy-incompatible: main can no longer call orca_dispatch ` +
-    "directly, so its prompts would now spend provider calls on a rejected tool. " +
-    "No server or provider call was started. Use --scenario mission, which routes " +
-    "through orca_delegate and the coordinator."
-  )
+  const scenarios: readonly Scenario[] = [
+    "doctor",
+    "mission",
+    "decision",
+    "canonical",
+    "worktree",
+    "stalled-resume",
+    "failed",
+    "restart",
+  ]
+  if (!scenarios.includes(scenario as Scenario)) {
+    throw new SmokeError("args", `use --scenario ${scenarios.join("|")}`)
+  }
+  return {
+    scenario: scenario as Scenario,
+    help: false,
+    ...(pluginDir !== undefined ? { pluginDir } : {}),
+  }
 }
 
 /** The usage block, kept pure so tests can assert the documented budgets. */
 export function usageText(): string[] {
   return [
-    "Usage: bun run smoke:host -- --scenario doctor|mission|decision|canonical|worktree",
+    "Usage: bun run smoke:host -- --scenario <name> [--plugin-dir <dir>]",
+    "  --plugin-dir <dir> load the plugin from a frozen directory instead of this",
+    "                     source worktree (env: ORCA_SMOKE_PLUGIN_DIR)",
     "       bun run smoke:host -- --replay <decision-observation.json>",
-    "  doctor     no provider calls",
-    "  mission    hard budget: 1 harness prompt to main; it delegates to a",
-    "             coordinator with two independent orca-builder orders. The",
-    "             coordinator and workers then spend their own provider calls.",
-    "  decision   hard budget: 2 harness prompts to main; the first delegates",
-    "             a mission that dispatches one builder and escalates one",
-    "             decision; the second answers `beta`, then a second builder",
-    "             runs and the coordinator escalates one verified final.",
-    "  canonical  LEGACY-INCOMPATIBLE: exits with an explanatory error",
-    "  worktree   LEGACY-INCOMPATIBLE: exits with an explanatory error",
+    "  doctor          hard budget: 0 harness prompts to main; no provider calls",
+    "  mission         hard budget: 1 harness prompt to main; it delegates to a",
+    "                  coordinator with two independent orca-builder orders. The",
+    "                  coordinator and workers then spend their own provider calls.",
+    "  decision        hard budget: 2 harness prompts to main; the first delegates",
+    "                  a mission that dispatches one builder and escalates one",
+    "                  decision; the second answers `beta`, then a second builder",
+    "                  runs and the coordinator escalates one verified final.",
+    "  canonical       hard budget: 1 harness prompt to main; the coordinator runs",
+    "                  one read-only orca-researcher order, verifies with the",
+    "                  default non-mutating check, and escalates one final.",
+    "  worktree        hard budget: 1 harness prompt to main; one builder writes",
+    "                  smoke.txt in a linked worktree, verify and final run through",
+    "                  the coordinator, then a server restart proves the stale view.",
+    "  stalled-resume  hard budget: 2 harness prompts to main; the first delegates",
+    "                  a no-op mission that is nudged once and stalls; the second",
+    "                  resumes it, one builder runs, and one verified final arrives.",
+    "  failed          hard budget: 1 harness prompt to main; the harness interrupts",
+    "                  the coordinator execution and expects one failed notice.",
+    "  restart         hard budget: 2 harness prompts to main; a decision stays open",
+    "                  across an isolated server restart, then is answered once.",
   ]
 }
 
@@ -5073,9 +7040,14 @@ async function main(): Promise<void> {
 
   const scenario = parsed.scenario!
 
-  if (LEGACY_SCENARIOS.has(scenario)) {
-    console.error(`smoke: ${legacyScenarioMessage(scenario)}`)
-    process.exitCode = 1
+  let pluginDir: string
+  try {
+    pluginDir = await assertPluginDir(
+      parsed.pluginDir ?? process.env.ORCA_SMOKE_PLUGIN_DIR ?? DEFAULT_PLUGIN_DIR,
+    )
+  } catch (error) {
+    console.error(`smoke: ${error instanceof SmokeError ? error.message : "invalid plugin directory"}`)
+    process.exitCode = 2
     return
   }
 
@@ -5086,7 +7058,7 @@ async function main(): Promise<void> {
   }
 
   try {
-    await runScenario(scenario)
+    await runScenario(scenario, pluginDir)
   } catch (error) {
     if (error instanceof ScenarioFailure) {
       console.error(`smoke: failed at ${error.phase}: ${error.message}`)

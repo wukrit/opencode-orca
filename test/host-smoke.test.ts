@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import {
@@ -9,6 +9,7 @@ import {
   allSessionsRequest,
   answerDecisionID,
   assertCanonicalDiagnostics,
+  assertCanonicalOrder,
   assertDecisionComplete,
   assertDecisionDiagnostics,
   assertDecisionOpen,
@@ -16,22 +17,35 @@ import {
   assertDecisionRuns,
   assertDiagnosticsEnvelope,
   assertDoctorReport,
+  assertFailedWindow,
   assertLinkedWorktree,
   assertMissionDeliveries,
   assertMissionDiagnostics,
   assertMissionProgress,
   assertMissionRun,
+  assertMissionState,
+  assertNoReplayedDeliveries,
   assertNoReplayedRunEvents,
   assertProviderBudget,
+  assertRestartDecisionComplete,
+  assertRestartRunsSurvived,
   assertScratchRootIsolation,
   assertServerIsolation,
   assertSetupEvents,
+  assertSingleRunMission,
   assertStaleWorktreeView,
+  assertStalledResumeComplete,
+  assertStalledWindow,
   assertWorktreeVerified,
   buildServerEnv,
+  buildSmokeConfig,
+  canonicalPrompt,
+  classifyFailedNotice,
+  classifyStalledNotice,
   collectMessagePages,
   countDecisionDeliveries,
   countEvents,
+  countMissionControlDeliveries,
   countMissionDeliveries,
   credentialSecrets,
   decisionAnswerPrompt,
@@ -41,20 +55,23 @@ import {
   deliveriesFromEvents,
   deliveryFromInboxItem,
   deliveryFromMessage,
+  failedPrompt,
+  formatControlCounts,
   isCoordinatorNudge,
+  isCoordinatorResume,
   isSessionIdle,
-  LEGACY_SCENARIOS,
-  legacyScenarioMessage,
   linkedWorktreeParent,
   MESSAGE_PAGE_LIMIT,
   MESSAGE_PAGE_MAX,
   mergeDeliveryChannels,
   needsProviderCredentials,
   locationRequest,
+  noticeMissionID,
   parseEventStreamChunk,
   parseInboxItems,
   parseLocation,
   parseMessagePage,
+  parseMissionTimelines,
   parseDecisionAnswer,
   parseDecisionReplayDump,
   parseScenarioArg,
@@ -66,8 +83,11 @@ import {
   ProviderBudget,
   redactLog,
   replayDecisionDump,
+  resumeMissionID,
   rpcErrorLabel,
   rpcOutput,
+  SCENARIO_PROMPT_BUDGETS,
+  scenarioPromptBudget,
   scratchXdgPaths,
   scrubCredentialDatabase,
   sessionGetRequest,
@@ -76,9 +96,13 @@ import {
   sessionMessageRequest,
   sessionPromptRequest,
   SmokeError,
+  stalledResumeAnswerPrompt,
+  stalledResumeNote,
+  stalledResumePrompt,
   usageText,
   vcsStatusRequest,
   worktreeCreateRequest,
+  worktreeDelegatePrompt,
   worktreeListRequest,
   type DeliveryObservation,
   type DiagnosticEvent,
@@ -488,13 +512,13 @@ describe("host smoke mission helpers", () => {
       help: false,
     })
     expect(parseScenarioArg(["--help"])).toEqual({ help: true })
-    expect(() => parseScenarioArg(["--scenario", "nope"])).toThrow(/doctor, mission/)
+    expect(() => parseScenarioArg(["--scenario", "nope"])).toThrow(/scenario doctor/)
     expect(() => parseScenarioArg(["--wat"])).toThrow(/unknown argument/)
-    expect(LEGACY_SCENARIOS.has("canonical")).toBe(true)
-    expect(LEGACY_SCENARIOS.has("worktree")).toBe(true)
-    expect(LEGACY_SCENARIOS.has("mission")).toBe(false)
-    expect(legacyScenarioMessage("canonical")).toContain("legacy-incompatible")
-    expect(legacyScenarioMessage("worktree")).toContain("No server or provider call")
+    expect(ACTIVE_SCENARIOS.has("canonical")).toBe(true)
+    expect(ACTIVE_SCENARIOS.has("worktree")).toBe(true)
+    expect(ACTIVE_SCENARIOS.has("stalled-resume")).toBe(true)
+    expect(ACTIVE_SCENARIOS.has("failed")).toBe(true)
+    expect(ACTIVE_SCENARIOS.has("restart")).toBe(true)
   })
 
   test("enforces a hard provider budget before every prompt", () => {
@@ -1442,8 +1466,7 @@ describe("host smoke decision helpers", () => {
       help: false,
     })
     expect(ACTIVE_SCENARIOS.has("decision")).toBe(true)
-    expect(LEGACY_SCENARIOS.has("decision")).toBe(false)
-    expect(() => parseScenarioArg(["--scenario", "nope"])).toThrow(/mission, decision/)
+    expect(() => parseScenarioArg(["--scenario", "nope"])).toThrow(/scenario doctor/)
     const usage = usageText().join("\n")
     expect(usage).toContain("decision")
     expect(usage).toContain("hard budget: 2 harness prompts to main")
@@ -1926,6 +1949,568 @@ describe("host smoke isolation", () => {
         ).toBe(1)
       } finally {
         check.close()
+      }
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("host smoke lifecycle helpers", () => {
+  const MAIN = "ses_main"
+  const COORD = "ses_coord"
+  const B1 = "ses_builder_one"
+  const MISSION = "mis_lifecycle"
+  const DECISION = "dec_lifecycle"
+  const ROOT_ONE = "Call the orca_delegate tool exactly once, now."
+  const ROOT_TWO = "Call the orca_resume tool exactly once, now."
+
+  function obs(overrides: Partial<DeliveryObservation>): DeliveryObservation {
+    return {
+      sessionID: MAIN,
+      type: "user",
+      text: "",
+      channel: "message",
+      ...overrides,
+    }
+  }
+
+  function nudge(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      sessionID: COORD,
+      text:
+        "[orca] Coordinator check: no own background work is running, no decision is open, " +
+        "and no final report has been escalated. Continue the mission.",
+      ...overrides,
+    })
+  }
+
+  function resume(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      sessionID: COORD,
+      text:
+        `[orca] Mission ${MISSION} resumed by the human.\nGoal: wait\n` +
+        `Note: RESUME-NOTE: continue\nContinue the mission now.`,
+      ...overrides,
+    })
+  }
+
+  function stalled(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      text:
+        `[orca] Mission ${MISSION} stalled.\nGoal: wait\n` +
+        "The coordinator went idle without own background work.",
+      ...overrides,
+    })
+  }
+
+  function failedNotice(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      text: `[orca] Mission ${MISSION} failed.\nGoal: wait\nReason: interrupted`,
+      ...overrides,
+    })
+  }
+
+  function final(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      text: `[orca] Mission ${MISSION} finished: verified\nGoal: wait\nSummary: done`,
+      ...overrides,
+    })
+  }
+
+  function decision(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      text: `[orca] Decision needed — mission ${MISSION} / decision ${DECISION}`,
+      ...overrides,
+    })
+  }
+
+  function answer(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      sessionID: COORD,
+      text: `[orca] Answer for decision ${DECISION}: beta\nMission: ${MISSION}`,
+      ...overrides,
+    })
+  }
+
+  function worker(overrides: Partial<DeliveryObservation> = {}): DeliveryObservation {
+    return obs({
+      sessionID: COORD,
+      type: "synthetic",
+      source: "subagent",
+      childID: B1,
+      text: "status: done",
+      ...overrides,
+    })
+  }
+
+  function counts(deliveries: readonly DeliveryObservation[], roots = [ROOT_ONE, ROOT_TWO]) {
+    return countMissionControlDeliveries({
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1],
+      rootPrompts: roots,
+      deliveries,
+    })
+  }
+
+  function phaseOf(action: () => void): string {
+    try {
+      action()
+    } catch (error) {
+      if (error instanceof SmokeError) return error.phase
+      throw error
+    }
+    return "none"
+  }
+
+  test("classifies stalled, failed, and resume prompts and their mission ids", () => {
+    expect(classifyStalledNotice(stalled())).toBe(true)
+    expect(classifyStalledNotice(failedNotice())).toBe(false)
+    expect(classifyFailedNotice(failedNotice())).toBe(true)
+    expect(classifyFailedNotice(stalled())).toBe(false)
+    expect(noticeMissionID(stalled())).toBe(MISSION)
+    expect(noticeMissionID(failedNotice())).toBe(MISSION)
+    expect(noticeMissionID(final())).toBeUndefined()
+    expect(isCoordinatorResume(resume())).toBe(true)
+    expect(resumeMissionID(resume())).toBe(MISSION)
+    expect(isCoordinatorResume(nudge())).toBe(false)
+    expect(isCoordinatorResume(decision())).toBe(false)
+  })
+
+  test("accepts one nudge followed by exactly one stalled notice", () => {
+    const c = counts([nudge(), stalled()])
+    expect(c.coordinatorNudges).toBe(1)
+    expect(c.mainStalled).toBe(1)
+    expect(c.mainUnsolicited).toBe(1)
+    expect(() => assertStalledWindow(c)).not.toThrow()
+    expect(formatControlCounts(c)).toContain("stalled=1")
+  })
+
+  test("fails two stalled notices, two nudges, or a premature resume", () => {
+    const twoNotices = counts([nudge(), stalled(), stalled({ id: "second" })])
+    expect(phaseOf(() => assertStalledWindow(twoNotices))).toBe("stalled-notice")
+    const twoNudges = counts([nudge(), nudge({ id: "second" }), stalled()])
+    expect(() => assertStalledWindow(twoNudges)).toThrow(/2 nudges/)
+    const premature = counts([nudge(), resume(), stalled()])
+    expect(() => assertStalledWindow(premature)).toThrow(/resume prompts before/)
+  })
+
+  test("accepts one resume, one worker completion, and one verified final", () => {
+    const c = counts([nudge(), stalled(), resume(), worker(), final()])
+    expect(c.coordinatorResumes).toBe(1)
+    expect(c.coordinatorWorkerCompletions).toBe(1)
+    expect(c.mainFinal).toBe(1)
+    expect(c.mainUnsolicited).toBe(2)
+    expect(() => assertStalledResumeComplete(c, [B1])).not.toThrow()
+  })
+
+  test("fails two resume prompts, a missing final, or a missing worker", () => {
+    const twoResumes = counts([nudge(), stalled(), resume(), resume({ id: "r2" }), worker(), final()])
+    expect(() => assertStalledResumeComplete(twoResumes, [B1])).toThrow(/2 resume prompts/)
+    const noFinal = counts([nudge(), stalled(), resume(), worker()])
+    expect(() => assertStalledResumeComplete(noFinal, [B1])).toThrow(/final deliveries/)
+    const noWorker = counts([nudge(), stalled(), resume(), final()])
+    expect(() => assertStalledResumeComplete(noWorker, [B1])).toThrow(/worker completions/)
+  })
+
+  test("accepts one failed notice and rejects a final or second notice after it", () => {
+    const c = counts([failedNotice()], [ROOT_ONE])
+    expect(c.mainFailed).toBe(1)
+    expect(c.mainUnsolicited).toBe(1)
+    expect(() => assertFailedWindow(c)).not.toThrow()
+
+    const withFinal = counts([failedNotice(), final()], [ROOT_ONE])
+    expect(() => assertFailedWindow(withFinal)).toThrow(/final after the failure/)
+    const twice = counts([failedNotice(), failedNotice({ id: "f2" })], [ROOT_ONE])
+    expect(phaseOf(() => assertFailedWindow(twice))).toBe("failed-notice")
+  })
+
+  test("restart comparison rejects a redelivered decision, not just a count change", () => {
+    const before = [decision({ id: "d1" })]
+    const duplicate = [decision({ id: "d1" }), decision({ id: "d2" })]
+    expect(() => assertNoReplayedDeliveries(before, before)).not.toThrow()
+    expect(() => assertNoReplayedDeliveries(before, duplicate)).toThrow(/changed deliveries from 1 to 2/)
+
+    // Assistant turns produced at different times are not control deliveries.
+    const withAssistant = [...before, obs({ type: "assistant", text: "working" })]
+    expect(() =>
+      assertNoReplayedDeliveries(before, withAssistant, {
+        sessionIDs: [MAIN, COORD],
+        inboundOnly: true,
+      }),
+    ).not.toThrow()
+    expect(() =>
+      assertNoReplayedDeliveries(before, duplicate, {
+        sessionIDs: [MAIN, COORD],
+        inboundOnly: true,
+      }),
+    ).toThrow(/changed deliveries/)
+
+    // Same length, different key: [decision, final] vs [decision, decision].
+    expect(() =>
+      assertNoReplayedDeliveries(
+        [decision({ id: "d1" }), final({ id: "f1" })],
+        [decision({ id: "d1" }), decision({ id: "d2" })],
+        { sessionIDs: [MAIN, COORD], inboundOnly: true },
+      ),
+    ).toThrow(/replayed or changed a delivery/)
+
+    for (const [label, item] of [
+      ["final", final({ id: "dup" })],
+      ["stalled", stalled({ id: "dup" })],
+      ["failed", failedNotice({ id: "dup" })],
+      ["answer", answer({ id: "dup" })],
+    ] as const) {
+      expect(() =>
+        assertNoReplayedDeliveries([item], [item, { ...item, id: `${label}-redelivered` }], {
+          sessionIDs: [MAIN, COORD],
+          inboundOnly: true,
+        }),
+      ).toThrow(/changed deliveries/)
+    }
+  })
+
+  test("restart completion rejects a twice-delivered answer and requires the same ids", () => {
+    const good = counts([decision(), answer(), worker(), final()], [ROOT_ONE])
+    expect(() =>
+      assertRestartDecisionComplete(good, {
+        missionID: MISSION,
+        decisionID: DECISION,
+        answer: "beta",
+        builderSessionIDs: [B1],
+      }),
+    ).not.toThrow()
+
+    const twice = counts([decision(), answer(), answer({ id: "a2" }), worker(), final()], [ROOT_ONE])
+    expect(() =>
+      assertRestartDecisionComplete(twice, {
+        missionID: MISSION,
+        decisionID: DECISION,
+        answer: "beta",
+        builderSessionIDs: [B1],
+      }),
+    ).toThrow(/2 answers/)
+
+    const otherMission = counts([decision(), answer(), worker(), final()], [ROOT_ONE])
+    otherMission.decision = { missionID: "mis_other", decisionID: DECISION }
+    expect(() =>
+      assertRestartDecisionComplete(otherMission, {
+        missionID: MISSION,
+        decisionID: DECISION,
+        answer: "beta",
+        builderSessionIDs: [B1],
+      }),
+    ).toThrow(/different mission/)
+
+    const otherDecision = counts([decision(), answer(), worker(), final()], [ROOT_ONE])
+    otherDecision.decision = { missionID: MISSION, decisionID: "dec_other" }
+    expect(() =>
+      assertRestartDecisionComplete(otherDecision, {
+        missionID: MISSION,
+        decisionID: DECISION,
+        answer: "beta",
+        builderSessionIDs: [B1],
+      }),
+    ).toThrow(/decision id changed/)
+  })
+
+  function runFixture(orders: any[], id = "run_1"): any {
+    return { id, rootSessionID: COORD, revision: 1, orders, unattributed: [] }
+  }
+
+  function orderFixture(overrides: Record<string, unknown> = {}): any {
+    return {
+      id: "ord_1",
+      stage: "verified",
+      agent: "orca-builder",
+      files: ["file.txt"],
+      childSessionID: B1,
+      verdict: "verified",
+      ...overrides,
+    }
+  }
+
+  test("requires exactly one run, one order, one worker and one completion", () => {
+    const run = runFixture([orderFixture()])
+    expect(assertSingleRunMission([run], [B1], 1)).toBe(run)
+    expect(phaseOf(() => assertSingleRunMission([run, runFixture([orderFixture()], "run_2")], [B1], 1))).toBe(
+      "mission-single-run",
+    )
+    expect(
+      phaseOf(() =>
+        assertSingleRunMission([runFixture([orderFixture(), orderFixture({ id: "ord_2" })])], [B1], 1),
+      ),
+    ).toBe("mission-single-order")
+    expect(phaseOf(() => assertSingleRunMission([run], [B1], 0))).toBe("mission-single-worker")
+    expect(phaseOf(() => assertSingleRunMission([run], [B1, "ses_extra"], 1))).toBe(
+      "mission-single-worker",
+    )
+    expect(
+      phaseOf(() =>
+        assertSingleRunMission([runFixture([orderFixture({ childSessionID: "ses_other" })])], [B1], 1),
+      ),
+    ).toBe("mission-single-worker")
+  })
+
+  test("requires canonical to pass exactly the configured default check", () => {
+    const order = orderFixture({
+      agent: "orca-researcher",
+      files: [],
+      checks: [{ name: "git status --porcelain", passed: true }],
+    })
+    expect(() => assertCanonicalOrder(order)).not.toThrow()
+    expect(() =>
+      assertCanonicalOrder(
+        orderFixture({
+          agent: "orca-researcher",
+          files: [],
+          checks: [{ name: "some other check", passed: true }],
+        }),
+      ),
+    ).toThrow(/expected the default check/)
+    expect(() =>
+      assertCanonicalOrder(
+        orderFixture({ agent: "orca-researcher", files: ["README.md"], checks: [{ name: "git status --porcelain", passed: true }] }),
+      ),
+    ).toThrow(/declared files/)
+    expect(() =>
+      assertCanonicalOrder(orderFixture({ agent: "orca-builder", files: [], checks: [{ name: "git status --porcelain", passed: true }] }) as never),
+    ).toThrow(/orca-researcher/)
+  })
+
+  test("restart keeps every pre-restart run id and the mission/decision ids", () => {
+    const expected = {
+      runIDs: ["run_a"],
+      missionID: MISSION,
+      decisionID: DECISION,
+      expectedRunCount: 2,
+    }
+    expect(() =>
+      assertRestartRunsSurvived(expected, {
+        runIDs: ["run_a", "run_b"],
+        missionID: MISSION,
+        decisionID: DECISION,
+      }),
+    ).not.toThrow()
+    expect(() =>
+      assertRestartRunsSurvived(expected, {
+        runIDs: ["run_b", "run_c"],
+        missionID: MISSION,
+        decisionID: DECISION,
+      }),
+    ).toThrow(/pre-restart run ids/)
+    expect(() =>
+      assertRestartRunsSurvived(expected, {
+        runIDs: ["run_a"],
+        missionID: MISSION,
+        decisionID: DECISION,
+      }),
+    ).toThrow(/expected 2/)
+    expect(() =>
+      assertRestartRunsSurvived(expected, {
+        runIDs: ["run_a", "run_b"],
+        missionID: "mis_other",
+        decisionID: DECISION,
+      }),
+    ).toThrow(/mission id changed/)
+    expect(() =>
+      assertRestartRunsSurvived(expected, {
+        runIDs: ["run_a", "run_b"],
+        missionID: MISSION,
+        decisionID: "dec_other",
+      }),
+    ).toThrow(/decision id changed/)
+  })
+
+  test("documents and enforces one hard prompt budget per scenario", () => {
+    const expected = {
+      doctor: 0,
+      mission: 1,
+      decision: 2,
+      canonical: 1,
+      worktree: 1,
+      "stalled-resume": 2,
+      failed: 1,
+      restart: 2,
+    } as const
+    expect(SCENARIO_PROMPT_BUDGETS).toEqual(expected)
+    const usage = usageText().join("\n")
+    for (const [scenario, budget] of Object.entries(expected)) {
+      expect(scenarioPromptBudget(scenario as keyof typeof expected)).toBe(budget)
+      const noun = budget === 1 ? "prompt" : "prompts"
+      expect(usage).toContain(`hard budget: ${budget} harness ${noun} to main`)
+    }
+
+    for (const [scenario, budget] of Object.entries(expected)) {
+      const provider = new ProviderBudget(budget)
+      for (let used = 0; used < budget; used += 1) provider.spend(`${scenario} prompt`)
+      expect(() => provider.spend(`${scenario} overflow`)).toThrow(/provider budget exhausted/)
+      expect(provider.used).toBe(budget)
+    }
+  })
+
+  test("parses --plugin-dir in both forms and rejects missing values", () => {
+    expect(parseScenarioArg(["--scenario", "mission", "--plugin-dir", "/opt/orca-plugin-snap"])).toEqual({
+      scenario: "mission",
+      help: false,
+      pluginDir: "/opt/orca-plugin-snap",
+    })
+    expect(parseScenarioArg(["--plugin-dir=/opt/orca-plugin-snap", "--scenario=canonical"])).toEqual({
+      scenario: "canonical",
+      help: false,
+      pluginDir: "/opt/orca-plugin-snap",
+    })
+    expect(() => parseScenarioArg(["--scenario", "mission", "--plugin-dir"])).toThrow(
+      /--plugin-dir requires a value/,
+    )
+    expect(() => parseScenarioArg(["--plugin-dir="])).toThrow(/--plugin-dir requires a value/)
+    expect(() => parseScenarioArg(["--plugin-dir", "--scenario", "mission"])).toThrow(
+      /--plugin-dir requires a value/,
+    )
+    expect(usageText().join("\n")).toContain("--plugin-dir")
+  })
+
+  test("builds the smoke config with the frozen plugin directory", () => {
+    const fallback = buildSmokeConfig("/work/source") as {
+      plugins: Array<{ package: string }>
+    }
+    expect(fallback.plugins[0]!.package).toBe("/work/source")
+    const frozen = buildSmokeConfig("/work/source", "/opt/orca-plugin-snap/plugin") as {
+      plugins: Array<{ package: string }>
+    }
+    expect(frozen.plugins[0]!.package).toBe("/opt/orca-plugin-snap/plugin")
+  })
+
+  test("parses the bounded mission timeline and requires a lifecycle state", () => {
+    const timelines = parseMissionTimelines({
+      output: {
+        missions: [
+          {
+            id: MISSION,
+            state: "stalled",
+            notices: [{ kind: "stalled", at: 1 }],
+            runs: [{ id: "run_1", orders: [{ id: "ord_1", stage: "verified", stale: true }] }],
+          },
+        ],
+      },
+    })
+    expect(timelines).toEqual([
+      {
+        id: MISSION,
+        state: "stalled",
+        notices: ["stalled"],
+        runs: [{ id: "run_1", orders: [{ id: "ord_1", stage: "verified", stale: true }] }],
+      },
+    ])
+    expect(() => assertMissionState(timelines, MISSION, "stalled")).not.toThrow()
+    expect(() => assertMissionState(timelines, MISSION, "done")).toThrow(/expected done/)
+    expect(() => assertMissionState(timelines, "mis_missing", "done")).toThrow(/missing/)
+    expect(() => parseMissionTimelines({ output: { missions: [{}] } })).toThrow(/malformed mission/)
+    expect(() => parseMissionTimelines({})).toThrow(/malformed list/)
+  })
+
+  test("writes coordinator-routed prompts for the ported and new scenarios", () => {
+    for (const prompt of [canonicalPrompt(), worktreeDelegatePrompt(), stalledResumePrompt(), failedPrompt()]) {
+      expect(prompt).toContain("Call the orca_delegate tool exactly once")
+      expect(prompt).toContain("You are the coordinator")
+    }
+    expect(canonicalPrompt()).toContain("orca-researcher")
+    expect(canonicalPrompt()).toContain("files [], acceptance []")
+    expect(worktreeDelegatePrompt()).toContain("smoke.txt")
+    expect(stalledResumePrompt()).toContain("RESUME-NOTE")
+    expect(stalledResumePrompt()).toContain("reply with")
+    expect(stalledResumePrompt()).toContain("call no tools")
+    expect(stalledResumeNote()).toContain("RESUME-NOTE")
+    expect(stalledResumeNote()).toContain("stalled-resume.txt")
+    const resumePrompt = stalledResumeAnswerPrompt(MISSION)
+    expect(resumePrompt).toContain("orca_resume")
+    expect(resumePrompt).toContain(MISSION)
+    expect(resumePrompt).toContain("RESUME-NOTE")
+    expect(failedPrompt()).toContain("sleep 180")
+  })
+
+  test("replays stalled-resume, failed, and restart dumps offline", () => {
+    const base = {
+      mainSessionID: MAIN,
+      coordinatorSessionID: COORD,
+      builderSessionIDs: [B1],
+      rootPrompts: [ROOT_ONE, ROOT_TWO],
+    }
+    const stalledComplete = replayDecisionDump({
+      ...base,
+      scenario: "stalled-resume",
+      stage: "complete",
+      missionID: MISSION,
+      deliveries: [nudge(), stalled(), resume(), worker(), final()],
+    })
+    expect(stalledComplete.counts.coordinatorResumes).toBe(1)
+    expect(stalledComplete.stage).toBe("complete")
+
+    const stalledWindow = replayDecisionDump({
+      ...base,
+      scenario: "stalled-resume",
+      stage: "stalled",
+      missionID: MISSION,
+      deliveries: [nudge(), stalled()],
+    })
+    expect(stalledWindow.counts.mainStalled).toBe(1)
+
+    const failed = replayDecisionDump({
+      ...base,
+      scenario: "failed",
+      stage: "complete",
+      missionID: MISSION,
+      deliveries: [failedNotice()],
+    })
+    expect(failed.counts.mainFailed).toBe(1)
+
+    const restarted = replayDecisionDump({
+      ...base,
+      scenario: "restart",
+      stage: "complete",
+      missionID: MISSION,
+      decisionID: DECISION,
+      answer: "beta",
+      deliveries: [decision(), answer(), worker(), final()],
+    })
+    expect(restarted.counts.mainDecisions).toBe(1)
+
+    expect(() =>
+      replayDecisionDump({
+        ...base,
+        scenario: "failed",
+        stage: "complete",
+        missionID: MISSION,
+        deliveries: [failedNotice(), final()],
+      }),
+    ).toThrow(/final after the failure/)
+    expect(() =>
+      replayDecisionDump({
+        ...base,
+        scenario: "restart",
+        stage: "complete",
+        deliveries: [decision(), answer(), worker(), final()],
+      }),
+    ).toThrow(/needs missionID/)
+  })
+
+})
+
+describe("host smoke credential cleanup sidecars", () => {
+  test("removes sidecars when the main database is already gone", async () => {
+    const base = await mkdtemp(join(tmpdir(), "orca-smoke-sidecar-"))
+    const database = join(base, "opencode.db")
+    try {
+      const sidecars = ["-wal", "-shm", "-journal"]
+      for (const suffix of sidecars) {
+        await writeFile(`${database}${suffix}`, "stale sidecar")
+        expect(existsSync(`${database}${suffix}`)).toBe(true)
+      }
+      const result = await scrubCredentialDatabase(database)
+      expect(result).toEqual({ verified: true, retained: false, databasePath: database })
+      for (const suffix of sidecars) {
+        expect(existsSync(`${database}${suffix}`)).toBe(false)
       }
     } finally {
       await rm(base, { recursive: true, force: true })
