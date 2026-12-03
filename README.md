@@ -536,10 +536,12 @@ Data isolation is enforced before anything is created or spawned:
 - Each run starts from a fresh scratch database. Before any prompt, an unscoped
   `/api/session` listing must return zero sessions, so no pre-existing database or session
   can leak in.
-- For provider-backed scenarios only, the harness reads the active `opencode-go` credential
-  row from the real database strictly read-only, writes it to a `0600` temporary file, and
-  imports it with `opencode auth import --standalone` into the scratch database. The
-  temporary file is removed immediately; no other credential is copied.
+- For provider-backed scenarios only, the harness reads the active rows for the `opencode`
+  integration behind `opencode-go` from the real database strictly read-only, writes only
+  those rows to a `0600` temporary file, and imports it with
+  `opencode auth import <file> --standalone` into the scratch database. The file is removed
+  in a `finally`; no other credential is copied, and its values are held only to scrub the
+  retained server log.
 - On success the scratch database is deleted. On failure or signal it is scrubbed (every
   credential row deleted with `secure_delete`, checkpointed, vacuumed, and byte-checked) and
   retained; `failure.json` records its path. The retained `server.log` is redacted and the
@@ -549,52 +551,63 @@ Data isolation is enforced before anything is created or spawned:
 bun run smoke:host -- --scenario doctor
 bun run smoke:host -- --scenario mission
 bun run smoke:host -- --scenario decision
+bun run smoke:host -- --scenario worktree
+bun run smoke:host -- --scenario canonical --plugin-dir /path/to/frozen-plugin
 ```
 
-`doctor` makes no provider call. `mission` spends one provider prompt: the main `orca`
-session delegates a two-order mission through `orca_delegate`, and the plugin-created
-coordinator dispatches it. The scenario checks that the main session stays isolated from
-worker traffic, that the coordinator reports, and that exactly one final delivery reaches
-the main session.
+`--plugin-dir <dir>` (or `ORCA_SMOKE_PLUGIN_DIR`) loads the plugin from a frozen directory
+instead of this source worktree. The path is resolved and must already be a directory; an
+empty, missing, or non-directory path is rejected before any scratch or provider work. The
+default remains the checkout that owns the script.
 
-`decision` spends exactly two provider prompts, a hard budget. Prompt 1 delegates a mission
-whose coordinator dispatches one builder (writing `decision-a.txt`), then escalates one
-decision and waits. The harness checks that exactly one decision reaches main, main stays
-isolated from worker and coordinator-idle traffic, the first worker completion reaches the
-coordinator, and the coordinator is neither nudged nor stalled while the decision is open.
-Prompt 2 answers `beta`; the resumed coordinator dispatches a second builder
-(`decision-b.txt`), waits for both worker completions, verifies both runs, and escalates one
-verified final. The harness checks one answer, two verified runs, both exact files, exactly
-two unsolicited main deliveries (decision + final), and zero dropped or truncated
-diagnostics. A third harness prompt is impossible: the budget guard throws before sending.
+Every scenario has a hard budget of harness prompts sent to the main session; the
+coordinator and workers spend their own provider calls beyond it, and the budget guard
+throws before an extra prompt is sent.
 
-The first order declares `["decision-a.txt","decision-b.txt"]` while its worker writes only
-`decision-a.txt`. This is a workaround for sequential runs in one worktree: verification is
-whole-tree, so `attribute()` (`src/orca/verify.ts`) would report the later file as
-unattributed in the earlier run, or `toView` (`src/orca/types.ts`) would mark the earlier
-verdict stale after the later write. The verified-final check (`src/orca/mission.ts`)
-requires every run's stored fingerprint to match the current tree, so the earlier run's
-scope must cover later files. The mission `needs-decision` state is not exposed by the
-`orca.state` RPC or the diagnostics export, so the scenario asserts its observable
-consequences instead: one decision delivery, no answer before prompt 2, and no nudge or
-stall while it is open.
+| Scenario | Budget | What it proves |
+| --- | --- | --- |
+| `doctor` | 0 | The isolated server boots; `doctor` reports healthy 7/7; the diagnostics export has setup events and redacts paths and the password. |
+| `mission` | 1 | Main delegates once; the coordinator dispatches two independent orca-builder orders, both completions reach it, both files verify, and exactly one verified final reaches main with no worker, coordinator-idle, or dropped-diagnostic leakage. |
+| `decision` | 2 | Prompt 1 dispatches one builder (`decision-a.txt`), escalates one decision, and proves it reaches main once while main stays isolated and the coordinator is not nudged or stalled. Prompt 2 answers `beta`; a second builder (`decision-b.txt`) runs, both runs verify, and main gets exactly two unsolicited deliveries (decision + final). |
+| `stalled-resume` | 2 | Prompt 1 delegates a no-op mission that is nudged once and stalls, sending one stalled notice. Prompt 2 resumes with `RESUME-NOTE`; one builder writes the exact `stalled-resume.txt` line, verifies, and sends one final. |
+| `failed` | 1 | The harness interrupts the coordinator mid-execution with a non-shutdown reason; main gets exactly one failed notice and no decision or final. |
+| `restart` | 2 | A decision stays open while the isolated server stops and starts on the same scratch data; it is not redelivered, the coordinator is not nudged or stalled, and prompt 2 answers it once for one final. |
+| `canonical` | 1 | One read-only orca-researcher order verifies with the non-mutating default check (`git status --porcelain`) and no unattributed changes; main receives only the final. |
+| `worktree` | 1 | A builder writes `smoke.txt` in a linked worktree; an external edit makes the stored verdict stale with its revision unchanged; a restart preserves doctor, storage, and the stale view with zero replayed deliveries or run events. |
 
-Every decision run writes `decision-observation.json` with the raw merged-channel deliveries. A
-failed run can be re-classified without spending again:
+The first order in `decision` declares `["decision-a.txt","decision-b.txt"]` while its
+worker writes only `decision-a.txt`. This is a workaround for sequential runs in one
+worktree: verification is whole-tree, so `attribute()` (`src/orca/verify.ts`) would report
+the later file as unattributed in the earlier run, or `toView` (`src/orca/types.ts`) would
+mark the earlier verdict stale after the later write. The verified-final check
+(`src/orca/mission.ts`) requires every run's stored fingerprint to match the current tree,
+so the earlier run's scope must cover later files. The mission `needs-decision` state is not
+exposed by the `orca.state` RPC or the diagnostics export, so the scenario asserts its
+observable consequences instead: one decision delivery, no answer before prompt 2, and no
+nudge or stall while it is open.
+
+Each decision-shaped run (`decision`, `stalled-resume`, `failed`, `restart`) writes
+`decision-observation.json` with the raw merged-channel deliveries. A failed or finished run
+can be re-classified without spending again:
 
 ```bash
 bun run smoke:host -- --replay /path/to/scratch/decision-observation.json
 ```
 
-`--replay` reads only that file: no server, credentials, or provider call.
+`--replay` reads only that file: no server, credentials, or provider call. It re-runs the
+same classification and stage assertions offline.
 
-Result on 2026-12-03: isolated `doctor` **passed** 7/7 checks with zero pre-existing
-sessions.
+Results recorded on 2026-12-03, all on provider model
+`opencode-go/deepseek-v4.1-flash`:
 
-Decision scenario result on 2026-12-03: **passed** (exit 0, 15:27:07–15:27:40Z). Isolation
-was verified before the run: zero pre-existing sessions and the scratch database; `doctor`
-reported healthy 7/7. The scenario used exactly its two-harness-prompt budget in one provider
-run with no retry, on `opencode-go/deepseek-v4.1-flash`. It printed:
+- `doctor` **passed** 7/7 checks with zero pre-existing sessions.
+- `mission` and `decision` **passed** on the then-current tree.
+- `stalled-resume`, `failed`, `restart`, `canonical`, and `worktree` **passed** against a
+  frozen snapshot of commit `bc9fd15`; `restart` passed on its one retry after a harness
+  fix.
+
+The isolated `decision` run used exactly its two-harness-prompt budget in one provider run
+with no retry and printed:
 
 ```
 decision: verified (2 runs, 2 builder orders, 2 files)
@@ -606,13 +619,19 @@ diagnostics: dropped=0, dispatch.ok=2, verify.ok=2
 `decision-b.txt` contained exactly `choice=beta`. The run added no `Failed to drain Session`
 line to the real log.
 
-`canonical` and `worktree` assumed the main session could call `orca_dispatch` directly.
-They now exit with an explanatory error before spending anything; use `mission` for the
-mission flow.
+Known limits:
+
+- `restart`, `failed`, and `worktree` were not re-run after the last assertion tightening;
+  those newest checks are unit-tested only.
+- `failed` skips the dispatch-rejected assertion because exercising it needs a second
+  provider prompt.
+- No scenario has been run against `64c463b` or later.
+- `mergeDeliveryChannels` drops a pending observation when a message already carries the
+  same payload, so a still-queued redelivery with identical text could be hidden. This is
+  flagged for audit.
 
 These scenarios are opt-in and are not part of `bun run check`. Run them on the target host
-and read the printed verdict. Provider-backed mission validation on this candidate is
-**not yet run**; see [Release readiness](#release-readiness).
+and read the printed verdict; each prints its scenario verdict and delivery counts.
 
 ## Release readiness
 
@@ -639,11 +658,16 @@ GitHub CI run and not a complete release sign-off.
       bounded, filtered, and redacted by construction.
 - [x] The run context remains bounded per root and historical after compaction.
 
-### Deferred: provider-backed mission smoke (not run)
+### Provider-backed host smoke (recorded 2026-12-03)
 
-- [ ] `bun run smoke:host -- --scenario mission`: main delegates, the coordinator dispatches
-      two independent orders in parallel, workers report, verification runs, and exactly one
-      final reaches the main session.
+- [x] `bun run smoke:host -- --scenario mission`: main delegated, the coordinator dispatched
+      two independent orders, both workers reported, verification ran, and exactly one final
+      reached the main session.
+- [x] `bun run smoke:host -- --scenario decision`: the decision round-trip passed within its
+      two-prompt budget.
+- [x] `stalled-resume`, `failed`, `restart`, `canonical`, and `worktree` passed against the
+      frozen `bc9fd15` snapshot. See [Host smoke](#host-smoke) for the recorded results and
+      known limits.
 
 ### Deferred: manual desktop sign-off (blocked on desktop access)
 
@@ -684,11 +708,11 @@ model and app version.
 
 ## Follow-ups
 
-- [ ] Run the provider-backed `mission` host smoke on this candidate.
+- [ ] Re-run all eight host-smoke scenarios against the current checkout (`64c463b` or
+      later), including the tightened `restart`, `failed`, and `worktree` assertions.
+- [ ] Audit `mergeDeliveryChannels` for a still-queued redelivery hidden by identical text.
 - [ ] Run the manual mobile check above when a phone is available.
 - [ ] Run the manual desktop GUI sign-off above when desktop access is available.
-- [ ] Re-run `doctor` and the `mission` smoke on the target host after any tool or agent
-      change.
 
 ## Layout
 
@@ -717,6 +741,6 @@ src/orca/fanout.ts       read-only orca_fanout Code Mode tool
 src/orca/track.ts        subagent report correlation
 src/orca/summary.ts      bounded per-root instructions.entry context
 skill/SKILL.md           the doctrine
-scripts/host-smoke.ts    real-host doctor/mission/decision smoke harness
+scripts/host-smoke.ts    real-host scenario smoke harness: isolation, budgets, replay
 scripts/check-gui-bundle.ts  one-file/CSS/server-leak assertion for the built GUI
 ```
