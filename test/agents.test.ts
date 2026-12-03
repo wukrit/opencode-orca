@@ -156,7 +156,7 @@ describe("registerAgents", () => {
     if (!orca) return
 
     expect(orca.name).toBe("Orca")
-    expect(orca.description).toBe("Route, do small work, or delegate a mission")
+    expect(orca.description).toBe("Route, do coherent work, or delegate a mission")
     expect(orca.mode).toBe("primary")
     expect(orca.hidden).toBe(false)
 
@@ -165,16 +165,22 @@ describe("registerAgents", () => {
     if (typeof instructions === "object") {
       expect(instructions.selected).toContain("You are the Orca agent")
       expect(instructions.selected).toContain(
-        "Route each request: answer, plan only, do it yourself, or delegate",
+        "Route each request: answer, plan, do it yourself, or delegate with orca_delegate",
       )
-      expect(instructions.selected).toContain("answer and plan only yourself")
+      expect(instructions.selected).toContain("answer/plan only yourself")
       expect(instructions.selected).toContain(
-        "Do it yourself only when all are true: one objective, at most three files, understood without investigation, finishable this turn",
+        "Decide by decomposability and review, not by file count",
       )
-      expect(instructions.selected).toContain("otherwise delegate with orca_delegate")
+      expect(instructions.selected).toContain(
+        "do it yourself for one coherent piece finishable this turn without investigation",
+      )
+      expect(instructions.selected).toContain(
+        "delegate independent checkable pieces, investigation, long work, or review",
+      )
+      expect(instructions.selected).toContain("delegate with orca_delegate")
       expect(instructions.selected).toContain("agreeing scope once if unclear")
       expect(instructions.selected).toContain("self-contained brief")
-      expect(instructions.selected).toContain("run the relevant check")
+      expect(instructions.selected).toContain("Run the check")
       expect(instructions.selected).toContain("never call it verified in the orca_verify sense")
       expect(instructions.selected).toContain(
         "commit, push, delete, install, external send); if none, say so, do not infer it",
@@ -182,20 +188,20 @@ describe("registerAgents", () => {
       expect(instructions.selected).toContain("One mission per independent objective")
       expect(instructions.selected).toContain("Never monitor or poll missions")
       expect(instructions.selected).toContain(
-        "restate the question and options plainly without [orca] or ids",
+        "restate question/options without [orca] or ids",
       )
       expect(instructions.selected).toContain("pass the chosen option's full text to orca_answer")
-      expect(instructions.selected).toContain("report the outcome and summary without ids")
+      expect(instructions.selected).toContain("report outcome and summary without ids")
       expect(instructions.selected).toContain(
         "woken only by a decision, a stalled or failed notice, or the final",
       )
       expect(instructions.selected).toContain(
         "Stalled/failed: tell the human; to continue, call orca_resume({ missionID, note })",
       )
-      expect(instructions.selected).toContain("orca_status via Code Mode only when the human asks")
+      expect(instructions.selected).toContain("orca_status via Code Mode only when asked")
       expect(instructions.selected).toContain("Do not launch subagents or call orca_dispatch")
       expect(instructions.selected).toContain(
-        "orca_verify({ runID }) is only for a legacy run rooted at your own session",
+        "orca_verify({ runID }) only for a legacy run rooted at your own session",
       )
       expect(instructions.selected).not.toContain("orca_dispatch or orca_verify")
       expect(instructions.selected).not.toContain("few-file")
@@ -249,12 +255,17 @@ describe("registerAgents", () => {
     expect(typeof instructions).toBe("string")
     if (typeof instructions === "string") {
       expect(instructions).toContain("You are the Orca coordinator")
-      expect(instructions).toContain("with no human")
-      expect(instructions).toContain("Plan, then dispatch")
+      expect(instructions).toContain("no human")
+      expect(instructions).toContain("Plan; dispatch by independence")
       expect(instructions).toContain(
-        "dispatch every ready independent piece in one parallel wave with direct orca_dispatch",
+        "sequential/shared-context work is one orca-general, not a split",
       )
-      expect(instructions).toContain("at most maxOrders per call")
+      expect(instructions).toContain(
+        "split only pieces with no shared context and disjoint write scopes",
+      )
+      expect(instructions).toContain("max four write orders per wave")
+      expect(instructions).toContain("at most maxOrders/call")
+      expect(instructions).toContain("hard cap")
       expect(instructions).toContain("end your turn and wait")
       expect(instructions).toContain("do not poll")
       expect(instructions).toContain("needs-decision")
@@ -262,13 +273,14 @@ describe("registerAgents", () => {
         "subagent({ agent, description, prompt, sessionID: childSessionID })",
       )
       expect(instructions).toContain("using its dispatch agent and childSessionID")
-      expect(instructions).toContain("the answer as prompt")
-      expect(instructions).toContain("Verify each run with orca_verify({ runID })")
+      expect(instructions).toContain("with answer")
+      expect(instructions).toContain("Verify each run: orca_verify({ runID })")
       expect(instructions).toContain(
         "orca_escalate({ kind: 'decision', question, options })",
       )
-      expect(instructions).toContain("with at most five options")
-      expect(instructions).toContain("ask once, then work on anything unblocked")
+      expect(instructions).toContain("five options max")
+      expect(instructions).toContain("ask once")
+      expect(instructions).toContain("anything unblocked")
       expect(instructions).toContain("Never idle")
       expect(instructions).toContain(
         "exactly one orca_escalate({ kind: 'final', outcome, summary })",
@@ -277,11 +289,13 @@ describe("registerAgents", () => {
         "verified only if no run blocks and a write run verified",
       )
       expect(instructions).toContain("No work-file edits")
-      expect(instructions).toContain("shell is read-only")
-      expect(instructions).toContain("changes go through workers")
+      expect(instructions).toContain("non-Orca agents")
       expect(instructions).toContain("human questions")
-      expect(instructions).toContain("tools.orca.fanout({ orders })")
-      expect(instructions).toContain("read-only research or review")
+      expect(instructions).toContain("shell read-only")
+      expect(instructions).toContain("changes via workers")
+      expect(instructions).toContain(
+        "tools.orca.fanout({ orders }) for read-only research/review may go wider",
+      )
       expect(instructions).toContain("writes use orca_dispatch")
       expect(instructions).not.toContain("workers are cheap")
       expect(instructions).not.toContain("Give each worker")
@@ -698,20 +712,27 @@ describe("routing and delegation doctrine", () => {
     }
   }
 
-  test("uses the same decidable direct-or-delegate rule everywhere", async () => {
+  test("uses the same decomposability rule for direct work or a mission", async () => {
     const { selected, skill } = await loadDoctrine()
     const normalize = (text: string) =>
       text.replace(/\s+/g, " ").replace(/\*\*/g, "").toLowerCase()
-    const rule =
-      "Do it yourself only when all are true: one objective, at most three files, understood without investigation, finishable"
     for (const text of [selected, skill]) {
-      expect(normalize(text)).toContain(normalize(rule))
-      expect(normalize(text)).toContain("otherwise delegate with orca_delegate")
-      expect(normalize(text)).toContain("self-contained brief")
+      expect(normalize(text)).toContain("not by file count")
+      expect(normalize(text)).toContain("delegate")
       expect(normalize(text)).not.toContain("when unsure")
       expect(normalize(text)).not.toContain("few-file")
-      expect(normalize(text)).toContain("run the relevant check")
+      expect(normalize(text)).toMatch(/run the (relevant )?check/)
     }
+    expect(normalize(selected)).toContain(
+      "do it yourself for one coherent piece finishable this turn without investigation",
+    )
+    expect(normalize(selected)).toContain(
+      "delegate independent checkable pieces, investigation, long work, or review",
+    )
+    expect(normalize(skill)).toContain(
+      "do it yourself when the work is one coherent piece",
+    )
+    expect(normalize(skill)).toContain("delegate a mission")
     expect(normalize(selected)).toContain("agreeing scope once if unclear")
     expect(normalize(skill)).toContain("if the ask is unclear, agree the scope once")
   })
@@ -719,9 +740,83 @@ describe("routing and delegation doctrine", () => {
   test("plan-only work uses neither direct execution nor a mission", async () => {
     const { selected, skill } = await loadDoctrine()
     expect(selected).toContain("plan only")
-    expect(selected).toContain("answer and plan only yourself")
+    expect(selected).toContain("answer/plan only yourself")
     expect(skill).toContain("Plan only")
     expect(skill).toContain("Do not delegate")
+  })
+
+  test("sequential or shared-context work goes to one general worker", async () => {
+    const { coordinator, skill } = await loadDoctrine()
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
+    expect(coordinator).toContain(
+      "sequential/shared-context work is one orca-general, not a split",
+    )
+    expect(normalized).toContain(
+      "Sequential or shared-context work goes to one general worker (`orca-general`) rather than a split",
+    )
+    expect(normalized).toContain("even when it covers several files")
+    expect(normalized).toContain("Independent read-only research or review may fan out wider")
+    expect(coordinator).toContain("tools.orca.fanout({ orders }) for read-only research/review may go wider")
+  })
+
+  test("independent pieces split only within the write-wave and maxOrders caps", async () => {
+    const { coordinator, skill } = await loadDoctrine()
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
+    expect(coordinator).toContain(
+      "split only pieces with no shared context and disjoint write scopes",
+    )
+    expect(coordinator).toContain("max four write orders per wave")
+    expect(coordinator).toContain("hard cap")
+    expect(normalized).toContain(
+      "Split only pieces that share no context and have disjoint write scopes",
+    )
+    expect(normalized).toContain("at most three to four write orders in one wave")
+    expect(normalized).toContain("`maxOrders` stays a hard cap: never raise or bypass it")
+  })
+
+  test("a trivial coherent task stays direct; decomposable or review-worthy work delegates", async () => {
+    const { selected, skill } = await loadDoctrine()
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
+    expect(selected).toContain(
+      "do it yourself for one coherent piece finishable this turn without investigation",
+    )
+    expect(selected).toContain(
+      "delegate independent checkable pieces, investigation, long work, or review",
+    )
+    expect(normalized).toContain(
+      "Do it yourself when the work is one coherent piece you can finish in this turn without investigation",
+    )
+    expect(normalized).toContain("a concrete one-read test")
+    expect(normalized).toContain(
+      '"At most three files" is only a size guard, never the routing criterion',
+    )
+    expect(normalized).toContain(
+      "decomposes into independent, checkable pieces, needs investigation, is long-running, or needs independent review",
+    )
+  })
+
+  test("acceptance checks must stay true after later steps", async () => {
+    const { skill } = await loadDoctrine()
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
+    expect(normalized).toContain("keep them true after later steps")
+    expect(normalized).toContain("no point-in-time conditions")
+    expect(normalized).toContain("HEAD~1 is X")
+    expect(normalized).toContain("config still points at the old path")
+    expect(normalized).toContain("a verified final re-runs every run's checks")
+  })
+
+  test("retired availability and cheap-worker wording is gone", async () => {
+    const { selected, unselected, coordinator, skill } = await loadDoctrine()
+    for (const text of [selected, unselected, coordinator, skill]) {
+      expect(text).not.toContain("every ready")
+      expect(text).not.toContain("independently actionable")
+      expect(text).not.toContain("workers are cheap")
+      expect(text).not.toContain("even if small")
+      expect(text).not.toContain("dispatch every ready independent piece")
+      expect(text).not.toContain("serialise")
+      expect(text).not.toContain("never serialize")
+      expect(text).not.toContain("split by availability")
+    }
   })
 
   test("keeps the always-on instructions inside their length budgets", async () => {
@@ -730,43 +825,58 @@ describe("routing and delegation doctrine", () => {
     expect(coordinator.length).toBeLessThanOrEqual(1100)
   })
 
-  test("the coordinator dispatches one wave per call and never polls", async () => {
+  test("the coordinator splits by independence, caps write waves and never polls", async () => {
     const { coordinator } = await loadDoctrine()
     expect(coordinator).toContain(
-      "dispatch every ready independent piece in one parallel wave with direct orca_dispatch",
+      "sequential/shared-context work is one orca-general, not a split",
     )
-    expect(coordinator).toContain("at most maxOrders per call")
+    expect(coordinator).toContain(
+      "split only pieces with no shared context and disjoint write scopes",
+    )
+    expect(coordinator).toContain("max four write orders per wave")
+    expect(coordinator).toContain("at most maxOrders/call")
+    expect(coordinator).toContain("hard cap")
     expect(coordinator).toContain("end your turn and wait")
     expect(coordinator).toContain("do not poll")
+    expect(coordinator).not.toContain("dispatch every ready independent piece")
     expect(coordinator).not.toContain("workers are cheap")
     expect(coordinator).not.toContain("Give each worker")
   })
 
   test("the coordinator names the exact resume, verify, decision and final calls", async () => {
-    const { coordinator } = await loadDoctrine()
+    const { coordinator, skill } = await loadDoctrine()
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
     expect(coordinator).toContain(
       "subagent({ agent, description, prompt, sessionID: childSessionID })",
     )
     expect(coordinator).toContain("using its dispatch agent and childSessionID")
-    expect(coordinator).toContain("the answer as prompt")
-    expect(coordinator).toContain("Verify each run with orca_verify({ runID })")
+    expect(coordinator).toContain("with answer")
+    expect(normalized).toContain(
+      "using the `agent` and `childSessionID` from the dispatch output",
+    )
+    expect(coordinator).toContain("Verify each run: orca_verify({ runID })")
     expect(coordinator).toContain(
       "orca_escalate({ kind: 'decision', question, options })",
     )
-    expect(coordinator).toContain("with at most five options")
+    expect(coordinator).toContain("five options max")
     expect(coordinator).toContain(
       "exactly one orca_escalate({ kind: 'final', outcome, summary })",
     )
     expect(coordinator).toContain("verified only if no run blocks and a write run verified")
     expect(coordinator).toContain(
-      "preference, scope/priority tradeoff, credential, budget, or authorization",
+      "preference, scope/priority tradeoff, credential, budget, authorization",
     )
+    expect(coordinator).toContain("ask once")
+    expect(coordinator).toContain("anything unblocked")
     expect(coordinator).toContain("Never idle")
+    expect(coordinator).toContain(
+      "tools.orca.fanout({ orders }) for read-only research/review may go wider",
+    )
   })
 
   test("the skill states the three layers and every wake-up path", async () => {
     const { skill } = await loadDoctrine()
-    const normalized = skill.replace(/\s+/g, " ")
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
     expect(skill).toContain("Orca has three layers")
     expect(skill).not.toContain("Orca has two roles")
     expect(normalized).toContain(
@@ -784,8 +894,9 @@ describe("routing and delegation doctrine", () => {
 
   test("the skill documents read-only fan-out and its verification boundary", async () => {
     const { skill } = await loadDoctrine()
-    const normalized = skill.replace(/\s+/g, " ")
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
     expect(normalized).toContain("tools.orca.fanout({ orders })")
+    expect(normalized).toContain("tools.orca.fanout({ collect: runID, waitMs? })")
     expect(normalized).toContain("with `agent` either `orca-reviewer` or `orca-researcher`")
     expect(normalized).toContain("there are no `files` and no `acceptance`")
     expect(normalized).toContain("tracked as a normal run")
@@ -799,7 +910,7 @@ describe("routing and delegation doctrine", () => {
 
   test("the skill documents composition, at-least-once delivery and missing-footers", async () => {
     const { skill } = await loadDoctrine()
-    const normalized = skill.replace(/\s+/g, " ")
+    const normalized = skill.replace(/\*\*/g, "").replace(/\s+/g, " ")
     expect(normalized).toContain("composes `goal`, `files`, and `acceptance`")
     expect(normalized).toContain("forwarded and need not be repeated")
     expect(normalized).toContain("at-least-once")

@@ -3,8 +3,8 @@
 Three-layer orchestration for OpenCode: a human-facing main session, one hidden coordinator
 per mission, and native worker subagents.
 
-The main session is where you talk. It decides per request whether to answer, plan, do a
-small job itself, or hand a mission to a coordinator. A mission coordinator plans and
+The main session is where you talk. It decides per request whether to answer, plan, do
+coherent work itself, or hand a mission to a coordinator. A mission coordinator plans and
 dispatches workers without ever talking to you. Workers report to the coordinator, not to
 the main chat, so their completions stay out of the human inbox. The main session is woken
 only by a human-only decision, a stalled or failed mission notice, or the mission's final
@@ -13,19 +13,21 @@ report.
 ## Architecture
 
 - **Main session — agent `orca`.** Visible primary agent beside Build and Plan. It may read,
-  run shell checks, use the `orca` skill, ask a question, and make small edits itself. It
+  run shell checks, use the `orca` skill, ask a question, and make coherent edits itself. It
   cannot launch subagents and cannot call `orca_dispatch`; it may call `orca_verify` only for
   a legacy run rooted at its own session.
-  - do it yourself only when all are true: one objective, at most three files, understood
-    without investigation, finishable in this turn;
-  - otherwise delegate with `orca_delegate` and a self-contained brief;
+  - do it yourself when the work is one coherent piece you can finish in this turn without
+    investigation; three files is only a size guard, not the criterion;
+  - otherwise delegate with `orca_delegate` when the work decomposes into independent,
+    checkable pieces, needs investigation, is long-running, or needs independent review;
   - answer and plan-only requests stay in the main session.
 - **Mission coordinator — hidden agent `orca-coordinator`.** Created by the plugin behind
   `orca_delegate`, one per mission. It has no human, no `question` tool, and no edit
-  permission. It plans, dispatches every ready piece in parallel waves, resolves in-scope
-  worker decisions, verifies every run, sends fixes back, and escalates only genuinely
-  human-owned questions. Decisions, stalled or failed notices, and the final report are what
-  reach the main session.
+  permission. It plans, groups work by independence, and dispatches only pieces that share
+  no context and have disjoint write scopes; sequential or shared-context work stays with
+  one general worker. It resolves in-scope worker decisions, verifies every run, sends fixes
+  back, and escalates only genuinely human-owned questions. Decisions, stalled or failed
+  notices, and the final report are what reach the main session.
 - **Workers — `orca-builder`, `orca-general`, `orca-reviewer`, `orca-researcher`.** Native
   subagent children of the coordinator. Their contract is unchanged; their parent is now
   the coordinator. Reviewer and researcher stay read-only. A worker's only contact is its
@@ -45,9 +47,10 @@ There are eight Orca tools:
 - `orca_resume` — main only; `orca_resume({ missionID, note })` prompts the coordinator and
   revives a stalled mission.
 - `orca_dispatch` — coordinator only, bound to a live mission; each call spawns one parallel
-  wave and creates one run. A larger ready set is split into further calls of at most
-  `maxOrders`. `files` accepts exact paths, directory prefixes, and simple globs; other
-  patterns are rejected. See [Report-only orders and scope](#report-only-orders-and-scope).
+  wave and creates one run. A wave carries at most three to four write orders; a larger
+  independent set is split into further calls, and `maxOrders` is a hard cap that is never
+  raised or bypassed. `files` accepts exact paths, directory prefixes, and simple globs;
+  other patterns are rejected. See [Report-only orders and scope](#report-only-orders-and-scope).
 - `orca_verify` — coordinator only for mission runs, one run at a time with `runID`; the main
   agent may use it only for a legacy run rooted at its own session. Run-scoped verification
   against the baseline, with path attribution and acceptance checks, failing closed on
@@ -395,10 +398,9 @@ options are `maxOrders` (default 8), `defaultChecks`, `defaultAgent` (default
 `orca-general`), `reviewerAgent` (default `orca-reviewer`), `fanoutWaitMs` (default 0,
 clamped to 120000 for `orca_fanout` collect), and `missionIsolation` (default `shared`;
 set it to `worktree` to change the delegate default). A dispatch with more orders than
-`maxOrders` is rejected, so a larger ready set is sent in further batches at that limit;
-`orca_fanout` uses the same option plus a hard ceiling of 16. Orca never raises or bypasses
-the option
-itself.
+`maxOrders` is rejected; that cap is never raised or bypassed. Write waves stay at three to
+four orders, while `orca_fanout` uses the same option plus a hard ceiling of 16 for read-only
+work. Orca never raises or bypasses the option itself.
 
 Orca registers a custom `defaultAgent`/`reviewerAgent` alias only when that id does not
 already exist. A custom `reviewerAgent` counts as read-only only when Orca created the
@@ -435,29 +437,30 @@ version number.
 
 ## Use
 
-Ask Orca for an answer, a plan, or work. Route by deliverable:
+Ask Orca for an answer, a plan, or work. Route by deliverable, deciding by decomposability
+and the need for independent review rather than file count:
 
 - An **answer** or **plan only** stays in the main session from the conversation and reads.
-- **Do it yourself** only when all are true: one objective, at most three files, understood
-  without investigation, finishable in this turn. Otherwise delegate with `orca_delegate`.
-  A one- to three-file edit, config tweak, doc fix, command or check, or quick git operation
-  fits only when those conditions hold. The main session runs the relevant check and tells
+- **Do it yourself** when the work is one coherent piece you can finish in this turn without
+  investigation: a concrete one-read test, with no multi-step discovery. "At most three
+  files" is only a size guard, never the routing criterion. Run the relevant check and tell
   you what it ran.
-- **Delegate a mission** for everything else: multi-part or parallelizable work,
-  long-running work, investigation across many files, independent review or verification,
-  or work that would bury the chat in tool noise. The main session calls `orca_delegate`
-  with a self-contained brief: objective, constraints, decisions already made, acceptance,
-  and any authority you granted — commit, push, delete, install, or external send. If none
-  was granted, it says so and does not infer it. One mission per independent objective;
-  several missions may run in parallel. Pass `isolation: "worktree"` when another mission is
-  active in the same project or the checkout is dirty; see
-  [Worktree isolation](#worktree-isolation).
+- **Delegate a mission** when the work decomposes into independent, checkable pieces, needs
+  investigation, is long-running, or needs independent review or verification, or would
+  bury the chat in tool noise. The main session calls `orca_delegate` with a self-contained
+  brief: objective, constraints, decisions already made, acceptance, and any authority you
+  granted — commit, push, delete, install, or external send. If none was granted, it says so
+  and does not infer it. One mission per independent objective; several missions may run in
+  parallel. Pass `isolation: "worktree"` when another mission is active in the same project
+  or the checkout is dirty; see [Worktree isolation](#worktree-isolation).
 
-Each dispatch call spawns one parallel wave and creates one run. The coordinator splits a
-larger ready set into further calls of at most `maxOrders`. Serialization happens only for a
-real data dependency or overlapping write scope. Workers run in the background and report
-to the coordinator. The coordinator resolves in-scope questions itself and resumes the same
-child rather than spawning a duplicate.
+Each dispatch call spawns one parallel wave and creates one run. Sequential or shared-context
+work goes to one general worker; split only pieces that share no context and have disjoint
+write scopes, at most three to four write orders per wave, and split a larger independent set
+into further calls within the `maxOrders` hard cap, never raised or bypassed. Independent
+read-only research or review may fan out wider. Workers run in the background and report to the
+coordinator. The coordinator resolves in-scope questions itself and resumes the same child
+rather than spawning a duplicate.
 
 The main session does not monitor or poll. It stays available for other questions and
 direct work. If a mission needs a human decision, the main session restates the question and
@@ -802,8 +805,8 @@ GitHub CI run and not a complete release sign-off.
 - [x] `orca_status` and `orca_fanout` are the only read-only Code Mode tools. Status never
       starts or steers a worker; fanout starts only trusted read-only workers and has no
       write or verification path.
-- [x] Policy tests cover direct small work, delegated multi-part missions, and plan-only
-      requests that use neither.
+- [x] Policy tests cover direct coherent work, delegated independent or review-worthy work,
+      and plan-only requests that use neither.
 - [x] `doctor` reports healthy on an isolated no-provider host, including storage, agents,
       tools, skill, VCS, and worktree checks.
 - [x] Diagnostics stay disabled unless `diagnostics.enabled` is exactly `true`; export is

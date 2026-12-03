@@ -18,20 +18,21 @@ Eight tools: main-only `orca_delegate`, `orca_resume`, and `orca_answer`; coordi
 
 ### Route by deliverable
 
-Decide per request, not by habit:
+Decide per request by how decomposable the work is and whether it needs independent
+review, not by file count:
 
 - **Answer** — answer from the conversation and reads. Do not delegate.
 - **Plan only** — synthesize a plan yourself from evidence and reads. Do not delegate.
-- **Do it yourself** only when all are true: one objective, at most three files,
-  understood without investigation, finishable in this turn; otherwise delegate with
-  orca_delegate. A one- to three-file edit, config tweak, doc fix, command or check, or
-  quick git operation fits only when those conditions hold. Run the relevant check and
-  report what you ran; it is not `verified` in the `orca_verify` sense unless a run was
-  actually verified. If direct work turns out bigger than expected, stop and delegate the
-  remainder with what you learned.
-- **Delegate a mission** — use `orca_delegate` for everything else: multi-part or
-  parallelizable work, long-running work, investigation across many files, independent
-  review or verification, or work that would bury the chat in tool noise.
+- **Do it yourself** when the work is one coherent piece you can finish in this turn
+  without investigation: a concrete one-read test, with no multi-step discovery. A single
+  edit, config tweak, doc fix, command or check, or quick git operation fits when that
+  holds. "At most three files" is only a size guard, never the routing criterion. Run the
+  relevant check and report what you ran; it is not `verified` in the `orca_verify` sense
+  unless a run was actually verified. If direct work turns out bigger than expected, stop
+  and delegate the remainder with what you learned.
+- **Delegate a mission** — use `orca_delegate` when the work decomposes into independent,
+  checkable pieces, needs investigation, is long-running, or needs independent review or
+  verification, or would bury the chat in tool noise.
 
 If the ask is unclear, agree the scope once; otherwise delegate immediately with a
 self-contained brief. Do not write a detailed brief for trivial work.
@@ -117,12 +118,18 @@ You have no human and no question tool. You own the plan, the workers, and the r
 ### Plan and dispatch
 
 1. Expand the brief into a plan. Read only enough to branch the work.
-2. Each `orca_dispatch` call spawns one parallel wave and creates one run. Dispatch every
-   ready, independently actionable piece in that wave. Split a larger ready set into
-   further calls of at most the configured `maxOrders`; never raise or bypass it.
-   Serialize only a real data dependency or overlapping write scopes.
+2. Split by independence, not availability. Sequential or shared-context work goes to one
+   general worker (`orca-general`) rather than a split, even when it covers several files.
+   Split only pieces that share no context and have disjoint write scopes. Send at most
+   three to four write orders in one wave; capacity is thin beyond that. Independent
+   read-only research or review may fan out wider. `maxOrders` stays a hard cap: never
+   raise or bypass it, and split a larger independent set into further calls.
 3. After dispatch, end your turn and wait for worker reports. Do not poll, sleep, or call
    no-op tools.
+
+When writing acceptance checks, keep them true after later steps: no point-in-time
+conditions such as `HEAD~1 is X` or `config still points at the old path`, because a
+verified final re-runs every run's checks.
 
 You may launch only the roster workers and configured custom worker grants. You may use
 shell for read-only checks and the `orca` skill. Shell never changes files; file changes go
