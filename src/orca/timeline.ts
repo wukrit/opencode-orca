@@ -240,6 +240,14 @@ export interface MissionSummary {
   final?: { outcome: "verified" | "unverified" | "failed"; at: number }
   /** Count of open decisions, when known. */
   openDecisions?: number
+  /**
+   * Worker orders recorded across the mission, from the bounded detail cache.
+   * Omitted when no detail read has completed, or when a run's order list was
+   * truncated (a lower bound is never presented as a count).
+   */
+  workerCount?: number
+  /** A detail read saw a `reviewed` run verdict. Omitted when unknown. */
+  reviewed?: boolean
   /** Mission cost total when it is known without opening the full timeline (e.g. from a bounded server cache); omitted = unknown. */
   total?: TimelineTotal
 }
@@ -926,9 +934,22 @@ export function missionRevision(
 export const TIMELINE_TOTAL_CACHE_LIMIT = 256
 const missionTotalCache = new Map<string, TimelineTotal>()
 
-/** Test/support hook: drop every cached mission total. */
+/**
+ * A few summary facts a detail read already knows. They let a collapsed
+ * finished segment show a worker count and a reviewed outcome without opening
+ * a body on the list path. Omitted keys mean unknown, never zero.
+ */
+interface MissionFacts {
+  workerCount?: number
+  reviewed?: boolean
+}
+
+const missionFactsCache = new Map<string, MissionFacts>()
+
+/** Test/support hook: drop every cached mission total and summary fact. */
 export function clearMissionTotalCache(): void {
   missionTotalCache.clear()
+  missionFactsCache.clear()
 }
 
 /**
@@ -941,6 +962,9 @@ export function forgetMissionTotal(missionID: string): void {
   const prefix = `${missionID}\u0000`
   for (const key of [...missionTotalCache.keys()]) {
     if (key.startsWith(prefix)) missionTotalCache.delete(key)
+  }
+  for (const key of [...missionFactsCache.keys()]) {
+    if (key.startsWith(prefix)) missionFactsCache.delete(key)
   }
 }
 
@@ -956,6 +980,56 @@ function cachedMissionTotal(
   revision: string,
 ): TimelineTotal | undefined {
   return missionTotalCache.get(missionTotalKey(mainSessionID, id, revision))
+}
+
+function cachedMissionFacts(
+  mainSessionID: string,
+  id: string,
+  revision: string,
+): MissionFacts | undefined {
+  return missionFactsCache.get(missionTotalKey(mainSessionID, id, revision))
+}
+
+/**
+ * Remember the summary facts a detail read already computed. The worker count
+ * is only usable when every run and every order list was read completely; an
+ * order list cut by the display cap would turn a lower bound into a count.
+ */
+function rememberMissionFacts(
+  mainSessionID: string,
+  timeline: MissionTimeline,
+  ledgerComplete: boolean,
+): void {
+  if (timeline.revision === undefined) return
+  const key = missionTotalKey(mainSessionID, timeline.id, timeline.revision)
+  // Only a settled mission's worker count is stable enough to show from a
+  // summary. An active mission is expanded anyway, so its detail is present.
+  if (timeline.state !== "done" && timeline.state !== "failed") {
+    missionFactsCache.delete(key)
+    return
+  }
+  const complete =
+    ledgerComplete &&
+    !timeline.runsTruncated &&
+    !timeline.runs.some((run) => run.ordersTruncated === true)
+  const workerCount = complete
+    ? timeline.runs.reduce((count, run) => count + run.orders.length, 0)
+    : undefined
+  const reviewed = timeline.runs.some((run) => run.verdict === "reviewed")
+  if (workerCount === undefined && !reviewed) {
+    missionFactsCache.delete(key)
+    return
+  }
+  missionFactsCache.delete(key)
+  missionFactsCache.set(key, {
+    ...(workerCount !== undefined ? { workerCount } : {}),
+    ...(reviewed ? { reviewed: true } : {}),
+  })
+  while (missionFactsCache.size > TIMELINE_TOTAL_CACHE_LIMIT) {
+    const oldest = missionFactsCache.keys().next().value
+    if (oldest === undefined) break
+    missionFactsCache.delete(oldest)
+  }
 }
 
 /**
@@ -1311,7 +1385,15 @@ export async function readMissionList(
     }
 
     const total = cachedMissionTotal(mainSessionID, summary.id, summary.revision)
-    missions.push(total !== undefined ? { ...summary, total } : summary)
+    const facts = cachedMissionFacts(mainSessionID, summary.id, summary.revision)
+    const extras = {
+      ...(total !== undefined ? { total } : {}),
+      ...(facts?.workerCount !== undefined ? { workerCount: facts.workerCount } : {}),
+      ...(facts?.reviewed === true ? { reviewed: true as const } : {}),
+    }
+    missions.push(
+      Object.keys(extras).length > 0 ? { ...summary, ...extras } : summary,
+    )
   }
 
   missions.sort(
@@ -1431,6 +1513,7 @@ export async function readMissionDetail(
   })
   if (timeline.partial) partial = true
   rememberMissionTotal(mainSessionID, timeline, !runsRead.runsTruncated)
+  rememberMissionFacts(mainSessionID, timeline, !runsRead.runsTruncated)
 
   return {
     mission: timeline,

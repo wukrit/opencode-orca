@@ -13,6 +13,7 @@ import type {
   TimelineOrder,
 } from "../src/gui/contract.ts"
 import { buildTimeline, type TimelineEvent, type TimelineWorkerBar } from "../src/gui/timeline-model.ts"
+import { buildAllMissions } from "../src/gui/all-model.ts"
 
 // Bun resolves `node` conditions to Solid's server build; the panel runs the
 // browser build, so these tests use the same one Vite bundles.
@@ -340,5 +341,87 @@ describe("controller budget", () => {
     expect(listCalls).toBe(1)
     expect(detailCalls).toBe(1)
     controller.dispose()
+  })
+})
+
+describe("All missions view budget", () => {
+  function summary(index: number, state: MissionSummary["state"]): MissionSummary {
+    return {
+      id: `mis_all_${index}`,
+      goal: `mission ${index}`,
+      state,
+      createdAt: NOW - (20 - index) * 60_000,
+      updatedAt: NOW - 30_000,
+      revision: `r${index}`,
+      ...(state === "done"
+        ? { final: { outcome: "verified" as const, at: NOW - 40_000 } }
+        : {}),
+    }
+  }
+
+  test("20 collapsed segments build well under a frame and keep row identity", () => {
+    const missions = [
+      summary(0, "running"),
+      ...Array.from({ length: 19 }, (_, index) => summary(index + 1, "done")),
+    ]
+    const details = new Map([["mis_all_0", heavyMission()]])
+    const times: number[] = []
+    let model = buildAllMissions(missions, details, { now: NOW })
+    for (let index = 0; index < 50; index += 1) {
+      const start = performance.now()
+      model = buildAllMissions(missions, details, { now: NOW })
+      times.push(performance.now() - start)
+    }
+    expect(model.segments).toHaveLength(20)
+    expect(model.segments.filter((segment) => segment.expanded)).toHaveLength(1)
+    expect(model.segments.filter((segment) => !segment.timeline)).toHaveLength(19)
+    expect(median(times)).toBeLessThan(8)
+  })
+
+  test("reconciling All segments by id keeps unchanged segment identity", () => {
+    createRoot((dispose) => {
+      const missions = [
+        summary(0, "running"),
+        ...Array.from({ length: 19 }, (_, index) => summary(index + 1, "done")),
+      ]
+      const first = buildAllMissions(missions, new Map(), { now: NOW })
+      const [segments, setSegments] = createStore(first.segments)
+      const kept = segments.map((segment) => segment)
+      const changed = missions.map((mission, index) =>
+        index === 5 ? { ...mission, goal: "changed goal", updatedAt: mission.updatedAt + 1 } : mission,
+      )
+      const second = buildAllMissions(changed, new Map(), { now: NOW })
+      setSegments(reconcile(second.segments, { key: "id" }))
+      for (let index = 0; index < segments.length; index += 1) {
+        if (index === 5) continue
+        expect(segments[index]).toBe(kept[index])
+      }
+      expect(segments[5]!.summary.goal).toBe("changed goal")
+      dispose()
+    })
+  })
+
+  test("an unrelated summary change keeps every unchanged segment object", () => {
+    createRoot((dispose) => {
+      const first = [
+        summary(0, "running"),
+        ...Array.from({ length: 19 }, (_, index) => summary(index + 1, "done")),
+      ]
+      const [rows, setRows] = createStore(first)
+      const kept = rows.map((row) => row)
+      setRows(
+        reconcile(
+          first.map((row, index) =>
+            index === 7 ? { ...row, updatedAt: row.updatedAt + 1_000 } : { ...row },
+          ),
+          { key: "id" },
+        ),
+      )
+      for (let index = 0; index < rows.length; index += 1) {
+        if (index === 7) continue
+        expect(rows[index]).toBe(kept[index])
+      }
+      dispose()
+    })
   })
 })

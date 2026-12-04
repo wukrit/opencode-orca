@@ -173,9 +173,10 @@ export function formatCoordinatorCost(
  */
 export function formatMissionTotalCost(total: TimelineTotal | undefined, t: CostTranslator): string {
   const value = formatCostValue(total?.cost)
+  // An unknown total has no known scope; "workers only" would imply a figure.
+  if (value === undefined) return t("cost.unknown")
   let headline: string
-  if (value === undefined) headline = t("cost.unknown")
-  else if (total?.listPrice) headline = `${t("cost.approx", { value })} ${t("cost.listPrice")}`
+  if (total?.listPrice) headline = `${t("cost.approx", { value })} ${t("cost.listPrice")}`
   else if (total?.estimated) headline = `${t("cost.approx", { value })} ${t("cost.estimatedLong")}`
   else headline = value
   const scope = total?.includesCoordinator ? t("cost.inclCoordinator") : t("cost.workersOnly")

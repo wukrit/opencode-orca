@@ -251,7 +251,7 @@ describe("mission and coordinator cost copy", () => {
       ),
     ).toBe("~$0.12 estimated (list price) · incl. coordinator")
     expect(formatMissionTotalCost(total({ includesCoordinator: false }), t)).toBe(
-      "cost unknown · workers only",
+      "cost unknown",
     )
     expect(
       formatMissionTotalCost(

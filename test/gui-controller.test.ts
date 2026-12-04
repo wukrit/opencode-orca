@@ -205,9 +205,13 @@ function expectedState(overrides: Partial<RunPanelState> = {}): RunPanelState {
     partial: false,
     error: "",
     loading: false,
+    view: "mission" as const,
     detailLoading: false,
     detailPartial: false,
     detailError: "",
+    details: {},
+    expandedMissionIDs: [],
+    facts: {},
     ...overrides,
   }
 }
@@ -1353,5 +1357,380 @@ describe("detail error handling", () => {
 
     expect(controller.state().detail?.id).toBe("mis_a")
     expect(controller.state().detailError).toBe("detail down")
+  })
+})
+
+describe("all missions view", () => {
+  function allController(fake: FakeClient, timers = new FakeTimers()) {
+    const controller = createRunController({
+      getSession: () => session("ses_root", fake.client),
+      initialView: "all",
+      now: () => timers.now,
+      setTimer: timers.set,
+      clearTimer: timers.clear,
+    })
+    return { controller, timers }
+  }
+
+  test("opens on All with one detail read for the active mission and none for 19 finished", async () => {
+    const fake = fakeClient()
+    const { controller } = allController(fake)
+    const missions = [
+      summary("mis_active", { state: "running" }),
+      ...Array.from({ length: 19 }, (_, index) =>
+        summary(`mis_done_${index}`, { state: "done", revision: `done-${index}` }),
+      ),
+    ]
+    const pending = controller.refresh()
+    expect(controller.state().view).toBe("all")
+    expect(controller.state().selectedMissionID).toBeUndefined()
+    fake.listRequests[0]!.resolve({ missions })
+    await flush()
+
+    expect(fake.detailCalls()).toBe(1)
+    expect(fake.requestedMissionIDs).toEqual(["mis_active"])
+    expect(controller.state().expandedMissionIDs).toEqual(["mis_active"])
+    fake.detailRequests[0]!.request.resolve({
+      mission: detail("mis_active", "rev-1"),
+    })
+    await pending
+    expect(controller.state().details.mis_active?.detail?.id).toBe("mis_active")
+  })
+
+  test("a finished mission fetches only when expanded and is then served from cache", async () => {
+    const fake = fakeClient()
+    const { controller } = allController(fake)
+    const missions = [
+      summary("mis_active", { state: "running" }),
+      summary("mis_done", { state: "done", revision: "done-1" }),
+    ]
+    const pending = controller.refresh()
+    fake.listRequests[0]!.resolve({ missions })
+    await flush()
+    expect(fake.detailCalls()).toBe(1)
+    fake.detailRequests[0]!.request.resolve({ mission: detail("mis_active") })
+    await pending
+
+    controller.toggleMission("mis_done")
+    expect(fake.detailCalls()).toBe(2)
+    expect(fake.requestedMissionIDs.at(-1)).toBe("mis_done")
+    fake.detailRequests[1]!.request.resolve({
+      mission: detail("mis_done", "done-1", { state: "done" }),
+    })
+    await flush()
+    expect(controller.state().details.mis_done?.detail?.state).toBe("done")
+
+    controller.toggleMission("mis_done")
+    expect(fake.detailCalls()).toBe(2)
+    expect(controller.state().expandedMissionIDs).toEqual(["mis_active"])
+
+    // Reopening a collapsed mission is a cache hit, not a new call.
+    controller.toggleMission("mis_done")
+    expect(fake.detailCalls()).toBe(2)
+    expect(controller.state().details.mis_done?.detail?.id).toBe("mis_done")
+  })
+
+  test("an active mission cannot be collapsed and its head stays expanded", async () => {
+    const fake = fakeClient()
+    const { controller } = allController(fake)
+    controller.sync()
+    fake.listRequests[0]!.resolve({ missions: [summary("mis_active", { state: "running" })] })
+    await flush()
+    fake.detailRequests[0]!.request.resolve({ mission: detail("mis_active") })
+    await flush()
+    expect(controller.state().expandedMissionIDs).toEqual(["mis_active"])
+    controller.toggleMission("mis_active")
+    expect(controller.state().expandedMissionIDs).toEqual(["mis_active"])
+    expect(fake.detailCalls()).toBe(1)
+  })
+
+  test("refreshing the All view costs one list and one detail for one active mission", async () => {
+    const fake = fakeClient()
+    const { controller } = allController(fake)
+    const missions = [
+      summary("mis_active", { state: "running" }),
+      ...Array.from({ length: 19 }, (_, index) =>
+        summary(`mis_done_${index}`, { state: "done", revision: `done-${index}` }),
+      ),
+    ]
+    const first = controller.refresh()
+    fake.listRequests[0]!.resolve({ missions })
+    await flush()
+    fake.detailRequests[0]!.request.resolve({ mission: detail("mis_active") })
+    await first
+
+    const beforeList = fake.listCalls()
+    const beforeDetail = fake.detailCalls()
+    const second = controller.refresh()
+    fake.listRequests[1]!.resolve({ missions })
+    await flush()
+    fake.detailRequests[1]!.request.resolve({ mission: detail("mis_active") })
+    await second
+    expect(fake.listCalls() - beforeList).toBe(1)
+    expect(fake.detailCalls() - beforeDetail).toBe(1)
+  })
+
+  test("concurrent expanded details are bounded", async () => {
+    const fake = fakeClient()
+    const { controller } = allController(fake)
+    controller.setVisible(true)
+    const missions = Array.from({ length: 4 }, (_, index) =>
+      summary(`mis_run_${index}`, { state: "running", revision: `r${index}` }),
+    )
+    const pending = controller.refresh()
+    fake.listRequests[0]!.resolve({ missions })
+    await flush()
+    expect(fake.detailCalls()).toBe(2)
+
+    fake.detailRequests[0]!.request.resolve({ mission: detail("mis_run_0", "r0") })
+    await flush()
+    expect(fake.detailCalls()).toBe(3)
+    fake.detailRequests[1]!.request.resolve({ mission: detail("mis_run_1", "r1") })
+    await flush()
+    expect(fake.detailCalls()).toBe(4)
+    for (const request of fake.detailRequests.slice(2)) {
+      request.request.resolve({
+        mission: detail(request.missionID, missions.find((mission) => mission.id === request.missionID)?.revision),
+      })
+    }
+    await pending
+    expect(controller.state().details).toHaveProperty("mis_run_3")
+  })
+
+  test("missionChanged for a collapsed mission never reads its detail", async () => {
+    const fake = fakeClient()
+    const { controller, timers } = allController(fake)
+    const missions = [
+      summary("mis_active", { state: "running" }),
+      summary("mis_done", { state: "done", revision: "done-1" }),
+    ]
+    controller.sync()
+    fake.listRequests[0]!.resolve({ missions })
+    await flush()
+    fake.detailRequests[0]!.request.resolve({ mission: detail("mis_active") })
+    await flush()
+    const detailsBefore = fake.detailCalls()
+
+    fake.emit("missionChanged", { mainSessionID: "ses_root", missionID: "mis_done" })
+    timers.advance(REFRESH_THROTTLE_MS)
+    expect(fake.listCalls()).toBe(2)
+    expect(fake.detailCalls()).toBe(detailsBefore)
+    fake.listRequests[1]!.resolve({ missions })
+    await flush()
+    expect(fake.detailCalls()).toBe(detailsBefore)
+  })
+
+  test("selecting a mission leaves All; selecting All returns to the default view", async () => {
+    const fake = fakeClient()
+    const { controller } = allController(fake)
+    const missions = [summary("mis_active", { state: "running" }), summary("mis_done", { state: "done" })]
+    const pending = controller.refresh()
+    fake.listRequests[0]!.resolve({ missions })
+    await flush()
+    fake.detailRequests[0]!.request.resolve({ mission: detail("mis_active") })
+    await pending
+
+    controller.select("mis_done")
+    expect(controller.state().view).toBe("mission")
+    expect(controller.state().selectedMissionID).toBe("mis_done")
+    fake.detailRequests[1]!.request.resolve({ mission: detail("mis_done", "rev-1", { state: "done" }) })
+    await flush()
+    expect(controller.state().detail?.id).toBe("mis_done")
+
+    controller.selectAll()
+    expect(controller.state().view).toBe("all")
+    expect(controller.state().selectedMissionID).toBeUndefined()
+    expect(controller.state().detail).toBeUndefined()
+    expect(controller.state().expandedMissionIDs).toEqual(["mis_active"])
+  })
+})
+
+describe("all missions view refresh edges", () => {
+  function allController(fake: FakeClient, timers = new FakeTimers()) {
+    return {
+      controller: createRunController({
+        getSession: () => session("ses_root", fake.client),
+        initialView: "all",
+        now: () => timers.now,
+        setTimer: timers.set,
+        clearTimer: timers.clear,
+      }),
+      timers,
+    }
+  }
+
+  test("a forced refresh during an in-flight detail becomes one trailing read", async () => {
+    const fake = fakeClient()
+    const { controller, timers } = allController(fake)
+    const list = [summary("mis_active", { state: "running" })]
+    controller.sync()
+    fake.listRequests[0]!.resolve({ missions: list })
+    await flush()
+    expect(fake.detailCalls()).toBe(1)
+
+    fake.emit("missionChanged", { mainSessionID: "ses_root", missionID: "mis_active" })
+    timers.advance(REFRESH_THROTTLE_MS)
+    expect(fake.listCalls()).toBe(2)
+    fake.listRequests[1]!.resolve({ missions: list })
+    await flush()
+    // The forced detail request arrived while the first read was in flight: no
+    // parallel duplicate, one trailing read after it settles.
+    expect(fake.detailCalls()).toBe(1)
+    fake.detailRequests[0]!.request.resolve({ mission: detail("mis_active") })
+    await flush()
+    expect(fake.detailCalls()).toBe(2)
+    fake.detailRequests[1]!.request.resolve({ mission: detail("mis_active") })
+    await flush()
+    expect(controller.state().details.mis_active?.detail?.id).toBe("mis_active")
+  })
+
+  test("running to done costs one trailing detail read, then zero, and stays collapsed", async () => {
+    const fake = fakeClient()
+    const { controller, timers } = allController(fake)
+    controller.sync()
+    fake.listRequests[0]!.resolve({
+      missions: [summary("mis_transition", { state: "running", revision: "running-1" })],
+    })
+    await flush()
+    expect(fake.detailCalls()).toBe(1)
+    fake.detailRequests[0]!.request.resolve({
+      mission: detail("mis_transition", "running-1", { state: "running" }),
+    })
+    await flush()
+    expect(controller.state().expandedMissionIDs).toEqual(["mis_transition"])
+
+    fake.emit("missionChanged", { mainSessionID: "ses_root", missionID: "mis_transition" })
+    timers.advance(REFRESH_THROTTLE_MS)
+    const doneSummary = summary("mis_transition", {
+      state: "done",
+      revision: "done-1",
+      final: { outcome: "verified", at: 2 },
+    })
+    fake.listRequests[1]!.resolve({ missions: [doneSummary] })
+    await flush()
+    expect(fake.detailCalls()).toBe(2)
+    expect(controller.state().expandedMissionIDs).toEqual([])
+    fake.detailRequests[1]!.request.resolve({
+      mission: detail("mis_transition", "done-1", {
+        state: "done",
+        final: { outcome: "verified", at: 2 },
+        runs: [
+          {
+            id: "run_1",
+            createdAt: 1,
+            orders: [
+              {
+                id: "O1",
+                goal: "finish",
+                agent: "orca-builder",
+                stage: "verified",
+                createdAt: 1,
+                startedAt: 1,
+                returnedAt: 2,
+                verdict: "verified",
+              },
+            ],
+          },
+        ],
+        total: { cost: 0.25, includesCoordinator: true, estimated: false, listPrice: false, partial: false },
+      }),
+    })
+    await flush()
+    expect(controller.state().facts.mis_transition).toEqual({
+      workerCount: 1,
+      total: { cost: 0.25, includesCoordinator: true, estimated: false, listPrice: false, partial: false },
+    })
+
+    // A later list refresh has the same finished revision: no transition read,
+    // no re-expansion, no detail call.
+    const before = fake.detailCalls()
+    fake.emit("missionChanged", { mainSessionID: "ses_root", missionID: "mis_transition" })
+    timers.advance(REFRESH_THROTTLE_MS)
+    fake.listRequests[2]!.resolve({ missions: [doneSummary] })
+    await flush()
+    expect(fake.detailCalls()).toBe(before)
+    expect(controller.state().expandedMissionIDs).toEqual([])
+  })
+})
+
+describe("all missions expansion memory", () => {
+  test("expansion survives a same-session daemon restart but clears on a new session", async () => {
+    const one = fakeClient()
+    let current = session("ses_root", one.client)
+    const controller = createRunController({
+      getSession: () => current,
+      initialView: "all",
+    })
+    const list = [
+      summary("mis_active", { state: "running" }),
+      summary("mis_done", { state: "done", revision: "done-1" }),
+    ]
+    controller.sync()
+    one.listRequests[0]!.resolve({ missions: list })
+    await flush()
+    one.detailRequests[0]!.request.resolve({ mission: detail("mis_active") })
+    await flush()
+    controller.toggleMission("mis_done")
+    one.detailRequests[1]!.request.resolve({
+      mission: detail("mis_done", "done-1", { state: "done" }),
+    })
+    await flush()
+    expect(controller.state().expandedMissionIDs).toContain("mis_done")
+
+    // Same session id, new client: the daemon restarted but the human's choice
+    // for this mission is still theirs.
+    const two = fakeClient()
+    current = session("ses_root", two.client)
+    controller.sync()
+    two.listRequests[0]!.resolve({ missions: list })
+    await flush()
+    expect(controller.state().expandedMissionIDs).toContain("mis_done")
+
+    // A different session is a different panel: choices start clean.
+    const three = fakeClient()
+    current = session("ses_other", three.client)
+    controller.sync()
+    three.listRequests[0]!.resolve({ missions: list })
+    await flush()
+    expect(controller.state().expandedMissionIDs).not.toContain("mis_done")
+    controller.dispose()
+  })
+})
+
+describe("all missions detail retry backoff", () => {
+  test("a failing detail is not retried by every list refresh", async () => {
+    const fake = fakeClient()
+    const timers = new FakeTimers()
+    const controller = createRunController({
+      getSession: () => session("ses_root", fake.client),
+      initialView: "all",
+      now: () => timers.now,
+      setTimer: timers.set,
+      clearTimer: timers.clear,
+    })
+    const list = [summary("mis_active", { state: "running" })]
+    controller.sync()
+    fake.listRequests[0]!.resolve({ missions: list })
+    await flush()
+    expect(fake.detailCalls()).toBe(1)
+    fake.detailRequests[0]!.request.reject(new Error("detail down"))
+    await flush()
+    expect(controller.state().details.mis_active?.error).toBe("detail down")
+
+    // A plain list refresh inside the backoff window does not retry.
+    controller.scheduleRefresh("list")
+    timers.advance(REFRESH_THROTTLE_MS)
+    fake.listRequests[1]!.resolve({ missions: list })
+    await flush()
+    expect(fake.detailCalls()).toBe(1)
+
+    // An explicit refresh is allowed to try again.
+    const pending = controller.refresh()
+    fake.listRequests[2]!.resolve({ missions: list })
+    await flush()
+    fake.detailRequests[1]!.request.resolve({ mission: detail("mis_active") })
+    await pending
+    expect(fake.detailCalls()).toBe(2)
+    controller.dispose()
   })
 })

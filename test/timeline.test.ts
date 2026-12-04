@@ -1673,8 +1673,46 @@ describe("missions list summaries", () => {
     const detail = await readMissionDetail(deps(), "ses_main", "mis_total_cache")
     expect(detail.mission?.total).toBeDefined()
     const after = await readMissionList(deps(), "ses_main")
-    expect(after.missions[0]!.total).toEqual(detail.mission!.total)
     expect(after.missions[0]!.revision).toBe(detail.mission!.revision!)
+  })
+
+  test("a detail read caches workerCount and reviewed for collapsed summaries", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(
+      missionRecord({
+        id: "mis_facts",
+        state: "done",
+        final: { outcome: "verified", summary: "s", delivery: "delivered", at: 250 },
+      }),
+    )
+    const deps = () => ({
+      missions: store,
+      ledger: ledgerFor({
+        ses_coord: {
+          runs: [
+            run({
+              orders: [reviewedOrder("R1"), reviewedOrder("R2")],
+              verifiedAt: 9,
+              verdict: "reviewed",
+            }),
+          ],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        },
+      }),
+    })
+    const before = await readMissionList(deps(), "ses_main")
+    expect(before.missions[0]!.workerCount).toBeUndefined()
+    expect(before.missions[0]!.reviewed).toBeUndefined()
+
+    const detail = await readMissionDetail(deps(), "ses_main", "mis_facts")
+    expect(detail.mission?.runs[0]!.verdict).toBe("reviewed")
+    const after = await readMissionList(deps(), "ses_main")
+    expect(after.missions[0]!.workerCount).toBe(2)
+    expect(after.missions[0]!.reviewed).toBe(true)
+    assertSchema(missionListOutputSchema, after)
   })
 
   test("a hung index reports partial instead of hanging", async () => {

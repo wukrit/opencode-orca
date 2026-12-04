@@ -28,7 +28,8 @@ const RATES: ReadonlyMap<string, ModelRates> = new Map([
 
 /**
  * Measured on the fixture: old full `missions` is ~32 KB / 20 runs / 41 orders
- * after the shared run budget; `missionList` is ~4.8 KB. The budget keeps
+ * after the shared run budget; `missionList` is ~4.8 KB, and ~5.0 KB after a
+ * detail read has cached one mission's total and worker count. The budget keeps
  * headroom and demands at least a 3x reduction, not a brittle exact size.
  */
 const LIST_PAYLOAD_BUDGET_BYTES = 12 * 1024
@@ -306,6 +307,18 @@ describe("mission list refresh budgets", () => {
     )
     expect(JSON.stringify(list)).not.toContain("orders")
     expect(JSON.stringify(list)).not.toContain("coordinatorSessionID")
+  })
+
+  test("detail-derived summary facts stay inside the list payload budget", async () => {
+    clearMissionTotalCache()
+    const fixture = builtFixture()
+    await readMissionDetail(fixture.deps(), MAIN, "mis_000")
+    const list = await readMissionList(fixture.deps(), MAIN)
+    const listBytes = JSON.stringify(list).length
+    expect(listBytes).toBeLessThanOrEqual(LIST_PAYLOAD_BUDGET_BYTES)
+    const enriched = list.missions.find((mission) => mission.id === "mis_000")!
+    expect(enriched.workerCount).toBeGreaterThan(0)
+    expect(enriched.total).toBeDefined()
   })
 
   test("one list refresh reads the index only: no bodies, ledger, usage, models or git", async () => {

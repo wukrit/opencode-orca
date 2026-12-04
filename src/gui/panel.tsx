@@ -15,11 +15,15 @@ import { usePanel, usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import type { MissionSummary, MissionTimeline } from "./contract.ts"
 import {
   createRunController,
+  type MissionDetailView,
+  type MissionFactView,
   type RunClient,
   type RunPanelState,
+  type RunPanelView,
 } from "./controller.ts"
 import {
   formatCoordinatorCost,
+  formatCostValue,
   formatDuration,
   formatMissionTotalCost,
   formatOrderCost,
@@ -28,6 +32,17 @@ import {
   truncateMiddle,
 } from "./format.ts"
 import { LAYOUT_CSS_VARIABLES, SCROLL_END_SLOP_PX } from "./layout.ts"
+import {
+  EXPANDED_MIN_PX,
+  MAX_MISSION_LANES,
+  allMissionLayout,
+  buildAllMissions,
+  followScrollTop,
+  isActiveState,
+  isNearEnd,
+  missionOutcome,
+  type AllMissionSegment,
+} from "./all-model.ts"
 import {
   EVENT_ROW_GAP,
   buildTimeline,
@@ -77,6 +92,8 @@ export interface MissionPanelContentProps {
   loading: boolean
   error: string
   now: number
+  /** A missing view means All when nothing is selected, else that mission. */
+  view?: RunPanelView
   selectedMissionID?: string
   /** Scopes per-mission scroll memory; a session change clears it. */
   sessionID?: string
@@ -84,8 +101,15 @@ export interface MissionPanelContentProps {
   detailLoading?: boolean
   detailPartial?: boolean
   detailError?: string
+  /** Expanded details for the All view, keyed by mission id. */
+  details?: Record<string, MissionDetailView>
+  expandedMissionIDs?: string[]
+  /** Cached facts for collapsed missions; never causes a read. */
+  facts?: Record<string, MissionFactView>
   plugin: PanelPlugin
   onSelectMission(id: string): void
+  onSelectAll?(): void
+  onToggleMission?(id: string): void
   onRetry(): void
   onOpenSession(sessionID: string): void
 }
@@ -94,6 +118,36 @@ interface MissionStatus {
   key: string
   glyph: string
   tone: "progress" | "attention" | "warning" | "success" | "muted"
+}
+
+/**
+ * Copy that predates an i18n key falls back to the English literal. The panel's
+ * plugin `t` returns the key when a host bundle has no entry, so an older host
+ * still gets readable copy for the All view.
+ */
+function copy(
+  plugin: PanelPlugin,
+  key: string,
+  fallback: string,
+  params?: Record<string, string | number | boolean>,
+): string {
+  const value = plugin.t(key, params)
+  return value === key ? fallback : value
+}
+
+function copyPlural(
+  plugin: PanelPlugin,
+  key: string,
+  count: number,
+  one: string,
+  other: string,
+  params: Record<string, string | number | boolean> = {},
+): string {
+  const value = plugin.plural(key, count, params)
+  if (value !== `${key}.${count === 1 ? "one" : "other"}`) return value
+  return (count === 1 ? one : other).replace(/\{\{(\w+)\}\}/g, (_, name: string) =>
+    String({ ...params, count }[name] ?? ""),
+  )
 }
 
 function missionStatus(state: MissionTimeline["state"]): MissionStatus {
@@ -310,6 +364,294 @@ const EMPTY_TIMELINE: TimelineModel = {
   eventsTruncated: 0,
 }
 
+/** One expanded mission's rails inside the All view, using the single view's geometry and marks. */
+function AllMissionRails(props: {
+  segment: AllMissionSegment
+  width: number
+  maxLane: number
+  plugin: PanelPlugin
+  now: number
+  onOpenSession(sessionID: string): void
+}) {
+  const timeline = () => props.segment.timeline!
+  const layout = createMemo(() =>
+    allMissionLayout(props.width, props.segment.lane, timeline().columns, props.maxLane),
+  )
+  const labelLeft = () => layout().labelLeft
+  const decisions = createMemo(
+    () => new Map((props.segment.detail?.decisions ?? []).map((decision) => [decision.id, decision])),
+  )
+  const orders = createMemo(
+    () => new Map(timeline().bars.map((bar) => [bar.orderID, bar])),
+  )
+  const [eventRows, setEventRows] = createStore<TimelineEvent[]>([])
+  const [barRows, setBarRows] = createStore<TimelineWorkerBar[]>([])
+  const [waitRows, setWaitRows] = createStore<TimelineWait[]>([])
+  createEffect(() => setEventRows(reconcile(timeline().events, { key: "id" })))
+  createEffect(() => setBarRows(reconcile(timeline().bars, { key: "id" })))
+  createEffect(() => setWaitRows(reconcile(timeline().waits, { key: "id" })))
+  const eventNodeCenter = (event: TimelineEvent): number => {
+    if (event.lane !== "workers") return laneRailX(layout(), event.lane)
+    return workerBarLeft(layout(), event.nodeColumn ?? 0) + layout().barWidth / 2
+  }
+  const eventLink = (
+    event: TimelineEvent,
+  ): { left: number; width: number; dir: "left" | "right" } | undefined => {
+    const current = layout()
+    const coordinatorLeft = current.coordinatorX - current.nodeSize / 2
+    const coordinatorRight = current.coordinatorX + current.nodeSize / 2
+    switch (event.kind) {
+      case "delegated": {
+        const start = current.mainX + current.nodeSize / 2
+        return { left: start, width: Math.max(0, coordinatorLeft - start), dir: "right" }
+      }
+      case "dispatched": {
+        const target = workerBarLeft(current, 0)
+        return { left: coordinatorRight, width: Math.max(0, target - coordinatorRight), dir: "right" }
+      }
+      case "returned": {
+        const start = eventNodeCenter(event) - current.nodeSize / 2
+        return { left: coordinatorRight, width: Math.max(0, start - coordinatorRight), dir: "left" }
+      }
+      default:
+        return undefined
+    }
+  }
+  const workerMeta = (bar: TimelineWorkerBar): string[] => {
+    const p = props.plugin
+    const parts: string[] = []
+    const duration = formatDuration(bar.durationMs)
+    if (duration) parts.push(duration)
+    const usage = formatUsage(bar.usage)
+    if (usage) {
+      if (usage.input !== undefined) parts.push(`${p.t("tokens.in")} ${usage.input}`)
+      if (usage.output !== undefined) parts.push(`${p.t("tokens.out")} ${usage.output}`)
+      if (usage.reasoning !== undefined) parts.push(`${p.t("tokens.reasoning")} ${usage.reasoning}`)
+      if (usage.cacheRead !== undefined) parts.push(`${p.t("tokens.cached")} ${usage.cacheRead}`)
+      if (usage.cacheWrite !== undefined) parts.push(`${p.t("tokens.cacheWrite")} ${usage.cacheWrite}`)
+    } else {
+      parts.push(p.t("tokens.unknown"))
+    }
+    const cost = formatOrderCost(bar.cost, bar.costSource, bar.costBasis)
+    const label = formatOrderCostLabel(cost, (key, params) => p.t(key, params))
+    parts.push(label ?? p.t("cost.unknown"))
+    return parts
+  }
+  const barTitle = (bar: TimelineWorkerBar): string => {
+    const p = props.plugin
+    const status = workerStatus(bar, p)
+    return [
+      bar.goal,
+      `${p.t("worker.agent")}: ${bar.agent}`,
+      `${p.t("worker.status")}: ${status.label}`,
+      ...(workerOutcome(bar) === "report" ? [p.t("status.reportHint")] : []),
+      ...workerMeta(bar),
+      canOpenWorker(bar) ? p.t("openChild") : p.t("session.unavailable"),
+    ].join("\n")
+  }
+  const openWorker = (bar: TimelineWorkerBar) => {
+    if (canOpenWorker(bar)) props.onOpenSession(bar.childSessionID!)
+  }
+  const nowY = () => {
+    if (props.segment.summary.state !== "running") return undefined
+    return Math.max(timeline().scale.toY(props.now), timeline().lastEventY + EVENT_ROW_GAP)
+  }
+  return (
+    <div class="orca-timeline orca-all-rails" style={{ height: `${timeline().height}px` }}>
+      <span
+        class="orca-workers-track"
+        aria-hidden="true"
+        style={{
+          left: `${layout().workerLaneLeft}px`,
+          width: `${layout().workerLaneWidth}px`,
+        }}
+      />
+      <span
+        class="orca-rail"
+        data-lane="workers"
+        aria-hidden="true"
+        style={{
+          left: `${layout().workersX - layout().railWidths.workers / 2}px`,
+          width: `${layout().railWidths.workers}px`,
+        }}
+      />
+      <span
+        class="orca-rail"
+        data-lane="main"
+        aria-hidden="true"
+        style={{
+          left: `${layout().mainX - layout().railWidths.main / 2}px`,
+          width: `${layout().railWidths.main}px`,
+        }}
+      />
+      <span
+        class="orca-rail"
+        data-lane="coordinator"
+        aria-hidden="true"
+        style={{
+          left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
+          width: `${layout().railWidths.coordinator}px`,
+        }}
+      />
+      <Show when={props.segment.detail?.coordinatorSessionID}>
+        <button
+          type="button"
+          class="orca-rail-hit orca-all-coordinator-hit"
+          aria-label={props.plugin.t("openCoordinator")}
+          style={{
+            left: `${layout().coordinatorX - 9}px`,
+            width: "18px",
+          }}
+          onClick={() => props.onOpenSession(props.segment.detail!.coordinatorSessionID)}
+        />
+      </Show>
+      <For each={waitRows}>
+        {(wait) => (
+          <span
+            class="orca-wait"
+            data-kind={wait.kind}
+            aria-hidden="true"
+            title={`${waitLabel(wait, props.plugin)} · ${props.plugin.t("waiting.hint")}`}
+            style={{
+              top: `${wait.startY}px`,
+              height: `${Math.max(4, wait.endY - wait.startY)}px`,
+              left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
+              width: `${layout().railWidths.coordinator}px`,
+            }}
+          />
+        )}
+      </For>
+      <ol class="orca-event-list" aria-label={props.plugin.t("timeline.events")}>
+        <For each={eventRows}>
+          {(event) => {
+            const text = () =>
+              eventText(
+                event,
+                { orders: orders(), decisions: decisions() },
+                props.plugin,
+                props.width < 300,
+              )
+            const link = () => eventLink(event)
+            const wake = () => wakeupConnector(layout())
+            return (
+              <li class="orca-event-row" style={{ top: `${event.y}px` }}>
+                <Show when={event.wakeup}>
+                  <span
+                    class="orca-wakeup"
+                    aria-hidden="true"
+                    style={{
+                      left: `${wake().lineLeft}px`,
+                      width: `${wake().lineWidth}px`,
+                    }}
+                  />
+                  <span
+                    class="orca-wakeup-arrow"
+                    aria-hidden="true"
+                    style={{
+                      left: `${wake().arrowLeft}px`,
+                      "border-right-width": `${wake().arrowWidth}px`,
+                    }}
+                  />
+                  <span
+                    class="orca-main-node"
+                    aria-hidden="true"
+                    style={{
+                      left: `${layout().mainX - layout().wakeNodeSize / 2}px`,
+                      width: `${layout().wakeNodeSize}px`,
+                      height: `${layout().wakeNodeSize}px`,
+                    }}
+                  />
+                </Show>
+                <Show when={link()}>
+                  <span
+                    class="orca-link"
+                    data-kind={event.kind}
+                    data-dir={link()!.dir}
+                    aria-hidden="true"
+                    style={{ left: `${link()!.left}px`, width: `${link()!.width}px` }}
+                  />
+                </Show>
+                <span
+                  class="orca-node"
+                  data-lane={event.lane}
+                  data-tone={eventTone(event)}
+                  aria-hidden="true"
+                  style={{
+                    left: `${eventNodeCenter(event) - layout().nodeSize / 2}px`,
+                    width: `${layout().nodeSize}px`,
+                    height: `${layout().nodeSize}px`,
+                  }}
+                >
+                  {eventMark(event)}
+                </span>
+                <span class="orca-sr-only">{props.plugin.t(`lane.${event.lane}`)}: </span>
+                <span
+                  class="orca-event"
+                  data-tone={eventTone(event)}
+                  data-lane={event.lane}
+                  style={{ left: `${labelLeft()}px` }}
+                >
+                  <span class="orca-event-text" title={text().title}>
+                    {text().main}
+                    <Show when={text().detail}>
+                      {(detail) => <span class="orca-event-detail"> · {detail()}</span>}
+                    </Show>
+                  </span>
+                </span>
+              </li>
+            )
+          }}
+        </For>
+      </ol>
+      <For each={barRows}>
+        {(bar) => {
+          const status = () => workerStatus(bar, props.plugin)
+          const title = () => barTitle(bar)
+          return (
+            <button
+              type="button"
+              class="orca-bar"
+              aria-label={title()}
+              data-tone={status().tone}
+              data-status={bar.status}
+              data-overflow={bar.overflow ? "true" : undefined}
+              style={{
+                top: `${bar.startY}px`,
+                height: `${Math.max(3, bar.endY - bar.startY)}px`,
+                left: `${workerBarLeft(layout(), bar.column)}px`,
+                width: `${layout().barWidth}px`,
+              }}
+              disabled={!canOpenWorker(bar)}
+              title={title()}
+              onClick={() => openWorker(bar)}
+            />
+          )
+        }}
+      </For>
+      <Show when={timeline().overflowCount > 0}>
+        <span
+          class="orca-overflow"
+          role="img"
+          aria-label={props.plugin.plural("workers.overflowHint", timeline().overflowCount)}
+          style={{
+            top: `${Math.max(0, (timeline().overflowY ?? 0) - 20)}px`,
+            left: `${overflowBadgeLeft(layout(), timeline().overflowCount)}px`,
+            width: `${overflowBadgeWidth(timeline().overflowCount)}px`,
+          }}
+        >
+          +{timeline().overflowCount}
+        </span>
+      </Show>
+      <Show when={nowY() !== undefined}>
+        <span class="orca-now orca-all-segment-now" aria-hidden="true" style={{ top: `${nowY()}px` }}>
+          <span class="orca-now-dot" style={{ left: `${layout().coordinatorX - 2.5}px` }} />
+          <span class="orca-now-label">{props.plugin.t("now")}</span>
+        </span>
+      </Show>
+    </div>
+  )
+}
+
 export function MissionPanelView(props: MissionPanelContentProps) {
   const plugin = () => props.plugin
   const UiIcon = (iconProps: Parameters<PanelUi["Icon"]>[0]) => props.plugin.ui.Icon(iconProps)
@@ -321,6 +663,8 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     setMissionRows(reconcile([...props.missions], { key: "id" }))
   })
 
+  const view = (): RunPanelView =>
+    props.view ?? (props.selectedMissionID === undefined ? "all" : "mission")
   const selectedSummary = createMemo(() => pickMissionSummary(missionRows, props.selectedMissionID))
   const detailMission = createMemo(() => {
     const detail = props.detail
@@ -354,6 +698,78 @@ export function MissionPanelView(props: MissionPanelContentProps) {
   })
   createEffect(() => {
     setWaitRows(reconcile(viewModel()?.timeline.waits ?? [], { key: "id" }))
+  })
+
+  /**
+   * The All view's one model. Collapsed segments read summaries; a detail only
+   * joins when the controller has already fetched it for an expanded mission.
+   */
+  const allModel = createMemo(() => {
+    const expanded = new Map<string, boolean>()
+    for (const missionID of props.expandedMissionIDs ?? []) expanded.set(missionID, true)
+    const details = new Map<string, MissionTimeline>()
+    for (const [missionID, entry] of Object.entries(props.details ?? {})) {
+      if (entry.detail !== undefined) details.set(missionID, entry.detail)
+    }
+    const summaries = missionRows.map((mission) => {
+      const fact = props.facts?.[mission.id]
+      if (!fact) return mission
+      const extras = {
+        ...(mission.workerCount === undefined && fact.workerCount !== undefined
+          ? { workerCount: fact.workerCount }
+          : {}),
+        ...(mission.reviewed === undefined && fact.reviewed !== undefined
+          ? { reviewed: fact.reviewed }
+          : {}),
+        ...(mission.total === undefined && fact.total !== undefined
+          ? { total: fact.total }
+          : {}),
+      }
+      return Object.keys(extras).length > 0 ? { ...mission, ...extras } : mission
+    })
+    return buildAllMissions(summaries, details, {
+      now: props.now,
+      expanded,
+    })
+  })
+  // Keyed store: an unrelated mission's update patches its own segment in
+  // place instead of replacing all twenty DOM subtrees.
+  const [allSegmentRows, setAllSegmentRows] = createStore<AllMissionSegment[]>([])
+  createEffect(() => {
+    // The single-mission view never pays for the All model.
+    if (view() !== "all") {
+      setAllSegmentRows([])
+      return
+    }
+    setAllSegmentRows(reconcile(allModel().segments, { key: "id" }))
+  })
+  const allCostText = createMemo(() => {
+    const cost = allModel().cost
+    if (cost.total === undefined) return plugin().t("cost.unknown")
+    const value = formatCostValue(cost.total) ?? plugin().t("cost.unknown")
+    const head = cost.listPrice
+      ? `${plugin().t("cost.approx", { value })} ${plugin().t("cost.listPrice")}`
+      : cost.estimated > 0
+        ? `${plugin().t("cost.approx", { value })} ${plugin().t("cost.estimatedLong")}`
+        : value
+    const unknown = cost.unknown > 0 ? plugin().t("cost.someUnknown") : ""
+    const base = unknown ? `${head} · ${unknown}` : head
+    return cost.partial ? `${base} · ${plugin().t("cost.partial")}` : base
+  })
+  const allSummaryText = createMemo(() => {
+    const counts = allModel().stateCounts
+    const parts = [copyPlural(plugin(), "all.missions", missionRows.length, "{{count}} mission", "{{count}} missions")]
+    if (counts.running > 0) parts.push(`${counts.running} ${plugin().t("state.running").toLowerCase()}`)
+    if (counts["needs-decision"] > 0) {
+      parts.push(`${counts["needs-decision"]} ${plugin().t("state.needsDecision").toLowerCase()}`)
+    }
+    if (counts.stalled > 0) parts.push(`${counts.stalled} ${plugin().t("state.stalled").toLowerCase()}`)
+    if (counts.done > 0) parts.push(`${counts.done} ${plugin().t("state.done").toLowerCase()}`)
+    if (counts.failed > 0) parts.push(`${counts.failed} ${plugin().t("state.failed").toLowerCase()}`)
+    parts.push(allCostText())
+    if (props.missionsTruncated) parts.push(plugin().t("hint.missions"))
+    if (props.partial) parts.push(plugin().t("hint.partial"))
+    return parts.join(" · ")
   })
 
   const hasModel = createMemo(() => viewModel() !== undefined)
@@ -522,6 +938,96 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     })
   })
 
+  // ── All missions: follow the newest end while the human is at the bottom ──
+  const [allFollowing, setAllFollowing] = createSignal(true)
+  const [allRestored, setAllRestored] = createSignal(false)
+  let allSession: string | undefined
+  // Programmatic scrolls (follow, jump, anchoring) must not be mistaken for a
+  // human scrolling away; a smooth jump keeps the follow effect from fighting it.
+  let programmaticUntil = 0
+  let anchoring = false
+  const programmatic = () => performance.now() < programmaticUntil
+  const suppressFollow = () => {
+    anchoring = true
+  }
+  const releaseFollowAfterAnchor = () => {
+    anchoring = false
+    const element = timelineRegionElement
+    if (!element) return
+    setAllFollowing(
+      isNearEnd(element.scrollTop, element.scrollHeight, element.clientHeight, SCROLL_END_SLOP_PX),
+    )
+  }
+  const onAllScroll = () => {
+    if (programmatic()) return
+    const element = timelineRegionElement
+    if (!element) return
+    setAllFollowing(
+      isNearEnd(element.scrollTop, element.scrollHeight, element.clientHeight, SCROLL_END_SLOP_PX),
+    )
+  }
+  const scrollAllToNow = (smooth: boolean) => {
+    const element = timelineRegionElement
+    if (!element) return
+    const top = followScrollTop(true, element.scrollHeight, element.clientHeight)
+    if (top === undefined) return
+    const reduce =
+      typeof matchMedia === "function" &&
+      matchMedia("(prefers-reduced-motion: reduce)").matches
+    programmaticUntil = performance.now() + (smooth && !reduce ? 900 : 150)
+    if (smooth && !reduce) element.scrollTo({ top, behavior: "smooth" })
+    else element.scrollTop = top
+  }
+  const jumpToNow = () => {
+    setAllFollowing(true)
+    setAllRestored(true)
+    scrollAllToNow(true)
+    timelineRegionElement?.focus({ preventScroll: true })
+  }
+  createEffect(() => {
+    if (props.sessionID !== allSession) {
+      allSession = props.sessionID
+      setAllRestored(false)
+      setAllFollowing(true)
+    }
+  })
+  createEffect(() => {
+    if (view() !== "all") {
+      setAllRestored(false)
+      setAllFollowing(true)
+      return
+    }
+    // Read the content height, the viewport height and the live tick so an
+    // appended mission, worker report or final follows only when at the end.
+    void allModel().height
+    void timelineClientHeight()
+    void measuredWidth()
+    void props.now
+    if (!allRestored()) {
+      setAllRestored(true)
+      setAllFollowing(true)
+      queueMicrotask(() => scrollAllToNow(false))
+      return
+    }
+    // A toggle owns the scroll position until its head is re-anchored.
+    if (anchoring) return
+    // Do not cancel an in-flight smooth jump with an immediate correction.
+    if (programmatic()) return
+    const element = timelineRegionElement
+    if (allFollowing()) {
+      queueMicrotask(() => scrollAllToNow(false))
+      return
+    }
+    // Content can shrink (a mission finishes and collapses) or the viewport can
+    // grow; if that puts the end back in view, following resumes and Jump goes.
+    if (
+      element !== undefined &&
+      isNearEnd(element.scrollTop, element.scrollHeight, element.clientHeight, SCROLL_END_SLOP_PX)
+    ) {
+      setAllFollowing(true)
+    }
+  })
+
   const [goalExpanded, setGoalExpanded] = createSignal(false)
   const [workersOpen, setWorkersOpen] = createSignal(false)
   let goalMission: string | undefined
@@ -679,6 +1185,28 @@ export function MissionPanelView(props: MissionPanelContentProps) {
               <span class="orca-section-rule" />
             </div>
             <ul class="orca-mission-list">
+              <li>
+                <button
+                  type="button"
+                  class="orca-mission orca-mission-all"
+                  data-selected={view() === "all" ? "true" : undefined}
+                  aria-current={view() === "all" ? "true" : undefined}
+                  onClick={() => props.onSelectAll?.()}
+                >
+                  <span class="orca-mission-state" data-tone="muted">
+                    <span class="orca-glyph" aria-hidden="true">
+                      ≡
+                    </span>
+                    <span>{copy(plugin(), "all.short", "All")}</span>
+                  </span>
+                  <span class="orca-mission-goal">
+                    {copy(plugin(), "all.title", "All missions")}
+                  </span>
+                  <span class="orca-mission-cost" title={allSummaryText()}>
+                    {missionRows.length}
+                  </span>
+                </button>
+              </li>
               <For each={missionRows}>
                 {(mission) => {
                   const status = () => missionStatus(mission.state)
@@ -714,7 +1242,361 @@ export function MissionPanelView(props: MissionPanelContentProps) {
         </section>
       </Show>
 
-      <Show when={selectedSummary()}>
+      <Show when={view() === "all" && missionRows.length > 0}>
+        <section
+          class="orca-all"
+          role="region"
+          aria-label={copy(plugin(), "all.aria", "All missions in this session")}
+        >
+          <div class="orca-all-summary" title={allSummaryText()}>
+            <span class="orca-all-summary-title">
+              {copy(plugin(), "all.title", "All missions")}
+            </span>
+            <span class="orca-all-summary-text">{allSummaryText()}</span>
+          </div>
+          <div
+            class="orca-timeline-region orca-all-region"
+            ref={observeTimeline}
+            tabIndex={0}
+            role="group"
+            aria-label={copy(plugin(), "all.timeline", "All mission timelines")}
+            data-region="timeline"
+            onScroll={onAllScroll}
+          >
+            <div class="orca-all-lane-legend" aria-hidden="true">
+              <span class="orca-all-legend-main">
+                {plugin().t("lane.main")}
+              </span>
+              <span class="orca-all-legend-lanes">
+                {Array.from({ length: allModel().laneCount }, (_, index) => (
+                  <span class="orca-all-legend-lane" data-lane={index}>
+                    {index + 1}
+                  </span>
+                ))}
+              </span>
+              <Show when={allModel().overflowCount > 0}>
+                <span class="orca-all-legend-overflow">
+                  +{allModel().overflowCount}
+                </span>
+              </Show>
+            </div>
+            <div class="orca-all-rail-wrap">
+              <span
+                class="orca-rail orca-all-main-rail"
+                data-lane="main"
+                aria-hidden="true"
+                style={{
+                  left: `${allMissionLayout(measuredWidth() || 260, 0).mainX - 1}px`,
+                  width: `${allMissionLayout(measuredWidth() || 260, 0).railWidths.main}px`,
+                }}
+              />
+              <ol
+                class="orca-all-timeline"
+                aria-label={copy(plugin(), "all.list", "All missions, oldest first")}
+              >
+              <For each={allSegmentRows}>
+                {(segment) => {
+                  const layout = () =>
+                    allMissionLayout(
+                      measuredWidth() || 260,
+                      segment.lane,
+                      segment.timeline?.columns ?? 0,
+                      Math.max(0, allModel().laneCount - 1),
+                    )
+                  const canToggle = () => !isActiveState(segment.summary.state)
+                  const expanded = () =>
+                    segment.expanded && segment.timeline !== undefined
+                  const entry = () => props.details?.[segment.summary.id]
+                  const detailID = () => `orca-all-detail-${segment.summary.id}`
+                  const status = () => missionStatus(segment.summary.state)
+                  const outcome = () =>
+                    missionOutcome(segment.summary, segment.detail)
+                  const workerText = () => {
+                    if (segment.workerCount !== undefined) {
+                      return copyPlural(
+                        plugin(),
+                        "workers",
+                        segment.workerCount,
+                        "{{count}} worker",
+                        "{{count}} workers",
+                      )
+                    }
+                    return copy(plugin(), "all.workersUnknown", "workers unknown")
+                  }
+                  const duration = () => formatDuration(segment.durationMs)
+                  const cost = () =>
+                    formatMissionTotalCost(segment.summary.total, (key, params) =>
+                      plugin().t(key, params),
+                    )
+                  const meta = () =>
+                    [
+                      plugin().t(status().key),
+                      ...(outcome() !== undefined
+                        ? [verdictLabel(outcome(), plugin())]
+                        : []),
+                      workerText(),
+                      ...(duration() !== undefined ? [duration()!] : []),
+                      cost(),
+                    ].join(" · ")
+                  const hintParts = () => {
+                    const parts: string[] = []
+                    const detail = segment.detail
+                    if (detail?.decisionsTruncated) parts.push(plugin().t("hint.decisions"))
+                    if (detail?.runs.some((run) => run.ordersTruncated)) {
+                      parts.push(plugin().t("hint.orders"))
+                    }
+                    if (detail?.runsTruncated) parts.push(plugin().t("hint.runs"))
+                    if (props.missionsTruncated) parts.push(plugin().t("hint.missions"))
+                    if (detail?.partial || props.partial || entry()?.partial) {
+                      parts.push(plugin().t("hint.partial"))
+                    }
+                    const events = segment.timeline?.eventsTruncated ?? 0
+                    if (events > 0) parts.push(plugin().plural("hint.events", events))
+                    return parts
+                  }
+                  const toggle = () => {
+                    if (!canToggle()) return
+                    const region = timelineRegionElement
+                    const row = region?.querySelector<HTMLElement>(
+                      `[data-mission-id="${segment.summary.id}"] .orca-all-head`,
+                    )
+                    const before = row?.getBoundingClientRect().top
+                    suppressFollow()
+                    props.onToggleMission?.(segment.summary.id)
+                    if (region && before !== undefined) {
+                      queueMicrotask(() => {
+                        const next = region.querySelector<HTMLElement>(
+                          `[data-mission-id="${segment.summary.id}"] .orca-all-head`,
+                        )
+                        if (next) {
+                          const delta = next.getBoundingClientRect().top - before
+                          if (Math.abs(delta) > 0.5) region.scrollTop += delta
+                        }
+                        releaseFollowAfterAnchor()
+                      })
+                    }
+                  }
+                  const headContent = () => (
+                    <>
+                      <span class="orca-all-marker" data-tone={status().tone} aria-hidden="true">
+                        {status().glyph}
+                      </span>
+                      <span class="orca-all-goal">{segment.summary.goal}</span>
+                      <span class="orca-all-meta">{meta()}</span>
+                      <Show when={segment.lane > 0 || segment.overflow}>
+                        <span class="orca-all-lane-chip" aria-hidden="true">
+                          {segment.overflow
+                            ? `+${allModel().overflowCount}`
+                            : `${copy(plugin(), "all.lane", "lane")} ${segment.lane + 1}`}
+                        </span>
+                      </Show>
+                      <Show when={canToggle()}>
+                        <span class="orca-all-chevron" aria-hidden="true">
+                          {segment.expanded ? "⌃" : "⌄"}
+                        </span>
+                      </Show>
+                    </>
+                  )
+                  return (
+                    <li
+                      class="orca-all-segment"
+                      data-expanded={segment.expanded ? "true" : undefined}
+                      data-overflow={segment.overflow ? "true" : undefined}
+                      data-lane={segment.lane}
+                      data-state={segment.summary.state}
+                      data-mission-id={segment.summary.id}
+                    >
+                      <span
+                        class="orca-rail orca-all-coordinator-rail"
+                        data-lane="coordinator"
+                        aria-hidden="true"
+                        style={{
+                          left: `${
+                            layout().coordinatorX - layout().railWidths.coordinator / 2
+                          }px`,
+                          width: `${layout().railWidths.coordinator}px`,
+                        }}
+                      />
+                      <span
+                        class="orca-link"
+                        data-kind="delegated"
+                        data-dir="right"
+                        aria-hidden="true"
+                        style={{
+                          top: "8px",
+                          left: `${layout().mainX + layout().nodeSize / 2}px`,
+                          width: `${Math.max(
+                            0,
+                            layout().coordinatorX -
+                              layout().nodeSize / 2 -
+                              (layout().mainX + layout().nodeSize / 2),
+                          )}px`,
+                        }}
+                      />
+                      <Show when={!segment.expanded}>
+                        <For each={segment.events}>
+                          {(event) => (
+                            <Show when={event.wakeup}>
+                              <span
+                                class="orca-wakeup orca-all-wakeup"
+                                aria-hidden="true"
+                                data-kind={event.kind}
+                                style={{
+                                  left: `${layout().mainX + layout().nodeSize / 2 + 6}px`,
+                                  width: `${Math.max(
+                                    0,
+                                    layout().coordinatorX -
+                                      layout().nodeSize / 2 -
+                                      (layout().mainX + layout().nodeSize / 2 + 6),
+                                  )}px`,
+                                }}
+                              />
+                              <span
+                                class="orca-wakeup-arrow orca-all-wakeup-arrow"
+                                aria-hidden="true"
+                                data-kind={event.kind}
+                                style={{
+                                  left: `${layout().mainX + layout().nodeSize / 2 + 1}px`,
+                                  "border-right-width": "6px",
+                                }}
+                              />
+                              <span
+                                class="orca-main-node orca-all-main-node"
+                                aria-hidden="true"
+                                data-kind={event.kind}
+                                style={{
+                                  left: `${layout().mainX - layout().wakeNodeSize / 2}px`,
+                                  width: `${layout().wakeNodeSize}px`,
+                                  height: `${layout().wakeNodeSize}px`,
+                                }}
+                              />
+                            </Show>
+                          )}
+                        </For>
+                      </Show>
+                      <Show
+                        when={canToggle()}
+                        fallback={
+                          <div
+                            class="orca-all-head orca-all-head-static"
+                            role="heading"
+                            aria-level={3}
+                            aria-controls={detailID()}
+                            title={segment.summary.goal}
+                            style={{ "margin-left": `${layout().labelLeft}px` }}
+                          >
+                            {headContent()}
+                          </div>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="orca-all-head"
+                          aria-expanded={segment.expanded}
+                          aria-controls={detailID()}
+                          aria-label={`${segment.summary.goal} · ${meta()}`}
+                          title={`${segment.summary.goal}
+${copy(
+                            plugin(),
+                            segment.expanded ? "all.collapse" : "all.expand",
+                            segment.expanded ? "Collapse mission" : "Expand mission",
+                          )}`}
+                          style={{ "margin-left": `${layout().labelLeft}px` }}
+                          onClick={toggle}
+                        >
+                          {headContent()}
+                        </button>
+                      </Show>
+                      <Show when={segment.expanded}>
+                        <div
+                          class="orca-all-detail"
+                          id={detailID()}
+                          aria-busy={entry()?.loading ? "true" : undefined}
+                        >
+                          <Show
+                            when={entry()?.detail}
+                            fallback={
+                              <div
+                                class="orca-all-placeholder"
+                                style={{ "min-height": `${EXPANDED_MIN_PX}px` }}
+                                data-error={entry()?.error ? "true" : undefined}
+                              >
+                                <Show
+                                  when={entry()?.error}
+                                  fallback={
+                                    <span>{plugin().t("status.loading")}</span>
+                                  }
+                                >
+                                  <span>{entry()!.error}</span>
+                                </Show>
+                              </div>
+                            }
+                          >
+                            {(detail) => (
+                              <>
+                                <AllMissionRails
+                                  segment={{
+                                    ...segment,
+                                    detail: detail(),
+                                    timeline: segment.timeline,
+                                  }}
+                                  width={measuredWidth() || 260}
+                                  maxLane={Math.max(0, allModel().laneCount - 1)}
+                                  plugin={plugin()}
+                                  now={props.now}
+                                  onOpenSession={props.onOpenSession}
+                                />
+                                <Show when={entry()?.error}>
+                                  <p
+                                    class="orca-all-stale"
+                                    data-tone="attention"
+                                    title={entry()!.error}
+                                  >
+                                    {copy(
+                                      plugin(),
+                                      "all.stale",
+                                      "Showing the last loaded detail",
+                                    )}
+                                    {": "}
+                                    {entry()!.error}
+                                  </p>
+                                </Show>
+                                <Show when={hintParts().length > 0}>
+                                  <p class="orca-hint orca-hints" title={hintParts().join(" · ")}>
+                                    {hintParts().join(" · ")}
+                                  </p>
+                                </Show>
+                              </>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
+                    </li>
+                  )
+                }}
+              </For>
+              <li class="orca-all-now-row" aria-hidden="true">
+                <span class="orca-now orca-all-now">
+                  <span class="orca-now-label">{plugin().t("now")}</span>
+                </span>
+              </li>
+              </ol>
+            </div>
+          </div>
+          <Show when={!allFollowing()}>
+            <button
+              type="button"
+              class="orca-jump"
+              onClick={jumpToNow}
+              title={copy(plugin(), "all.jump", "Jump to now")}
+            >
+              {copy(plugin(), "all.jump", "Jump to now")}
+            </button>
+          </Show>
+        </section>
+      </Show>
+
+      <Show when={view() === "mission" ? selectedSummary() : undefined}>
         {(summary) => {
           const current = () => viewModel()
           const detail = () => detailMission()
@@ -1302,9 +2184,13 @@ export function RunPanel(props: { session: MountedSession }) {
     partial: false,
     error: "",
     loading: true,
+    view: "all",
     detailLoading: false,
     detailPartial: false,
     detailError: "",
+    details: {},
+    expandedMissionIDs: [],
+    facts: {},
   })
   const [documentVisible, setDocumentVisible] = createSignal(
     typeof document === "undefined" || document.visibilityState !== "hidden",
@@ -1320,6 +2206,7 @@ export function RunPanel(props: { session: MountedSession }) {
   const controller = createRunController({
     getSession: currentSession,
     onChange: setState,
+    initialView: "all",
   })
 
   onMount(() => {
@@ -1336,10 +2223,13 @@ export function RunPanel(props: { session: MountedSession }) {
   createEffect(() => controller.setVisible(panelVisible() && documentVisible()))
   createEffect(() => controller.sync())
 
-  // The live now marker only ticks while the shown mission is actually running.
+  // The live now marker only ticks while a shown mission is actually running.
   createEffect(() => {
     const detail = state().detail
-    if (detail?.state !== "running") return
+    const running =
+      detail?.state === "running" ||
+      Object.values(state().details).some((entry) => entry.detail?.state === "running")
+    if (!running) return
     setNow(Date.now())
     const tick = setInterval(() => setNow(Date.now()), 15_000)
     onCleanup(() => clearInterval(tick))
@@ -1348,14 +2238,16 @@ export function RunPanel(props: { session: MountedSession }) {
 
   const openSession = (sessionID: string) => {
     if (!sessionID) return
-    const detail = state().detail
     // Only ids present in the current, already-cleared target may open a tab.
-    const known =
-      detail !== undefined &&
-      (detail.coordinatorSessionID === sessionID ||
-        detail.runs.some((run) =>
-          run.orders.some((order) => order.childSessionID === sessionID),
-        ))
+    const known = [state().detail, ...Object.values(state().details).map((entry) => entry.detail)]
+      .filter((detail): detail is MissionTimeline => detail !== undefined)
+      .some(
+        (detail) =>
+          detail.coordinatorSessionID === sessionID ||
+          detail.runs.some((run) =>
+            run.orders.some((order) => order.childSessionID === sessionID),
+          ),
+      )
     if (!known) return
     plugin.tabs.open({ server: props.session.server.id, id: sessionID }, { focus: true })
   }
@@ -1368,13 +2260,19 @@ export function RunPanel(props: { session: MountedSession }) {
       loading={state().loading}
       error={state().error}
       now={now()}
+      view={state().view}
       selectedMissionID={state().selectedMissionID}
       sessionID={props.session.id}
       detail={state().detail}
       detailLoading={state().detailLoading}
       detailPartial={state().detailPartial}
       detailError={state().detailError}
+      details={state().details}
+      expandedMissionIDs={state().expandedMissionIDs}
+      facts={state().facts}
       onSelectMission={(id) => controller.select(id)}
+      onSelectAll={() => controller.selectAll()}
+      onToggleMission={(id) => controller.toggleMission(id)}
       onRetry={() => void controller.refresh()}
       onOpenSession={openSession}
     />

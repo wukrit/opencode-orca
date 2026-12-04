@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type {
+  MissionSummary,
   MissionTimeline,
   TimelineOrder,
   TimelineRun,
@@ -31,6 +32,22 @@ import {
   workerBarLeft,
   workerOutcome,
 } from "../src/gui/timeline-model.ts"
+import {
+  ALL_GUTTER_MAX_FRACTION,
+  COLLAPSED_SEGMENT_PX,
+  EXPANDED_MIN_PX,
+  MAX_MISSION_LANES,
+  allMissionLayout,
+  assignMissionLanes,
+  buildAllMissions,
+  defaultMissionExpanded,
+  missionOutcome,
+  followScrollTop,
+  isNearEnd,
+  nextMissionExpansion,
+  orderMissionSummaries,
+  resolveMissionExpanded,
+} from "../src/gui/all-model.ts"
 
 function order(id: string, stage: TimelineOrder["stage"], extra: Partial<TimelineOrder> = {}): TimelineOrder {
   return {
@@ -796,5 +813,182 @@ describe("render keys", () => {
       expect(wait.id).toStartWith("wait:")
     }
     expect(new Set(model.waits.map((wait) => wait.id)).size).toBe(model.waits.length)
+  })
+})
+
+describe("All missions view model", () => {
+  const at = 1_700_000_000_000
+  function summary(
+    id: string,
+    createdAt: number,
+    state: MissionSummary["state"] = "done",
+    extra: Partial<MissionSummary> = {},
+  ): MissionSummary {
+    return {
+      id,
+      goal: `mission ${id}`,
+      state,
+      createdAt,
+      updatedAt: createdAt + 60_000,
+      revision: `rev-${id}`,
+      ...extra,
+    }
+  }
+
+  test("orders segments strictly by createdAt, tie by id", () => {
+    const rows = [
+      summary("newest-done", at + 200_000),
+      summary("running-old", at + 100_000, "running"),
+      summary("oldest-done", at + 50_000),
+      summary("stalled", at + 150_000, "stalled"),
+      summary("b-tie", at + 120_000),
+      summary("a-tie", at + 120_000),
+    ]
+    expect(orderMissionSummaries(rows).map((mission) => mission.id)).toEqual([
+      "oldest-done",
+      "running-old",
+      "a-tie",
+      "b-tie",
+      "stalled",
+      "newest-done",
+    ])
+  })
+
+  test("overlapping missions take separate lanes; the cap and +N stay stable", () => {
+    const rows = Array.from({ length: 5 }, (_, index) =>
+      summary(`overlap-${index}`, at, "running", {
+        updatedAt: at + 100_000,
+      }),
+    )
+    const assigned = assignMissionLanes(rows, at + 120_000)
+    expect(assigned.lanes).toEqual([0, 1, 2, 2, 2])
+    expect(assigned.overflow).toEqual([false, false, false, true, true])
+    expect(assigned.overflowCount).toBe(2)
+    expect(assigned.laneCount).toBe(3)
+    expect(MAX_MISSION_LANES).toBe(3)
+  })
+
+  test("a lane is reused only after the previous segment ended", () => {
+    const rows = [
+      summary("a", at),
+      summary("b", at + 90_000),
+      summary("c", at + 30_000),
+    ]
+    const assigned = assignMissionLanes(rows, at + 200_000)
+    expect(assigned.lanes).toEqual([0, 0, 1])
+    expect(assigned.overflowCount).toBe(0)
+  })
+
+  test("finished missions collapse; active ones stay expanded; choices persist", () => {
+    expect(defaultMissionExpanded("done")).toBe(false)
+    expect(defaultMissionExpanded("failed")).toBe(false)
+    expect(defaultMissionExpanded("running")).toBe(true)
+    expect(defaultMissionExpanded("needs-decision")).toBe(true)
+    expect(defaultMissionExpanded("stalled")).toBe(true)
+    expect(resolveMissionExpanded("done", true)).toBe(true)
+    expect(resolveMissionExpanded("done", undefined)).toBe(false)
+    expect(resolveMissionExpanded("running", false)).toBe(true)
+    expect(nextMissionExpansion("done", undefined)).toBe(true)
+    expect(nextMissionExpansion("done", true)).toBe(false)
+    expect(nextMissionExpansion("running", undefined)).toBeUndefined()
+  })
+
+  test("follow only moves the viewport when the human is at the end", () => {
+    expect(isNearEnd(900, 1_000, 100, 24)).toBe(true)
+    expect(isNearEnd(850, 1_000, 100, 24)).toBe(false)
+    expect(followScrollTop(true, 1_000, 100)).toBe(900)
+    expect(followScrollTop(false, 1_000, 100)).toBeUndefined()
+  })
+
+  test("a collapsed finished segment uses the summary and never builds rails", () => {
+    const model = buildAllMissions(
+      [summary("done", at, "done", { final: { outcome: "verified", at: at + 60_000 } })],
+      new Map(),
+      { now: at + 120_000 },
+    )
+    const segment = model.segments[0]!
+    expect(segment.expanded).toBe(false)
+    expect(segment.timeline).toBeUndefined()
+    expect(segment.events.map((event) => event.kind)).toEqual(["final"])
+    expect(model.height).toBeGreaterThan(0)
+    expect(model.nowY).toBe(model.height)
+    expect(model.stateCounts.done).toBe(1)
+  })
+
+  test("an expanded active segment keeps its start order and builds rails", () => {
+    const active = mission({
+      id: "running",
+      state: "running",
+      createdAt: at,
+      updatedAt: at + 60_000,
+      runs: [run("run_1", at + 1_000, [order("a", "running", { startedAt: at + 1_000 })])],
+    })
+    const model = buildAllMissions(
+      [
+        summary("done", at + 10_000, "done"),
+        summary("running", at, "running"),
+      ],
+      new Map([["running", active]]),
+      { now: at + 120_000 },
+    )
+    expect(model.segments.map((segment) => segment.summary.id)).toEqual(["running", "done"])
+    const expanded = model.segments[0]!
+    expect(expanded.expanded).toBe(true)
+    expect(expanded.timeline).toBeDefined()
+    expect(expanded.timeline!.bars).toHaveLength(1)
+    expect(expanded.height).toBeGreaterThan(COLLAPSED_SEGMENT_PX)
+  })
+
+  test("outcome precedence is failed, verified, reviewed, unverified", () => {
+    const base = summary("precedence", at, "done", {
+      final: { outcome: "verified", at: at + 60_000 },
+    })
+    expect(missionOutcome(base, undefined)).toBe("verified")
+    expect(missionOutcome({ ...base, reviewed: true }, undefined)).toBe("verified")
+    expect(
+      missionOutcome(
+        { ...base, final: { outcome: "failed", at: at + 60_000 }, reviewed: true },
+        undefined,
+      ),
+    ).toBe("failed")
+    expect(
+      missionOutcome(
+        { ...base, final: { outcome: "unverified", at: at + 60_000 }, reviewed: true },
+        undefined,
+      ),
+    ).toBe("reviewed")
+    expect(
+      missionOutcome(
+        { ...base, final: { outcome: "unverified", at: at + 60_000 } },
+        undefined,
+      ),
+    ).toBe("unverified")
+    expect(missionOutcome({ ...base, final: undefined }, undefined)).toBeUndefined()
+  })
+
+  test("an expanded segment reserves rail height before its detail arrives", () => {
+    const model = buildAllMissions(
+      [summary("running", at, "running")],
+      new Map(),
+      { now: at + 120_000, expanded: new Map([["running", true]]) },
+    )
+    const segment = model.segments[0]!
+    expect(segment.expanded).toBe(true)
+    expect(segment.timeline).toBeUndefined()
+    expect(segment.height).toBeGreaterThanOrEqual(EXPANDED_MIN_PX)
+    expect(model.height).toBeGreaterThanOrEqual(EXPANDED_MIN_PX)
+  })
+
+  test("the lane layout keeps the label gutter inside its documented share", () => {
+    for (const width of [260, 320, 640]) {
+      for (const lane of [0, 1, 2]) {
+        const layout = allMissionLayout(width, lane, 4)
+        expect(layout.labelLeft).toBeGreaterThan(0)
+        expect(layout.labelLeft / layout.width).toBeLessThanOrEqual(
+          ALL_GUTTER_MAX_FRACTION + 0.001,
+        )
+        expect(layout.coordinatorX).toBeGreaterThan(layout.mainX)
+      }
+    }
   })
 })

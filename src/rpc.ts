@@ -484,6 +484,15 @@ export const missionSummarySchema = {
     isolation: { type: "string", enum: ["shared", "worktree"] },
     final: timelineFinalSchema,
     openDecisions: { type: "number" },
+    workerCount: {
+      type: "number",
+      description:
+        "Worker orders recorded across the mission, from a bounded detail cache. Omitted when no detail read has completed or an order list was truncated.",
+    },
+    reviewed: {
+      type: "boolean",
+      description: "A detail read saw a reviewed run verdict. Omitted when unknown.",
+    },
     total: timelineTotalSchema,
   },
   required: ["id", "goal", "state", "createdAt", "updatedAt", "revision"],

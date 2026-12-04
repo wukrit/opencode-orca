@@ -4,6 +4,7 @@ import type {
   MissionListOutput,
   MissionSummary,
   MissionTimeline,
+  TimelineTotal,
 } from "./contract.ts"
 
 /**
@@ -17,6 +18,8 @@ export const REFRESH_THROTTLE_MS = 750
 export const REFRESH_LEADING_MS = 25
 /** Bound on cached mission details; selection moves are served from this cache. */
 export const DETAIL_CACHE_SIZE = 20
+/** Bound on concurrent detail reads when several All-view missions are expanded. */
+export const MAX_DETAIL_REQUESTS = 2
 
 type OrcaId = (typeof Orca)["id"]
 type OrcaMethods = (typeof Orca)["methods"]
@@ -67,18 +70,43 @@ export interface RunSession {
   client: RunClient
 }
 
+/** "all" is the default panel view; "mission" is the unchanged single-mission view. */
+export type RunPanelView = "all" | "mission"
+
+/** Summary facts already known from a cached detail, with no extra read. */
+export interface MissionFactView {
+  workerCount?: number
+  reviewed?: boolean
+  total?: TimelineTotal
+}
+
+/** One expanded mission's detail, used by the All view. */
+export interface MissionDetailView {
+  detail?: MissionTimeline
+  loading: boolean
+  partial: boolean
+  error: string
+}
+
 export interface RunPanelState {
   missions: MissionSummary[]
   missionsTruncated: boolean
   partial: boolean
   error: string
   loading: boolean
+  view: RunPanelView
   selectedMissionID?: string
-  /** The selected mission's full timeline, when loaded. */
+  /** The selected mission's full timeline, when loaded (mission view). */
   detail?: MissionTimeline
   detailLoading: boolean
   detailPartial: boolean
   detailError: string
+  /** Details for the missions the All view draws expanded. */
+  details: Record<string, MissionDetailView>
+  /** Active missions plus the finished missions the human expanded. */
+  expandedMissionIDs: string[]
+  /** Cached facts, including missions that are currently collapsed. */
+  facts: Record<string, MissionFactView>
 }
 
 /** A timer handle from the host or from a test's deterministic clock. */
@@ -95,6 +123,10 @@ export interface RunControllerOptions {
   throttleMs?: number
   leadingMs?: number
   cacheSize?: number
+  /** Which view a fresh controller opens in. The panel passes "all". */
+  initialView?: RunPanelView
+  /** Bound on concurrent detail reads for expanded All-view missions. */
+  maxDetailRequests?: number
   /** Wall clock for throttling; tests pass their fake timer's clock. */
   now?(): number
   setTimer?(run: () => void, ms: number): TimerHandle
@@ -119,8 +151,12 @@ export interface RunController {
    * and spend it when shown.
    */
   scheduleRefresh(kind?: RefreshKind): void
-  /** Choose the mission whose detail is fetched and cached. */
+  /** Choose the mission whose detail is fetched and cached (switches to mission view). */
   select(missionID: string | undefined): void
+  /** Return to the default All-missions view. */
+  selectAll(): void
+  /** Remember an explicit expand/collapse choice for a finished mission. */
+  toggleMission(missionID: string): void
   /** Tell the controller whether the panel is on screen. */
   setVisible(visible: boolean): void
   isVisible(): boolean
@@ -147,16 +183,24 @@ interface DetailFlight {
   promise: Promise<void>
 }
 
-function emptyState(): RunPanelState {
+function emptyDetailView(): MissionDetailView {
+  return { loading: false, partial: false, error: "" }
+}
+
+function emptyState(view: RunPanelView): RunPanelState {
   return {
     missions: [],
     missionsTruncated: false,
     partial: false,
     error: "",
     loading: false,
+    view,
     detailLoading: false,
     detailPartial: false,
     detailError: "",
+    details: {},
+    expandedMissionIDs: [],
+    facts: {},
   }
 }
 
@@ -170,6 +214,18 @@ function isActive(summary: Pick<MissionSummary, "state">): boolean {
 
 function defaultSelection(missions: readonly MissionSummary[]): string | undefined {
   return (missions.find(isActive) ?? missions[0])?.id
+}
+
+/**
+ * A click on an active mission's head is a no-op: it is always expanded. A
+ * finished mission flips its remembered choice; undefined means "no change".
+ */
+function nextExpansionChoice(
+  summary: MissionSummary,
+  choices: ReadonlyMap<string, boolean>,
+): boolean | undefined {
+  if (isActive(summary)) return undefined
+  return !(choices.get(summary.id) === true)
 }
 
 /**
@@ -190,8 +246,9 @@ export function createRunController(options: RunControllerOptions): RunControlle
   const setTimer = options.setTimer ?? ((run, ms) => setTimeout(run, ms))
   const clearTimer =
     options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>))
+  const maxDetailRequests = Math.max(1, options.maxDetailRequests ?? MAX_DETAIL_REQUESTS)
 
-  let state: RunPanelState = emptyState()
+  let state: RunPanelState = emptyState(options.initialView ?? "mission")
   // Every target change bumps the generation; every fetch takes a sequence. A
   // response only publishes while both still match, so a restarted daemon
   // cannot leak stale data.
@@ -226,6 +283,34 @@ export function createRunController(options: RunControllerOptions): RunControlle
   // so `changed` can still be attributed to the selected mission.
   const coordinatorByMission = new Map<string, string>()
 
+  // ── All-missions detail pipeline ──────────────────────────────────
+  // The human's explicit choices for finished missions. Active missions are
+  // always expanded and never need an entry. Kept for the panel's lifetime.
+  const expansionChoices = new Map<string, boolean>()
+  // Detail reads for expanded All-view missions, bounded by maxDetailRequests.
+  const allFlights = new Map<string, DetailFlight>()
+  let allSeq = 0
+  let allQueue: string[] = []
+  let allQueued = new Set<string>()
+  let allForce = new Set<string>()
+  // A forced refresh that arrives while this mission's detail is in flight is
+  // remembered and run once the flight settles (the single view's trailing read).
+  let allTrailing = new Set<string>()
+  // A failed detail read backs off instead of being retried by every list
+  // refresh. A new revision, an explicit expand or a change event clears it.
+  const allFailures = new Map<
+    string,
+    { revision: string | undefined; attempts: number; nextAt: number }
+  >()
+  // A finished mission that was expanded only because it was active gets one
+  // read of its final detail so the collapsed summary can use its facts.
+  let transitionReads = new Set<string>()
+  // Expansion choices survive a daemon restart on the same session id.
+  let expansionSessionID: string | undefined
+  // An explicit refresh (or an event refresh with detail) refetches everything
+  // expanded once, instead of reusing revision-matched cache entries.
+  let forceAllNext = false
+
   function publish(next: Partial<RunPanelState>) {
     state = { ...state, ...next }
     options.onChange?.(state)
@@ -253,6 +338,7 @@ export function createRunController(options: RunControllerOptions): RunControlle
   /** Drop one mission's detail (any state) so the next selection refetches it. */
   function invalidateMissionCache(missionID: string) {
     cache.delete(missionID)
+    allFailures.delete(missionID)
   }
 
   /**
@@ -286,15 +372,340 @@ export function createRunController(options: RunControllerOptions): RunControlle
     return entry
   }
 
+  /** Facts a cached detail already holds, without touching the LRU order. */
+  function factsForSummary(summary: MissionSummary): MissionFactView | undefined {
+    const entry = cache.get(summary.id)
+    if (!entry || entry.revision !== summary.revision) return undefined
+    const detail = entry.detail
+    const complete =
+      !detail.runsTruncated && !detail.runs.some((run) => run.ordersTruncated === true)
+    const workerCount = complete
+      ? detail.runs.reduce((count, run) => count + run.orders.length, 0)
+      : undefined
+    const reviewed = detail.runs.some((run) => run.verdict === "reviewed")
+    if (workerCount === undefined && !reviewed && detail.total === undefined) return undefined
+    return {
+      ...(workerCount !== undefined ? { workerCount } : {}),
+      ...(reviewed ? { reviewed: true } : {}),
+      ...(detail.total !== undefined ? { total: detail.total } : {}),
+    }
+  }
+
+  function publishCachedFacts(): void {
+    const facts: Record<string, MissionFactView> = {}
+    for (const summary of state.missions) {
+      const fact = factsForSummary(summary)
+      if (fact !== undefined) facts[summary.id] = fact
+    }
+    publish({ facts })
+  }
+
+  /** Active missions plus the human's explicit finished-mission choices. */
+  function expandedIDsFor(missions: readonly MissionSummary[]): string[] {
+    return missions
+      .filter(
+        (mission) => isActive(mission) || expansionChoices.get(mission.id) === true,
+      )
+      .map((mission) => mission.id)
+  }
+
+  function isExpanded(missionID: string): boolean {
+    return state.expandedMissionIDs.includes(missionID)
+  }
+
+  function allBusy(): boolean {
+    return allFlights.size > 0 || allQueue.length > 0
+  }
+
+  /** Drop every in-flight and queued All-view detail (they cannot publish). */
+  function abortAllDetails(): void {
+    allSeq++
+    allFlights.clear()
+    allQueue = []
+    allQueued = new Set()
+    allForce = new Set()
+    allTrailing = new Set()
+    allFailures.clear()
+    forceAllNext = false
+  }
+
+  function enqueueAllDetail(missionID: string): void {
+    if (allFlights.has(missionID) || allQueued.has(missionID)) return
+    allQueued.add(missionID)
+    allQueue.push(missionID)
+  }
+
+  function startAllDetailFlight(missionID: string): void {
+    if (disposed || state.view !== "all" || !visible) return
+    const summary = summaryFor(missionID)
+    if (!summary) return
+    const session = options.getSession()
+    const requestGeneration = generation
+    const seq = ++allSeq
+    const requestedRevision = summary.revision
+    if (isExpanded(missionID)) {
+      publish({
+        details: {
+          ...state.details,
+          [missionID]: {
+            ...(state.details[missionID] ?? emptyDetailView()),
+            loading: true,
+            error: "",
+          },
+        },
+      })
+    }
+
+    const promise: Promise<void> = (async () => {
+      try {
+        const next = await session.client
+          .rpc(ORCA_GUI_DEFINITION)
+          .missionDetail({ mainSessionID: session.id, missionID })
+        if (
+          disposed ||
+          requestGeneration !== generation ||
+          seq !== allSeq ||
+          state.view !== "all"
+        ) {
+          return
+        }
+        const detail = next?.mission
+        const partial =
+          next?.partial === true || detail?.partial === true || detail?.runsTruncated === true
+        if (!detail) {
+          cache.delete(missionID)
+          if (!isExpanded(missionID)) return
+          publish({
+            details: {
+              ...state.details,
+              [missionID]: {
+                loading: false,
+                partial,
+                error: "",
+              },
+            },
+          })
+          return
+        }
+        coordinatorByMission.set(missionID, detail.coordinatorSessionID)
+        allFailures.delete(missionID)
+        const entry: CacheEntry = {
+          revision: detail.revision ?? requestedRevision,
+          detail,
+          partial,
+        }
+        if (partial) cache.delete(missionID)
+        else cacheSet(missionID, entry)
+        publishCachedFacts()
+        // A collapse while this read was in flight may have removed the
+        // segment; keep the cache but do not publish an unrendered detail.
+        if (!isExpanded(missionID)) return
+        publish({
+          details: {
+            ...state.details,
+            [missionID]: {
+              detail,
+              loading: false,
+              partial,
+              error: "",
+            },
+          },
+        })
+      } catch (cause) {
+        if (
+          disposed ||
+          requestGeneration !== generation ||
+          seq !== allSeq ||
+          state.view !== "all"
+        ) {
+          return
+        }
+        if (!isExpanded(missionID)) return
+        const previous = allFailures.get(missionID)
+        const attempts = previous?.revision === requestedRevision ? previous.attempts + 1 : 1
+        allFailures.set(missionID, {
+          revision: requestedRevision,
+          attempts,
+          nextAt: clock() + Math.min(30_000, 1_000 * 2 ** (attempts - 1)),
+        })
+        publish({
+          details: {
+            ...state.details,
+            [missionID]: {
+              ...(state.details[missionID] ?? emptyDetailView()),
+              loading: false,
+              error: cause instanceof Error ? cause.message : String(cause),
+            },
+          },
+        })
+      }
+    })().finally(() => {
+      const flight = allFlights.get(missionID)
+      if (flight?.seq === seq) allFlights.delete(missionID)
+      transitionReads.delete(missionID)
+      if (allTrailing.delete(missionID) && isExpanded(missionID)) {
+        allForce.add(missionID)
+        enqueueAllDetail(missionID)
+      }
+      pumpAllDetails()
+      settleIdle()
+    })
+
+    allFlights.set(missionID, {
+      generation: requestGeneration,
+      seq,
+      missionID,
+      promise,
+    })
+  }
+
+  function pumpAllDetails(): void {
+    if (disposed || !visible || state.view !== "all") return
+    while (allFlights.size < maxDetailRequests && allQueue.length > 0) {
+      const missionID = allQueue.shift()!
+      allQueued.delete(missionID)
+      if (!isExpanded(missionID) && !transitionReads.has(missionID)) continue
+      startAllDetailFlight(missionID)
+    }
+  }
+
+  /**
+   * Make the rendered detail set match the mission list. Only expanded missions
+   * are considered: an unexpanded finished mission causes zero detail calls.
+   */
+  function ensureAllDetails(): void {
+    if (disposed || state.view !== "all") return
+    const missions = state.missions
+    const expandedIDs = expandedIDsFor(missions)
+    const kept: Record<string, MissionDetailView> = {}
+    for (const missionID of expandedIDs) {
+      const previous = state.details[missionID]
+      if (previous !== undefined) kept[missionID] = previous
+    }
+    publish({ expandedMissionIDs: expandedIDs, details: kept })
+
+    for (const missionID of expandedIDs) {
+      const summary = summaryFor(missionID)
+      if (!summary) continue
+      const forced = forceAllNext || allForce.has(missionID)
+      const failure = allFailures.get(missionID)
+      if (
+        !forced &&
+        failure !== undefined &&
+        failure.revision === summary.revision &&
+        clock() < failure.nextAt
+      ) {
+        allForce.delete(missionID)
+        continue
+      }
+      const cached = forced ? undefined : cachedDetail(summary)
+      if (cached !== undefined) {
+        publish({
+          details: {
+            ...state.details,
+            [missionID]: {
+              detail: cached.detail,
+              loading: false,
+              partial: cached.partial,
+              error: "",
+            },
+          },
+        })
+        allForce.delete(missionID)
+        continue
+      }
+      const shown = state.details[missionID]?.detail
+      if (
+        !forced &&
+        shown !== undefined &&
+        shown.revision !== undefined &&
+        shown.revision === summary.revision &&
+        state.details[missionID]?.error === ""
+      ) {
+        allForce.delete(missionID)
+        continue
+      }
+      publish({
+        details: {
+          ...state.details,
+          [missionID]: {
+            ...(state.details[missionID] ?? emptyDetailView()),
+            loading: true,
+            error: "",
+          },
+        },
+      })
+      if (allFlights.has(missionID)) {
+        if (forced) allTrailing.add(missionID)
+      } else {
+        enqueueAllDetail(missionID)
+      }
+      allForce.delete(missionID)
+    }
+    for (const missionID of [...allForce]) {
+      if (!expandedIDs.includes(missionID)) allForce.delete(missionID)
+    }
+    publishCachedFacts()
+    forceAllNext = false
+    pumpAllDetails()
+  }
+
+  /** Refetch every expanded mission once, or only the ones flagged for force. */
+  function refreshAllDetails(force: boolean): void {
+    if (state.view !== "all") return
+    if (force) for (const missionID of state.expandedMissionIDs) allForce.add(missionID)
+    ensureAllDetails()
+  }
+
+  function setView(next: RunPanelView) {
+    if (state.view === next) return
+    if (next === "all") {
+      selectedID = undefined
+      publish({
+        view: "all",
+        selectedMissionID: undefined,
+        detail: undefined,
+        detailLoading: false,
+        detailPartial: false,
+        detailError: "",
+        details: {},
+        expandedMissionIDs: [],
+      })
+      ensureAllDetails()
+      return
+    }
+    abortAllDetails()
+    publish({
+      view: "mission",
+      details: {},
+      expandedMissionIDs: [],
+    })
+    settleIdle()
+  }
+
   function settleIdle() {
-    if (listFlight !== undefined || detailFlight !== undefined || listTrailing || detailTrailing) return
+    if (
+      listFlight !== undefined ||
+      detailFlight !== undefined ||
+      listTrailing ||
+      detailTrailing ||
+      allBusy()
+    ) {
+      return
+    }
     const waiter = idle
     idle = undefined
     waiter?.resolve()
   }
 
   function waitForIdle(): Promise<void> {
-    if (listFlight === undefined && detailFlight === undefined && !listTrailing && !detailTrailing) {
+    if (
+      listFlight === undefined &&
+      detailFlight === undefined &&
+      !listTrailing &&
+      !detailTrailing &&
+      !allBusy()
+    ) {
       return Promise.resolve()
     }
     if (idle === undefined) {
@@ -326,14 +737,43 @@ export function createRunController(options: RunControllerOptions): RunControlle
           .rpc(ORCA_GUI_DEFINITION)
           .missionList({ mainSessionID: session.id })
         if (disposed || requestGeneration !== generation || seq !== listSeq) return
+        const previousStates = new Map(
+          state.missions.map((mission) => [mission.id, mission.state]),
+        )
+        const nextMissions = Array.isArray(next?.missions) ? next.missions : []
         publish({
-          missions: Array.isArray(next?.missions) ? next.missions : [],
+          missions: nextMissions,
           missionsTruncated: next?.missionsTruncated === true,
           partial: next?.partial === true,
           error: "",
           loading: false,
         })
-        ensureSelection()
+        // An active mission that just finished gets one read of its final
+        // detail so a later collapsed segment can use cached facts. It is not
+        // re-expanded; a mission already in flight gets one trailing read.
+        if (state.view === "all") {
+          for (const mission of nextMissions) {
+            const before = previousStates.get(mission.id)
+            if (
+              before === undefined ||
+              !isActive({ state: before }) ||
+              mission.state !== "done" && mission.state !== "failed"
+            ) {
+              continue
+            }
+            const summary = summaryFor(mission.id)
+            if (!summary) continue
+            if (cachedDetail(summary) !== undefined) continue
+            if (allFlights.has(mission.id)) allTrailing.add(mission.id)
+            else {
+              transitionReads.add(mission.id)
+              enqueueAllDetail(mission.id)
+            }
+          }
+        }
+        publishCachedFacts()
+        if (state.view === "all") ensureAllDetails()
+        else ensureSelection()
       } catch (cause) {
         if (disposed || requestGeneration !== generation || seq !== listSeq) return
         publish({ error: cause instanceof Error ? cause.message : String(cause), loading: false })
@@ -397,6 +837,7 @@ export function createRunController(options: RunControllerOptions): RunControlle
           return
         }
         coordinatorByMission.set(missionID, detail.coordinatorSessionID)
+        allFailures.delete(missionID)
         const entry: CacheEntry = {
           revision: detail.revision ?? requestedRevision,
           detail,
@@ -529,6 +970,10 @@ export function createRunController(options: RunControllerOptions): RunControlle
   function select(missionID: string | undefined) {
     if (disposed) return
     if (missionID !== undefined && summaryFor(missionID) === undefined) return
+    if (state.view !== "mission") {
+      abortAllDetails()
+      publish({ view: "mission", details: {}, expandedMissionIDs: [] })
+    }
     if (missionID === selectedID) {
       if (missionID !== undefined && state.detail === undefined) void fetchSelectedDetail()
       return
@@ -566,6 +1011,26 @@ export function createRunController(options: RunControllerOptions): RunControlle
     void fetchSelectedDetail()
   }
 
+  function selectAll() {
+    if (disposed) return
+    if (state.view === "all" && selectedID === undefined) {
+      ensureAllDetails()
+      return
+    }
+    setView("all")
+  }
+
+  function toggleMission(missionID: string) {
+    if (disposed || state.view !== "all") return
+    const summary = summaryFor(missionID)
+    if (!summary) return
+    const next = nextExpansionChoice(summary, expansionChoices)
+    if (next === undefined) return
+    if (next) expansionChoices.set(missionID, true)
+    else expansionChoices.delete(missionID)
+    ensureAllDetails()
+  }
+
   function runScheduled(kinds: Set<"list" | "detail">): Promise<void> {
     const tasks: Array<Promise<void>> = []
     if (kinds.has("list")) {
@@ -578,7 +1043,12 @@ export function createRunController(options: RunControllerOptions): RunControlle
       }
     }
     if (kinds.has("detail")) {
-      tasks.push(fetchSelectedDetail(true))
+      if (state.view === "all") {
+        refreshAllDetails(false)
+        tasks.push(waitForIdle())
+      } else {
+        tasks.push(fetchSelectedDetail(true))
+      }
     }
     return Promise.all(tasks).then(() => undefined)
   }
@@ -651,6 +1121,18 @@ export function createRunController(options: RunControllerOptions): RunControlle
       // later selection must refetch, and the show refresh sees the new state.
       if (data.missionID !== undefined) invalidateMissionCache(data.missionID)
       scheduleRefresh("list")
+      if (state.view === "all") {
+        if (data.missionID === undefined) {
+          for (const missionID of state.expandedMissionIDs) allForce.add(missionID)
+          scheduleRefresh("detail")
+        } else if (isExpanded(data.missionID)) {
+          // Force only the mission whose event this is; the rest of the
+          // expanded set can keep its revision-matched detail.
+          allForce.add(data.missionID)
+          scheduleRefresh("detail")
+        }
+        return
+      }
       if (data.missionID === undefined || data.missionID === selectedID) {
         scheduleRefresh("detail")
       }
@@ -669,10 +1151,28 @@ export function createRunController(options: RunControllerOptions): RunControlle
       }
       scheduleRefresh("list")
       if (root === undefined) {
+        if (state.view === "all") {
+          for (const missionID of state.expandedMissionIDs) allForce.add(missionID)
+        }
         scheduleRefresh("detail")
         return
       }
       if (root === session.id) return
+      if (state.view === "all") {
+        // Refetch exactly the expanded missions this run belongs to. A
+        // coordinator id we have not learned yet is unknown, so any expanded
+        // mission without one is a candidate for a forced read.
+        let affected = false
+        for (const missionID of state.expandedMissionIDs) {
+          const known = coordinatorByMission.get(missionID)
+          if (known === undefined || known === root) {
+            allForce.add(missionID)
+            affected = true
+          }
+        }
+        if (affected) scheduleRefresh("detail")
+        return
+      }
       const detail = state.detail
       const known =
         detail !== undefined && detail.id === selectedID
@@ -705,7 +1205,12 @@ export function createRunController(options: RunControllerOptions): RunControlle
     // target change cannot leave waiters hanging on a response that will drop.
     listFlight = undefined
     detailFlight = undefined
+    abortAllDetails()
     selectedID = undefined
+    if (expansionSessionID !== session.id) {
+      expansionChoices.clear()
+      expansionSessionID = session.id
+    }
     cache.clear()
     coordinatorByMission.clear()
     pending = new Set()
@@ -725,6 +1230,9 @@ export function createRunController(options: RunControllerOptions): RunControlle
       detailLoading: false,
       detailPartial: false,
       detailError: "",
+      details: {},
+      expandedMissionIDs: [],
+      facts: {},
     })
     // Resolve callers that were waiting on the old target before starting anew.
     settleIdle()
@@ -745,11 +1253,17 @@ export function createRunController(options: RunControllerOptions): RunControlle
     pending = new Set()
     if (!visible) {
       owed.add("list")
-      if (selectedID !== undefined) owed.add("detail")
+      if (state.view === "all" ? state.expandedMissionIDs.length > 0 : selectedID !== undefined) {
+        owed.add("detail")
+      }
       return Promise.resolve()
     }
     lastRefreshAt = clock()
     const tasks: Array<Promise<void>> = []
+    if (state.view === "all") {
+      // The list handler expands the new list and refetches the expanded set.
+      forceAllNext = true
+    }
     if (listFlight?.generation === generation) {
       listTrailing = true
       tasks.push(waitForIdle())
@@ -757,7 +1271,11 @@ export function createRunController(options: RunControllerOptions): RunControlle
       startListFetch()
       tasks.push(waitForIdle())
     }
-    tasks.push(fetchSelectedDetail(true))
+    if (state.view === "all") {
+      if (state.expandedMissionIDs.length > 0) tasks.push(waitForIdle())
+    } else {
+      tasks.push(fetchSelectedDetail(true))
+    }
     return Promise.all(tasks).then(() => undefined)
   }
 
@@ -796,6 +1314,7 @@ export function createRunController(options: RunControllerOptions): RunControlle
     disposed = true
     // Drop any in-flight response, its trailing refresh, and the pending throttled refetch.
     seqBump()
+    abortAllDetails()
     if (timer !== undefined) clearTimer(timer)
     timer = undefined
     listTrailing = false
@@ -821,6 +1340,8 @@ export function createRunController(options: RunControllerOptions): RunControlle
     refresh,
     scheduleRefresh,
     select,
+    selectAll,
+    toggleMission,
     setVisible,
     isVisible: () => visible,
     dispose,

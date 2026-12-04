@@ -1219,6 +1219,327 @@ button.orca-worker:hover {
   white-space: nowrap;
 }
 
+/* ── All missions ─────────────────────────────────────────────────── */
+
+/*
+ * The default view replaces the selected-mission head with a one-line session
+ * summary. The timeline region keeps the same 50% floor as the single view and
+ * scrolls on its own; the panel still never scrolls as a whole.
+ */
+.orca-all {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 4px 10px 0;
+  border-top: 0.5px solid var(--orca-border-muted);
+}
+
+.orca-all-summary {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding-bottom: 2px;
+  color: var(--orca-muted);
+  font-size: 10.5px;
+  line-height: 15px;
+}
+
+.orca-all-summary-title {
+  flex: 0 0 auto;
+  color: var(--orca-text);
+  font-weight: var(--font-weight-medium, 530);
+}
+
+.orca-all-summary-text {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.orca-all-region {
+  flex: 1 1 auto;
+  min-height: 50%;
+  overflow-anchor: auto;
+}
+
+.orca-all-lane-legend {
+  position: sticky;
+  top: 0;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 18px;
+  min-width: 0;
+  background: var(--orca-run-background);
+  color: var(--orca-faint);
+  font-size: 10px;
+  line-height: 12px;
+}
+
+.orca-all-legend-main {
+  flex: 0 0 auto;
+  color: var(--orca-muted);
+}
+
+.orca-all-legend-lanes {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 3px;
+}
+
+.orca-all-legend-lane {
+  display: inline-grid;
+  place-items: center;
+  width: 13px;
+  height: 12px;
+  border: 1px solid var(--orca-border-strong);
+  border-radius: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.orca-all-legend-overflow {
+  color: var(--orca-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.orca-all-rail-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.orca-all-timeline {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+}
+
+.orca-all-main-rail {
+  top: 0;
+  bottom: 0;
+  z-index: 0;
+}
+
+.orca-all-segment {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  margin: 0 0 10px;
+  padding: 0;
+}
+
+.orca-all-segment[data-expanded="true"] {
+  z-index: 2;
+}
+
+.orca-all-coordinator-rail {
+  top: 0;
+  bottom: 0;
+  z-index: 0;
+}
+
+.orca-all-head {
+  position: relative;
+  display: grid;
+  grid-template-areas:
+    "marker goal chip chevron"
+    "meta meta meta meta";
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 0 5px;
+  align-items: baseline;
+  width: auto;
+  min-width: 0;
+  min-height: 42px;
+  margin: 0;
+  padding: 3px 4px 3px 0;
+  border: 0;
+  border-radius: var(--radius-sm, 4px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.orca-all-head:hover {
+  background: var(--orca-hover);
+}
+
+.orca-all-head-static {
+  cursor: default;
+}
+
+.orca-all-head-static:hover {
+  background: transparent;
+}
+
+.orca-all-segment[data-expanded="true"] .orca-all-head {
+  background: color-mix(in srgb, var(--orca-hover) 55%, transparent);
+}
+
+.orca-all-marker {
+  grid-area: marker;
+  width: 9px;
+  flex: 0 0 auto;
+  color: var(--orca-muted);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.orca-all-marker[data-tone="progress"] {
+  color: var(--orca-info-fg);
+}
+
+.orca-all-marker[data-tone="warning"] {
+  color: var(--orca-warning-fg);
+}
+
+.orca-all-marker[data-tone="attention"] {
+  color: var(--orca-danger-fg);
+}
+
+.orca-all-marker[data-tone="success"] {
+  color: var(--orca-success-fg);
+}
+
+.orca-all-goal {
+  grid-area: goal;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--orca-text);
+  font-size: 11.5px;
+  font-weight: var(--font-weight-medium, 530);
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orca-all-meta {
+  grid-area: meta;
+  min-width: 0;
+  color: var(--orca-muted);
+  font-size: 10.5px;
+  line-height: 14px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.orca-all-lane-chip {
+  grid-area: chip;
+  min-width: 0;
+  padding: 0 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--orca-muted) 12%, transparent);
+  color: var(--orca-muted);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 12px;
+  white-space: nowrap;
+}
+
+.orca-all-chevron {
+  grid-area: chevron;
+  color: var(--orca-muted);
+  font-size: 10.5px;
+  line-height: 14px;
+}
+
+.orca-all-detail {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.orca-all-placeholder {
+  display: flex;
+  align-items: center;
+  padding: 10px 4px;
+  color: var(--orca-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.orca-all-placeholder[data-error="true"] {
+  color: var(--orca-danger-fg);
+}
+
+.orca-all-stale {
+  margin: 2px 0 0;
+  color: var(--orca-danger-fg);
+  font-size: 10.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.orca-all-wakeup,
+.orca-all-wakeup-arrow,
+.orca-all-main-node {
+  top: auto;
+  bottom: 7px;
+}
+
+.orca-all-wakeup[data-kind="decision-asked"],
+.orca-all-wakeup-arrow[data-kind="decision-asked"],
+.orca-all-main-node[data-kind="decision-asked"] {
+  top: 7px;
+  bottom: auto;
+}
+
+.orca-all-now-row {
+  position: relative;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.orca-all-now-row .orca-all-now {
+  top: 0;
+}
+
+.orca-all-rails {
+  margin-top: 0;
+}
+
+.orca-jump {
+  position: absolute;
+  right: 20px;
+  bottom: 10px;
+  z-index: 12;
+  margin: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--orca-border-strong);
+  border-radius: 10px;
+  background: var(--orca-run-background, Canvas);
+  color: var(--orca-text);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 16px;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.orca-jump:hover {
+  background: var(--orca-hover);
+}
+
 /* ── Empty, loading, error ────────────────────────────────────────── */
 
 .orca-loading {

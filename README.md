@@ -287,14 +287,54 @@ bounds and cost labels.
 
 ### The Orca Run panel
 
-The desktop **Orca Run** panel opens from the session panel's **+** menu. It shows one
-mission as a vertical timeline across three rails: main, coordinator, and workers. Lane
-headers name each role and its stored model; the worker lane reads `mixed` or
-`<model>, some unknown` when orders disagree or lack a model, and `unknown` when nothing was
-reported. Worker bars run from dispatch to return, sit side by side in up to three columns,
-and collapse further concurrent workers into one `+N` column. The event list marks the rows
-that wake the main session: a decision, a stalled or failed notice, or the final. Waits read
-`waiting` or `waiting on workers` with their duration.
+The desktop **Orca Run** panel opens from the session panel's **+** menu. Its mission list has
+an **All** entry at the top, selected by default; **All** opens the session-wide view and any
+mission row opens the single-mission view below.
+
+**All missions** is one continuous main rail ordered strictly by mission start time (ties by
+id), oldest at the top and newest at the bottom; the global `now` marker stays at the end of
+the rail. Each mission is a segment with its own coordinator rail branching off at delegation
+and rejoining at its final. An active segment keeps a live `now` tick inside its own segment.
+Missions running at the same time use separate coordinator lanes: three visible lanes, and any
+extra missions share the third visible lane with a `+N` count in the legend and segment.
+Decisions and stalled/failed notices are the accented arrows back to the main rail. The main
+rail itself shows missions and what reached the human's chat (decisions, notices and finals),
+not ordinary chat messages: the panel has no chat-message data. An expanded segment additionally
+shows its dispatches, returns, verifies and worker bars.
+
+A finished mission is collapsed to one goal line plus a wrapping meta line with its state and
+outcome, worker count, duration and cost (with the existing estimated / list-price wording; an
+unknown total reads just `cost unknown`). Click, Enter or Space expands its waves, worker bars,
+verifies and decisions in place; the choice is remembered per mission for the panel lifetime
+and cleared only when the session id changes, not on a daemon re-sync. Running, needs-decision
+and stalled missions are always expanded. A mission that was expanded only because it was
+active gets exactly one trailing detail read when it finishes, so the collapsed segment can use
+its final facts; it then stays collapsed unless the human had expanded it. Expanding or
+collapsing keeps that segment head at the same viewport offset.
+
+The view follows the `now` end only while the reader is at or near the bottom; scrolling up
+keeps the position and exposes a keyboard-reachable **Jump to now** button, which focuses the
+timeline region after jumping. Returning from a mission to All opens at the now end.
+
+Collapsed segments are drawn from `missionList` summaries plus facts the client already holds
+from a cached detail (for example a mission that just finished, or one expanded and collapsed
+again). The bounded server read model also caches `workerCount`, `reviewed` and `total` under
+the mission revision once a detail has been read. For a never-opened historical mission the
+segment says `workers unknown` or `cost unknown`; a later record revision can drop the cached
+facts. Cached facts are dropped on `missionChanged` before it is emitted; `changed`
+invalidation follows the host's best-effort coordinator lookup, so it can lag that event. The
+All summary and expanded segments show the same truncation/partial hints as the single view,
+and the aggregate cost keeps the `partial` marker when any total is partial. It never reads a
+detail for an unexpanded finished mission, and expanded details are fetched through the
+bounded cache.
+
+In the single-mission view the panel shows one mission as a vertical timeline across three
+rails: main, coordinator, and workers. Lane headers name each role and its stored model; the
+worker lane reads `mixed` or `<model>, some unknown` when orders disagree or lack a model,
+and `unknown` when nothing was reported. Worker bars run from dispatch to return, sit side by
+side in up to three columns, and collapse further concurrent workers into one `+N` column.
+The event list marks the rows that wake the main session: a decision, a stalled or failed
+notice, or the final. Waits read `waiting` or `waiting on workers` with their duration.
 
 Reviewed runs and reviewed report-only orders show `Reviewed`; a returned report not yet
 reviewed shows `Report`; an unverified review shows `Unverified`. Fan-out runs are labelled
@@ -527,9 +567,10 @@ The `orca` RPC exposes `state`, `missions`, `missionList`, `missionDetail`,
 returns open/active runs plus only the newest 10 settled runs for a root; it is not the
 full history. `missions` returns the full bounded mission timeline for one main session
 (kept for older bundles). `missionList` returns bounded newest-first summaries for the
-panel refresh: no runs, orders, ledger usage, session models or git state; an optional
-`total` is only attached from a detail read cached under the same mission-record
-`revision`, and the server drops that cache entry whenever it emits a change event.
+panel refresh: no runs, orders, ledger usage, session models or git state. An optional
+`total`, `workerCount`, and `reviewed` flag are only attached from a detail read cached under
+the same mission-record `revision`; `workerCount` is omitted if any run or order list was
+truncated, and the server drops the cached facts whenever it emits a change event.
 `missionDetail` returns that one mission's full timeline and re-checks ownership, so an
 unknown or foreign mission yields `{}`. `changed` carries `rootSessionID`, `runID`, and
 `revision`; `missionChanged` carries `mainSessionID` and `missionID`.
@@ -619,10 +660,11 @@ src/index.ts                  server plugin: registration, RPC, tracking
 src/rpc.ts                    state / missions / missionList / missionDetail / diagnosticsExport / doctor + events
 src/gui.tsx                   desktop GUI entry: Orca Run panel + menu item
 src/gui/contract.ts           GUI-side mission timeline contract
-src/gui/controller.ts         fetch, follow, coalesce, stale-drop
+src/gui/controller.ts         fetch, follow, coalesce, stale-drop, expanded-set fetch policy
+src/gui/all-model.ts          All-missions ordering, collision lanes, collapse/follow helpers
 src/gui/timeline-model.ts     scale, rails, worker bars, waits, mission selection
 src/gui/format.ts             token, duration, model, and cost formatting
-src/gui/panel.tsx             three-rail timeline rendering and mission list
+src/gui/panel.tsx             All-missions and three-rail single-mission rendering, mission list
 src/gui/panel.css             panel styles, inlined into the GUI bundle
 src/orca/agents.ts            main agent, hidden coordinator, roster, skill registration
 src/orca/authority.ts         which role may call which Orca tool

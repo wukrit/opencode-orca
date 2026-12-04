@@ -261,5 +261,14 @@ describe("GUI mission contract", () => {
     expect(missionSummarySchema.properties.total).toBe(
       missionsOutputSchema.properties.missions.items.properties.total,
     )
+    expect(missionSummarySchema.properties.workerCount).toEqual({
+      type: "number",
+      description:
+        "Worker orders recorded across the mission, from a bounded detail cache. Omitted when no detail read has completed or an order list was truncated.",
+    })
+    expect(missionSummarySchema.properties.reviewed).toEqual({
+      type: "boolean",
+      description: "A detail read saw a reviewed run verdict. Omitted when unknown.",
+    })
   })
 })
