@@ -350,8 +350,19 @@ follows a running mission. Cached reads stay separate from fresh input, cost is 
 `estimated` or `unknown`, and a hint line reports hidden older data.
 
 Recorded by hand: the panel was exercised once in a local headless harness with stubbed host
-UI; no harness or result artifact is checked in. The checked-in GUI tests cover formatting,
-the timeline model, the controller and the contract, not rendering. Real desktop and mobile
+UI. The checked-in GUI tests cover formatting, the timeline model, the controller, the
+contract, the real sparse summary fixture and a source guard against the missing-timeline
+assertion, not DOM rendering. `bun run check:gui-panel` mounts the actual `RunPanel` in
+headless Chromium with only `usePlugin`/`usePanel` stubbed, keeps it mounted through several
+list refreshes with the live 18-done/1-failed shape, and asserts a non-zero panel and timeline
+region with a visible segment at 260/320/640 x 480/800/1300. It also covers a running mission
+whose detail resolves after first paint at all three widths, user expansion, a cached detail
+loaded in the single-mission view then expanded in All, collapse and re-expand, and a
+deliberate recoverable render error whose fallback is checked before Retry remounts a
+non-blank panel. It needs Chromium (set `ORCA_CHROMIUM` or install the usual Linux binary) and
+is part of `bun run check`. Without a browser it prints `skipped` and exits 0 locally, but
+exits non-zero when `CI` or `ORCA_REQUIRE_BROWSER=1` is set, so CI cannot pass without it.
+Real desktop and mobile
 sign-off is not recorded. Runs rooted at the main session (including pre-coordinator runs)
 are not shown.
 
@@ -648,10 +659,11 @@ Run the local gate before committing:
 bun run check
 ```
 
-`check` is typecheck (`tsc --noEmit`), `bun test`, the GUI bundle build, and
+`check` is typecheck (`tsc --noEmit`), `bun test`, the GUI bundle build,
 `check:gui-bundle`, which asserts one non-empty CommonJS file with the panel CSS inlined and
-no server modules leaked. The CI workflow at `.github/workflows/ci.yml` runs the same command
-on Bun 1.4.4.
+no server modules leaked, and `check:gui-panel`, which mounts the real panel in headless
+Chromium (set `ORCA_CHROMIUM` if it is not in the usual Linux locations). The CI workflow at
+`.github/workflows/ci.yml` runs the same command on Bun 1.4.4 with the runner's Chrome.
 
 Layout:
 

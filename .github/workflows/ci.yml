@@ -13,4 +13,8 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
+      # The ubuntu runner ships Chrome at /usr/bin/google-chrome, which
+      # scripts/gui-panel-check.ts finds through its usual locations. Under CI
+      # the script fails instead of skipping when no browser is present, and
+      # `bun run check` runs it once as part of the gate.
       - run: bun run check

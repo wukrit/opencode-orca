@@ -1731,3 +1731,58 @@ button.orca-worker:hover {
     transition: none;
   }
 }
+
+/* ── Crash boundary ──────────────────────────────────────────────── */
+
+/*
+ * A render or effect failure must never blank the host pane. The boundary
+ * shows the message and a retry instead of nothing, with the same panel
+ * typography so a crash is readable in a 260px sidebar.
+ */
+.orca-crash {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  min-height: 120px;
+  padding: 16px 12px;
+  overflow-y: auto;
+  color: var(--orca-text, currentColor);
+  font-family: var(--font-family-sans, ui-sans-serif, system-ui, sans-serif);
+  font-size: var(--font-size-base, 12px);
+  line-height: 1.45;
+}
+
+.orca-crash-title {
+  margin: 0;
+  color: var(--v2-state-fg-danger, #b82d35);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium, 530);
+}
+
+.orca-crash-text {
+  margin: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--v2-text-text-muted, currentColor);
+  font-size: 11.5px;
+}
+
+.orca-crash-retry {
+  margin: 0;
+  padding: 3px 10px;
+  border: 1px solid var(--v2-border-border-base, rgba(127, 127, 127, 0.28));
+  border-radius: 4px;
+  background: transparent;
+  color: var(--orca-text, currentColor);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.orca-crash-retry:hover {
+  background: var(--v2-overlay-simple-overlay-hover, rgba(127, 127, 127, 0.08));
+}

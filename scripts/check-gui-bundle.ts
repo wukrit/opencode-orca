@@ -34,6 +34,8 @@ for (const marker of [
   ".orca-run",
   ".orca-mission",
   ".orca-missions-scroll",
+  ".orca-all-region",
+  ".orca-crash-retry",
   "--orca-text",
   "--orca-timeline-min",
 ]) {
@@ -59,6 +61,26 @@ if (/require\(\s*["']\.{1,2}\//.test(source)) {
 }
 if (!/(?:module\.exports|Object\.defineProperties\(exports|exports\.)/.test(source)) {
   fail("bundle is not CommonJS")
+}
+
+// The app provides these modules; anything else (or a bundled Solid runtime)
+// would load a second instance in the window and can render nothing.
+const required = [...source.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)].map(
+  (match) => match[1]!,
+)
+const provided = new Set([
+  "@opencode/plugin/gui",
+  "solid-js",
+  "solid-js/store",
+  "solid-js/web",
+])
+for (const name of required) {
+  if (!provided.has(name) && !name.startsWith("node:") && name !== "electron") {
+    fail(`bundle requires a module the window does not provide (${name})`)
+  }
+}
+if (source.includes("solid-proxy") || source.includes("createRoot")) {
+  fail("bundle contains a second Solid runtime instead of the app's instance")
 }
 
 // The GUI suffers types only from the backend. Catch a value import that would

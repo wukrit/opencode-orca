@@ -256,6 +256,41 @@ export function allMissionLayout(
   }
 }
 
+/** A model with no events, used only when an expanded segment has no detail yet. */
+const EMPTY_RAILS_TIMELINE: TimelineModel = {
+  missionID: "",
+  events: [],
+  bars: [],
+  waits: [],
+  headers: [],
+  scale: { points: [], top: 0, toY: () => 0 },
+  lastEventAt: 0,
+  lastEventY: 0,
+  height: 0,
+  columns: 0,
+  overflowCount: 0,
+  eventsTruncated: 0,
+}
+
+/**
+ * The rails model for one expanded segment. The All model's store is reconciled
+ * one tick after a detail prop arrives, so during that tick `segment.timeline`
+ * is still undefined while `segment.detail` is already the new timeline.
+ * Building from the detail keeps the rails render valid instead of rendering
+ * against an undefined model.
+ */
+export function missionRailsTimeline(
+  segment: Pick<AllMissionSegment, "timeline" | "detail">,
+  now: number,
+): TimelineModel {
+  if (segment.timeline !== undefined) return segment.timeline
+  const detail = segment.detail
+  if (detail === undefined) return EMPTY_RAILS_TIMELINE
+  return buildTimeline(detail, {
+    now: detail.state === "running" ? now : detail.updatedAt,
+  })
+}
+
 /** Distance from the end that still counts as "at the bottom". */
 export function isNearEnd(
   scrollTop: number,

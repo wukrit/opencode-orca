@@ -1,4 +1,5 @@
 import {
+  ErrorBoundary,
   For,
   Index,
   Show,
@@ -41,6 +42,7 @@ import {
   isActiveState,
   isNearEnd,
   missionOutcome,
+  missionRailsTimeline,
   type AllMissionSegment,
 } from "./all-model.ts"
 import {
@@ -373,7 +375,7 @@ function AllMissionRails(props: {
   now: number
   onOpenSession(sessionID: string): void
 }) {
-  const timeline = () => props.segment.timeline!
+  const timeline = createMemo(() => missionRailsTimeline(props.segment, props.now))
   const layout = createMemo(() =>
     allMissionLayout(props.width, props.segment.lane, timeline().columns, props.maxLane),
   )
@@ -2176,6 +2178,32 @@ function usePanelVisible(): () => boolean {
  * A hidden panel spends no RPC calls and refreshes once when it returns.
  */
 export function RunPanel(props: { session: MountedSession }) {
+  return (
+    <ErrorBoundary
+      fallback={(error, reset) => {
+        // A render, effect or controller failure must never leave the host
+        // with a blank pane: name the error, keep it in the console, and offer
+        // a retry that remounts the body from fresh state.
+        console.error("Orca Run panel failed", error)
+        const message = error instanceof Error ? error.message : String(error)
+        return (
+          <div class="orca-crash" role="alert">
+            <p class="orca-crash-title">Orca Run hit an error</p>
+            <p class="orca-crash-text">{message}</p>
+            <button type="button" class="orca-crash-retry" onClick={reset}>
+              Retry
+            </button>
+          </div>
+        )
+      }}
+    >
+      <RunPanelBody session={props.session} />
+    </ErrorBoundary>
+  )
+}
+
+/** The host-bound body; kept separate so the boundary can remount it on Retry. */
+function RunPanelBody(props: { session: MountedSession }) {
   const plugin = usePlugin()
   const panelVisible = usePanelVisible()
   const [state, setState] = createSignal<RunPanelState>({

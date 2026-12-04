@@ -22,7 +22,8 @@
     "test": "bun test",
     "smoke:host": "bun scripts/host-smoke.ts",
     "check:gui-bundle": "bun scripts/check-gui-bundle.ts",
-    "check": "bun run typecheck && bun test && bun run build:gui && bun run check:gui-bundle"
+    "check:gui-panel": "bun scripts/gui-panel-check.ts",
+    "check": "bun run typecheck && bun test && bun run build:gui && bun run check:gui-bundle && bun run check:gui-panel"
   },
   "dependencies": {
     "@opencode/plugin": "2.4.3",
