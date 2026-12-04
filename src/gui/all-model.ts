@@ -18,6 +18,7 @@ import type { MissionSummary, MissionTimeline } from "./contract.ts"
 type MissionState = MissionSummary["state"]
 import {
   buildTimeline,
+  MAX_WORKER_COLUMNS,
   type TimelineEvent,
   type TimelineLayout,
   type TimelineModel,
@@ -28,18 +29,79 @@ import {
 /** Visible parallel coordinator lanes before missions share the overflow lane. */
 export const MAX_MISSION_LANES = 3
 /**
- * The All view gives the coordinator lanes and the shared workers track more
- * room than the single-mission view. Every visible lane sits left of one
- * workers track, so a label can lose width to the lanes but never to the
- * number of worker sub-columns of a *different* mission.
+ * The All view gives the coordinator lane and the shared workers track more
+ * room than the single-mission view. The text column never depends on the
+ * worker sub-column count of a mission: it is a single value for the list.
  */
 export const ALL_GUTTER_MAX_FRACTION = 0.6
+/**
+ * The worker band reserved by the All view for the whole list: three parallel
+ * worker sub-columns. It is a constant, never derived from the segments that
+ * happen to be expanded, so toggling a mission never moves any row's text.
+ * Extra sub-columns are clipped into the last visible column by the same
+ * `workerBarLeft` clamp the single view uses when it runs out of width, and the
+ * '+N' badge shares that last column.
+ */
+export const ALL_WORKER_COLUMNS = MAX_WORKER_COLUMNS
+/** Floor for the space between the workers track and the first extra lane. */
+export const ALL_LANE_TURN_GAP = 12
+/**
+ * Space between the shared workers track and the first extra lane. Wider than
+ * the turn gap so a 16px coordinator node never sits on the workers track and
+ * the two pinned header chips stay apart at the 20px narrow-panel pitch.
+ */
+export function allLaneTurnGap(pitch: number): number {
+  return Math.max(ALL_LANE_TURN_GAP, pitch * 0.6)
+}
 /** Height of a collapsed finished segment: a one-line goal and a one-line meta. */
 export const COLLAPSED_SEGMENT_PX = 46
 /** Gap between two stacked segments. */
 export const SEGMENT_GAP_PX = 10
 /** Minimum height of an expanded mission's rails. */
 export const EXPANDED_MIN_PX = 120
+
+/**
+ * The one horizontal geometry for the whole All view. It is derived from the
+ * measured panel width and the number of coordinator lanes in view, and every
+ * segment, the pinned lane headers and the continuous rails read from it.
+ *
+ * Base lanes never move: Main, the first Coordinator lane and Workers keep the
+ * single-mission x positions. Additional parallel coordinator lanes (missions
+ * that overlap in time) are placed to the right of the shared workers track,
+ * and the text column follows the last lane. This keeps the three base lanes
+ * identical across every segment and identical to the single view.
+ */
+export interface AllMissionsLayout extends TimelineLayout {
+  /** Coordinator rail centre per visible lane, lane 0 first. */
+  laneX: readonly number[]
+  laneCount: number
+}
+
+/**
+ * Build the one All-view layout. `maxLane` is the highest lane index in view;
+ * `columns` is the worker band reserved for the whole list.
+ */
+export function allMissionsLayout(
+  width: number,
+  maxLane = 0,
+  columns = ALL_WORKER_COLUMNS,
+): AllMissionsLayout {
+  const base = timelineLayout(width, columns)
+  const lanes = Math.max(1, Math.min(MAX_MISSION_LANES, Math.floor(maxLane) + 1))
+  const laneX: number[] = [base.coordinatorX]
+  const turnGap = allLaneTurnGap(base.lanePitch)
+  for (let index = 1; index < lanes; index += 1) {
+    laneX.push(base.workerLaneRight + turnGap + base.lanePitch * (index - 1))
+  }
+  const labelLeft =
+    lanes > 1 ? laneX[lanes - 1]! + base.nodeSize / 2 + 8 : base.labelLeft
+  return {
+    ...base,
+    laneX,
+    laneCount: lanes,
+    labelLeft,
+  }
+}
 
 export type MissionOutcome = "verified" | "reviewed" | "unverified" | "failed"
 
@@ -223,37 +285,18 @@ export function missionOutcome(
 }
 
 /**
- * Shift the standard three-rail geometry to a mission's coordinator lane. The
- * shift is clamped so the label gutter never exceeds the documented share of
- * the panel, even in the 260px sidebar.
+ * The shared All-view geometry re-centred on one mission's coordinator lane.
+ * Only the coordinator rail moves: Main, the workers track and the text column
+ * are the same for every segment. Nothing is recomputed per segment.
  */
-export function allMissionLayout(
-  width: number,
+export function allMissionLaneLayout(
+  layout: AllMissionsLayout,
   lane: number,
-  columns = 0,
-  maxLane = MAX_MISSION_LANES - 1,
 ): TimelineLayout {
-  const base = timelineLayout(width, columns)
-  const index = Math.max(0, Math.min(MAX_MISSION_LANES - 1, Math.floor(lane)))
-  const lastLane = Math.max(0, Math.min(MAX_MISSION_LANES - 1, Math.floor(maxLane)))
-  const maxLabelLeft = base.width * ALL_GUTTER_MAX_FRACTION
-  // The workers track sits beyond every visible coordinator lane, not just
-  // this mission's lane, so two overlapping missions never share a horizontal
-  // slot for different purposes.
-  const workerShift = Math.max(
-    0,
-    Math.min(base.lanePitch * lastLane, maxLabelLeft - base.labelLeft),
-  )
-  const laneShift = Math.min(base.lanePitch * index, workerShift)
-  if (workerShift === 0 && laneShift === 0) return base
-  return {
-    ...base,
-    coordinatorX: base.coordinatorX + laneShift,
-    workersX: base.workersX + workerShift,
-    workerLaneLeft: base.workerLaneLeft + workerShift,
-    workerLaneRight: base.workerLaneRight + workerShift,
-    labelLeft: base.labelLeft + workerShift,
-  }
+  const index = Math.max(0, Math.min(layout.laneX.length - 1, Math.floor(lane)))
+  const coordinatorX = layout.laneX[index]!
+  if (coordinatorX === layout.coordinatorX) return layout
+  return { ...layout, coordinatorX }
 }
 
 /** A model with no events, used only when an expanded segment has no detail yet. */

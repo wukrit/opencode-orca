@@ -34,10 +34,12 @@ import {
 } from "../src/gui/timeline-model.ts"
 import {
   ALL_GUTTER_MAX_FRACTION,
+  ALL_WORKER_COLUMNS,
   COLLAPSED_SEGMENT_PX,
   EXPANDED_MIN_PX,
   MAX_MISSION_LANES,
-  allMissionLayout,
+  allMissionLaneLayout,
+  allMissionsLayout,
   assignMissionLanes,
   buildAllMissions,
   defaultMissionExpanded,
@@ -981,14 +983,88 @@ describe("All missions view model", () => {
 
   test("the lane layout keeps the label gutter inside its documented share", () => {
     for (const width of [260, 320, 640]) {
-      for (const lane of [0, 1, 2]) {
-        const layout = allMissionLayout(width, lane, 4)
+      for (let lanes = 1; lanes <= MAX_MISSION_LANES; lanes += 1) {
+        const layout = allMissionsLayout(width, lanes - 1)
         expect(layout.labelLeft).toBeGreaterThan(0)
         expect(layout.labelLeft / layout.width).toBeLessThanOrEqual(
           ALL_GUTTER_MAX_FRACTION + 0.001,
         )
         expect(layout.coordinatorX).toBeGreaterThan(layout.mainX)
       }
+    }
+  })
+
+  test("the shared layout keeps the three base lanes exactly where the single view puts them", () => {
+    for (const width of [260, 320, 480, 640]) {
+      const single = timelineLayout(width, ALL_WORKER_COLUMNS)
+      for (let lanes = 1; lanes <= MAX_MISSION_LANES; lanes += 1) {
+        const shared = allMissionsLayout(width, lanes - 1)
+        expect(shared.mainX).toBe(single.mainX)
+        expect(shared.coordinatorX).toBe(single.coordinatorX)
+        expect(shared.workersX).toBe(single.workersX)
+        expect(shared.nodeSize).toBe(single.nodeSize)
+        expect(shared.lanePitch).toBe(single.lanePitch)
+        expect(shared.railWidths).toEqual(single.railWidths)
+        expect(shared.laneX[0]).toBe(single.coordinatorX)
+      }
+    }
+  })
+
+  test("extra parallel lanes sit right of the shared workers track and never move it", () => {
+    for (const width of [260, 320, 640]) {
+      const layout = allMissionsLayout(width, MAX_MISSION_LANES - 1)
+      expect(layout.laneCount).toBe(MAX_MISSION_LANES)
+      expect(layout.laneX).toHaveLength(MAX_MISSION_LANES)
+      for (let index = 1; index < layout.laneX.length; index += 1) {
+        expect(layout.laneX[index]!).toBeGreaterThan(layout.workerLaneRight)
+        if (index >= 2) {
+          expect(layout.laneX[index]! - layout.laneX[index - 1]!).toBeCloseTo(
+            layout.lanePitch,
+            5,
+          )
+        }
+      }
+      expect(layout.labelLeft).toBeGreaterThan(layout.laneX[layout.laneX.length - 1]!)
+    }
+  })
+
+  test("rail positions never depend on one mission's worker sub-column count", () => {
+    for (const width of [260, 320, 640]) {
+      const one = allMissionsLayout(width, 0, 1)
+      const four = allMissionsLayout(width, 0, ALL_WORKER_COLUMNS)
+      for (const key of ["mainX", "coordinatorX", "workersX", "nodeSize", "wakeNodeSize", "lanePitch"] as const) {
+        expect(four[key]).toBe(one[key])
+      }
+      expect(four.railWidths).toEqual(one.railWidths)
+      // Only the reserved worker band and the text column may grow.
+      expect(four.labelLeft).toBeGreaterThan(one.labelLeft)
+    }
+  })
+
+  test("one layout serves every segment at the same lane positions and text column", () => {
+    const layout = allMissionsLayout(320, MAX_MISSION_LANES - 1)
+    for (let lane = 0; lane < MAX_MISSION_LANES; lane += 1) {
+      const projected = allMissionLaneLayout(layout, lane)
+      expect(projected.coordinatorX).toBe(layout.laneX[lane]!)
+      expect(projected.mainX).toBe(layout.mainX)
+      expect(projected.workersX).toBe(layout.workersX)
+      expect(projected.labelLeft).toBe(layout.labelLeft)
+      expect(projected.workerLaneLeft).toBe(layout.workerLaneLeft)
+      expect(projected.barWidth).toBe(layout.barWidth)
+      expect(projected.nodeSize).toBe(layout.nodeSize)
+    }
+  })
+
+  test("the reserved worker band fits three parallel workers and shares its last column with overflow", () => {
+    for (const width of [260, 320, 640]) {
+      const layout = allMissionsLayout(width, 0)
+      expect(layout.workerColumns).toBe(ALL_WORKER_COLUMNS)
+      // Three parallel workers sit inside the track; extra columns clamp into
+      // the last visible one, exactly like the single view when it runs out.
+      const lastLeft = workerBarLeft(layout, ALL_WORKER_COLUMNS - 1)
+      expect(lastLeft + layout.barWidth).toBeLessThanOrEqual(layout.workerLaneRight)
+      expect(workerBarLeft(layout, ALL_WORKER_COLUMNS)).toBe(lastLeft)
+      expect(layout.labelLeft).toBeGreaterThan(layout.workerLaneRight)
     }
   })
 })

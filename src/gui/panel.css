@@ -25,6 +25,8 @@
   --orca-info-fg: var(--v2-state-fg-info, #2c47c8);
   --orca-review-fg: var(--v2-state-fg-info, #2c47c8);
   --orca-link: color-mix(in srgb, var(--orca-text) 42%, transparent);
+  /* Collapsed-mission markers need at least 3:1 on the light surface. */
+  --orca-all-link: color-mix(in srgb, var(--orca-text) 60%, transparent);
   --orca-run-background: var(--v2-surface-surface-base, Canvas);
 
   box-sizing: border-box;
@@ -1269,47 +1271,88 @@ button.orca-worker:hover {
   flex: 1 1 auto;
   min-height: 50%;
   overflow-anchor: auto;
+  /* The All view's pinned header is 18px, not the single view's 76px stack. */
+  scroll-padding-top: 20px;
 }
 
-.orca-all-lane-legend {
+/*
+ * Pinned lane headers. Every chip is centred on its rail x (left = x - 5, the
+ * same 10px swatch the single view uses), so the headers read from the one
+ * shared layout instead of a separate text legend.
+ */
+.orca-all-lane-heads {
   position: sticky;
   top: 0;
   z-index: 9;
-  display: flex;
-  align-items: center;
-  gap: 6px;
   height: 18px;
   min-width: 0;
   background: var(--orca-run-background);
-  color: var(--orca-faint);
-  font-size: 10px;
+}
+
+.orca-all-lane-head {
+  position: absolute;
+  top: 3px;
+  display: grid;
+  place-items: center;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  line-height: 0;
+}
+
+.orca-all-lane-head .orca-lane-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  font-size: 7.5px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 10px;
+  text-align: center;
+  letter-spacing: 0;
+  color: var(--orca-run-background, Canvas);
+  box-shadow: none;
+}
+
+.orca-all-lane-head[data-lane="main"] .orca-lane-swatch {
+  border-radius: 2px;
+  background: var(--orca-muted);
+}
+
+.orca-all-lane-head[data-lane="coordinator"] .orca-lane-swatch {
+  border-radius: 50%;
+  background: var(--orca-text);
+}
+
+/* Two or more lanes get a 12px chip so 'C1' / 'C2' fit. */
+.orca-all-lane-head[data-lane-count]:not([data-lane-count="1"]) {
+  top: 2px;
+  width: 12px;
+  height: 12px;
+}
+
+.orca-all-lane-head[data-lane-count]:not([data-lane-count="1"]) .orca-lane-swatch {
+  width: 12px;
+  height: 12px;
+  font-size: 6.5px;
   line-height: 12px;
 }
 
-.orca-all-legend-main {
-  flex: 0 0 auto;
-  color: var(--orca-muted);
-}
-
-.orca-all-legend-lanes {
-  display: inline-flex;
-  flex: 0 0 auto;
-  gap: 3px;
-}
-
-.orca-all-legend-lane {
-  display: inline-grid;
-  place-items: center;
-  width: 13px;
-  height: 12px;
-  border: 1px solid var(--orca-border-strong);
+.orca-all-lane-head[data-lane="workers"] .orca-lane-swatch {
   border-radius: 2px;
-  font-variant-numeric: tabular-nums;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--orca-info-fg);
+  color: var(--orca-info-fg);
 }
 
-.orca-all-legend-overflow {
+.orca-all-lane-overflow {
+  position: absolute;
+  top: 2px;
+  right: 0;
   color: var(--orca-muted);
+  font-size: 9.5px;
   font-variant-numeric: tabular-nums;
+  line-height: 13px;
 }
 
 .orca-all-rail-wrap {
@@ -1329,10 +1372,24 @@ button.orca-worker:hover {
   list-style: none;
 }
 
-.orca-all-main-rail {
+/*
+ * The main rail and the shared workers track span the whole list as single
+ * elements, so no segment boundary or gap can break, double or offset them.
+ */
+.orca-all-main-rail,
+.orca-all-workers-rail {
   top: 0;
   bottom: 0;
   z-index: 0;
+}
+
+.orca-all-workers-track {
+  top: 0;
+  bottom: 0;
+  z-index: 0;
+  background: color-mix(in srgb, var(--orca-muted) 4%, transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--orca-border-muted) 55%, transparent);
 }
 
 .orca-all-segment {
@@ -1347,24 +1404,85 @@ button.orca-worker:hover {
   z-index: 2;
 }
 
-.orca-all-coordinator-rail {
-  top: 0;
-  bottom: 0;
+/* A collapsed mission: one accented node on the main rail with its outcome
+ * glyph, a short stub to the compact coordinator marker. No arrowheads: at a
+ * 46px row a small arrow cannot be drawn crisply. */
+.orca-all-collapsed {
+  position: absolute;
+  inset: 0;
   z-index: 0;
+  pointer-events: none;
+}
+
+.orca-all-stub {
+  position: absolute;
+  top: 50%;
+  height: 1.5px;
+  transform: translateY(-50%);
+  border-radius: 1px;
+  background: var(--orca-all-link);
+}
+
+.orca-all-branch-dot {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid var(--orca-all-link);
+  border-radius: 50%;
+  background: var(--orca-run-background, Canvas);
+}
+
+.orca-all-final-node {
+  display: grid;
+  place-items: center;
+  border-radius: 3px;
+  color: var(--orca-muted);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  text-align: center;
+}
+
+.orca-all-final-node[data-tone="success"] {
+  border-color: var(--orca-success-fg);
+  color: var(--orca-success-fg);
+}
+
+.orca-all-final-node[data-tone="review"] {
+  border-color: var(--orca-review-fg);
+  color: var(--orca-review-fg);
+}
+
+.orca-all-final-node[data-tone="warning"] {
+  border-color: var(--orca-warning-fg);
+  color: var(--orca-warning-fg);
+}
+
+.orca-all-final-node[data-tone="danger"] {
+  border-color: var(--orca-danger-fg);
+  color: var(--orca-danger-fg);
+}
+
+.orca-all-final-node[data-tone="progress"] {
+  border-color: var(--orca-info-fg);
+  color: var(--orca-info-fg);
 }
 
 .orca-all-head {
   position: relative;
   display: grid;
   grid-template-areas:
-    "marker goal chip chevron"
-    "meta meta meta meta";
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+    "goal chip chevron"
+    "meta meta meta";
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 0 5px;
+  align-content: center;
   align-items: baseline;
   width: auto;
   min-width: 0;
-  min-height: 42px;
+  min-height: 46px;
   margin: 0;
   padding: 3px 4px 3px 0;
   border: 0;
@@ -1392,32 +1510,6 @@ button.orca-worker:hover {
   background: color-mix(in srgb, var(--orca-hover) 55%, transparent);
 }
 
-.orca-all-marker {
-  grid-area: marker;
-  width: 9px;
-  flex: 0 0 auto;
-  color: var(--orca-muted);
-  font-size: 10px;
-  line-height: 16px;
-  text-align: center;
-}
-
-.orca-all-marker[data-tone="progress"] {
-  color: var(--orca-info-fg);
-}
-
-.orca-all-marker[data-tone="warning"] {
-  color: var(--orca-warning-fg);
-}
-
-.orca-all-marker[data-tone="attention"] {
-  color: var(--orca-danger-fg);
-}
-
-.orca-all-marker[data-tone="success"] {
-  color: var(--orca-success-fg);
-}
-
 .orca-all-goal {
   grid-area: goal;
   min-width: 0;
@@ -1433,11 +1525,12 @@ button.orca-worker:hover {
 .orca-all-meta {
   grid-area: meta;
   min-width: 0;
+  overflow: hidden;
   color: var(--orca-muted);
   font-size: 10.5px;
   line-height: 14px;
-  overflow-wrap: anywhere;
-  white-space: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .orca-all-lane-chip {
@@ -1455,6 +1548,7 @@ button.orca-worker:hover {
 
 .orca-all-chevron {
   grid-area: chevron;
+  justify-self: end;
   color: var(--orca-muted);
   font-size: 10.5px;
   line-height: 14px;
@@ -1486,20 +1580,6 @@ button.orca-worker:hover {
   font-size: 10.5px;
   line-height: 1.4;
   overflow-wrap: anywhere;
-}
-
-.orca-all-wakeup,
-.orca-all-wakeup-arrow,
-.orca-all-main-node {
-  top: auto;
-  bottom: 7px;
-}
-
-.orca-all-wakeup[data-kind="decision-asked"],
-.orca-all-wakeup-arrow[data-kind="decision-asked"],
-.orca-all-main-node[data-kind="decision-asked"] {
-  top: 7px;
-  bottom: auto;
 }
 
 .orca-all-now-row {

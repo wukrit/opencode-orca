@@ -33,10 +33,12 @@ import {
   truncateMiddle,
 } from "./format.ts"
 import { LAYOUT_CSS_VARIABLES, SCROLL_END_SLOP_PX } from "./layout.ts"
+import { pluralCopy } from "./i18n.ts"
 import {
+  ALL_WORKER_COLUMNS,
   EXPANDED_MIN_PX,
-  MAX_MISSION_LANES,
-  allMissionLayout,
+  allMissionLaneLayout,
+  allMissionsLayout,
   buildAllMissions,
   followScrollTop,
   isActiveState,
@@ -44,6 +46,7 @@ import {
   missionOutcome,
   missionRailsTimeline,
   type AllMissionSegment,
+  type AllMissionsLayout,
 } from "./all-model.ts"
 import {
   EVENT_ROW_GAP,
@@ -59,6 +62,7 @@ import {
   workerOutcome,
   type LaneHeader,
   type TimelineEvent,
+  type TimelineLayout,
   type TimelineModel,
   type TimelineWait,
   type TimelineWorkerBar,
@@ -145,11 +149,7 @@ function copyPlural(
   other: string,
   params: Record<string, string | number | boolean> = {},
 ): string {
-  const value = plugin.plural(key, count, params)
-  if (value !== `${key}.${count === 1 ? "one" : "other"}`) return value
-  return (count === 1 ? one : other).replace(/\{\{(\w+)\}\}/g, (_, name: string) =>
-    String({ ...params, count }[name] ?? ""),
-  )
+  return pluralCopy(plugin.plural.bind(plugin), key, count, one, other, params)
 }
 
 function missionStatus(state: MissionTimeline["state"]): MissionStatus {
@@ -366,20 +366,91 @@ const EMPTY_TIMELINE: TimelineModel = {
   eventsTruncated: 0,
 }
 
+/** The node centre of one event: a rail, or the sub-column of its own bar. */
+function timelineEventNodeCenter(layout: TimelineLayout, event: TimelineEvent): number {
+  if (event.lane !== "workers") return laneRailX(layout, event.lane)
+  return workerBarLeft(layout, event.nodeColumn ?? 0) + layout.barWidth / 2
+}
+
+/** The short link from a rail node to its target, in the timeline's local x. */
+function timelineEventLink(
+  layout: TimelineLayout,
+  event: TimelineEvent,
+): { left: number; width: number; dir: "left" | "right" } | undefined {
+  const coordinatorLeft = layout.coordinatorX - layout.nodeSize / 2
+  const coordinatorRight = layout.coordinatorX + layout.nodeSize / 2
+  switch (event.kind) {
+    case "delegated": {
+      const start = layout.mainX + layout.nodeSize / 2
+      return { left: start, width: Math.max(0, coordinatorLeft - start), dir: "right" }
+    }
+    case "dispatched": {
+      const target = workerBarLeft(layout, 0)
+      return { left: coordinatorRight, width: Math.max(0, target - coordinatorRight), dir: "right" }
+    }
+    case "returned": {
+      const start =
+        timelineEventNodeCenter(layout, event) - layout.nodeSize / 2
+      return { left: coordinatorRight, width: Math.max(0, start - coordinatorRight), dir: "left" }
+    }
+    default:
+      return undefined
+  }
+}
+
+/** One worker's duration, usage and cost, all as strings ready to join. */
+function workerMetaParts(bar: TimelineWorkerBar, plugin: PanelPlugin): string[] {
+  const p = plugin
+  const parts: string[] = []
+  const duration = formatDuration(bar.durationMs)
+  if (duration) parts.push(duration)
+  const usage = formatUsage(bar.usage)
+  if (usage) {
+    if (usage.input !== undefined) parts.push(`${p.t("tokens.in")} ${usage.input}`)
+    if (usage.output !== undefined) parts.push(`${p.t("tokens.out")} ${usage.output}`)
+    if (usage.reasoning !== undefined) parts.push(`${p.t("tokens.reasoning")} ${usage.reasoning}`)
+    if (usage.cacheRead !== undefined) parts.push(`${p.t("tokens.cached")} ${usage.cacheRead}`)
+    if (usage.cacheWrite !== undefined) parts.push(`${p.t("tokens.cacheWrite")} ${usage.cacheWrite}`)
+  } else {
+    parts.push(p.t("tokens.unknown"))
+  }
+  const cost = formatOrderCost(bar.cost, bar.costSource, bar.costBasis)
+  const label = formatOrderCostLabel(cost, (key, params) => p.t(key, params))
+  parts.push(label ?? p.t("cost.unknown"))
+  return parts
+}
+
+/** One worker bar's tooltip and accessible name. */
+function workerBarTitle(bar: TimelineWorkerBar, plugin: PanelPlugin): string {
+  const p = plugin
+  const status = workerStatus(bar, p)
+  return [
+    bar.goal,
+    `${p.t("worker.agent")}: ${bar.agent}`,
+    `${p.t("worker.status")}: ${status.label}`,
+    ...(workerOutcome(bar) === "report" ? [p.t("status.reportHint")] : []),
+    ...workerMetaParts(bar, p),
+    canOpenWorker(bar) ? p.t("openChild") : p.t("session.unavailable"),
+  ].join("\n")
+}
+
+function openWorkerSession(bar: TimelineWorkerBar, onOpenSession: (sessionID: string) => void): void {
+  if (canOpenWorker(bar)) onOpenSession(bar.childSessionID!)
+}
+
 /** One expanded mission's rails inside the All view, using the single view's geometry and marks. */
 function AllMissionRails(props: {
   segment: AllMissionSegment
-  width: number
-  maxLane: number
+  layout: AllMissionsLayout
   plugin: PanelPlugin
   now: number
   onOpenSession(sessionID: string): void
 }) {
   const timeline = createMemo(() => missionRailsTimeline(props.segment, props.now))
-  const layout = createMemo(() =>
-    allMissionLayout(props.width, props.segment.lane, timeline().columns, props.maxLane),
-  )
-  const labelLeft = () => layout().labelLeft
+  // The shared view layout, moved onto this mission's coordinator lane. Main,
+  // the workers track and the text column are identical to every other segment.
+  const layout = createMemo(() => allMissionLaneLayout(props.layout, props.segment.lane))
+  const labelLeft = () => props.layout.labelLeft
   const decisions = createMemo(
     () => new Map((props.segment.detail?.decisions ?? []).map((decision) => [decision.id, decision])),
   )
@@ -392,105 +463,43 @@ function AllMissionRails(props: {
   createEffect(() => setEventRows(reconcile(timeline().events, { key: "id" })))
   createEffect(() => setBarRows(reconcile(timeline().bars, { key: "id" })))
   createEffect(() => setWaitRows(reconcile(timeline().waits, { key: "id" })))
-  const eventNodeCenter = (event: TimelineEvent): number => {
-    if (event.lane !== "workers") return laneRailX(layout(), event.lane)
-    return workerBarLeft(layout(), event.nodeColumn ?? 0) + layout().barWidth / 2
-  }
-  const eventLink = (
-    event: TimelineEvent,
-  ): { left: number; width: number; dir: "left" | "right" } | undefined => {
-    const current = layout()
-    const coordinatorLeft = current.coordinatorX - current.nodeSize / 2
-    const coordinatorRight = current.coordinatorX + current.nodeSize / 2
-    switch (event.kind) {
-      case "delegated": {
-        const start = current.mainX + current.nodeSize / 2
-        return { left: start, width: Math.max(0, coordinatorLeft - start), dir: "right" }
-      }
-      case "dispatched": {
-        const target = workerBarLeft(current, 0)
-        return { left: coordinatorRight, width: Math.max(0, target - coordinatorRight), dir: "right" }
-      }
-      case "returned": {
-        const start = eventNodeCenter(event) - current.nodeSize / 2
-        return { left: coordinatorRight, width: Math.max(0, start - coordinatorRight), dir: "left" }
-      }
-      default:
-        return undefined
-    }
-  }
-  const workerMeta = (bar: TimelineWorkerBar): string[] => {
-    const p = props.plugin
-    const parts: string[] = []
-    const duration = formatDuration(bar.durationMs)
-    if (duration) parts.push(duration)
-    const usage = formatUsage(bar.usage)
-    if (usage) {
-      if (usage.input !== undefined) parts.push(`${p.t("tokens.in")} ${usage.input}`)
-      if (usage.output !== undefined) parts.push(`${p.t("tokens.out")} ${usage.output}`)
-      if (usage.reasoning !== undefined) parts.push(`${p.t("tokens.reasoning")} ${usage.reasoning}`)
-      if (usage.cacheRead !== undefined) parts.push(`${p.t("tokens.cached")} ${usage.cacheRead}`)
-      if (usage.cacheWrite !== undefined) parts.push(`${p.t("tokens.cacheWrite")} ${usage.cacheWrite}`)
-    } else {
-      parts.push(p.t("tokens.unknown"))
-    }
-    const cost = formatOrderCost(bar.cost, bar.costSource, bar.costBasis)
-    const label = formatOrderCostLabel(cost, (key, params) => p.t(key, params))
-    parts.push(label ?? p.t("cost.unknown"))
-    return parts
-  }
-  const barTitle = (bar: TimelineWorkerBar): string => {
-    const p = props.plugin
-    const status = workerStatus(bar, p)
-    return [
-      bar.goal,
-      `${p.t("worker.agent")}: ${bar.agent}`,
-      `${p.t("worker.status")}: ${status.label}`,
-      ...(workerOutcome(bar) === "report" ? [p.t("status.reportHint")] : []),
-      ...workerMeta(bar),
-      canOpenWorker(bar) ? p.t("openChild") : p.t("session.unavailable"),
-    ].join("\n")
-  }
-  const openWorker = (bar: TimelineWorkerBar) => {
-    if (canOpenWorker(bar)) props.onOpenSession(bar.childSessionID!)
-  }
+  const eventNodeCenter = (event: TimelineEvent): number =>
+    timelineEventNodeCenter(layout(), event)
+  const eventLink = (event: TimelineEvent) => timelineEventLink(layout(), event)
+  const workerMeta = (bar: TimelineWorkerBar): string[] =>
+    workerMetaParts(bar, props.plugin)
+  const barTitle = (bar: TimelineWorkerBar): string =>
+    workerBarTitle(bar, props.plugin)
+  const openWorker = (bar: TimelineWorkerBar) => openWorkerSession(bar, props.onOpenSession)
   const nowY = () => {
     if (props.segment.summary.state !== "running") return undefined
     return Math.max(timeline().scale.toY(props.now), timeline().lastEventY + EVENT_ROW_GAP)
   }
+  // The coordinator rail exists only between the delegation and the rejoin:
+  // exactly the branch and final wake-up points of this mission's timeline.
+  const branchY = () => {
+    const delegated = timeline().events.find((event) => event.kind === "delegated")
+    return delegated?.y ?? 0
+  }
+  const rejoinY = () => {
+    let final: TimelineEvent | undefined
+    for (const event of timeline().events) {
+      if (event.kind === "final") final = event
+    }
+    return final?.y ?? nowY() ?? timeline().lastEventY ?? branchY()
+  }
+  const railTop = () => Math.min(branchY(), rejoinY())
+  const railHeight = () => Math.max(2, rejoinY() - branchY())
   return (
     <div class="orca-timeline orca-all-rails" style={{ height: `${timeline().height}px` }}>
       <span
-        class="orca-workers-track"
-        aria-hidden="true"
-        style={{
-          left: `${layout().workerLaneLeft}px`,
-          width: `${layout().workerLaneWidth}px`,
-        }}
-      />
-      <span
-        class="orca-rail"
-        data-lane="workers"
-        aria-hidden="true"
-        style={{
-          left: `${layout().workersX - layout().railWidths.workers / 2}px`,
-          width: `${layout().railWidths.workers}px`,
-        }}
-      />
-      <span
-        class="orca-rail"
-        data-lane="main"
-        aria-hidden="true"
-        style={{
-          left: `${layout().mainX - layout().railWidths.main / 2}px`,
-          width: `${layout().railWidths.main}px`,
-        }}
-      />
-      <span
-        class="orca-rail"
+        class="orca-rail orca-all-coordinator-rail"
         data-lane="coordinator"
         aria-hidden="true"
         style={{
+          top: `${railTop()}px`,
+          height: `${railHeight()}px`,
+          bottom: "auto",
           left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
           width: `${layout().railWidths.coordinator}px`,
         }}
@@ -501,6 +510,9 @@ function AllMissionRails(props: {
           class="orca-rail-hit orca-all-coordinator-hit"
           aria-label={props.plugin.t("openCoordinator")}
           style={{
+            top: `${railTop()}px`,
+            height: `${railHeight()}px`,
+            bottom: "auto",
             left: `${layout().coordinatorX - 9}px`,
             width: "18px",
           }}
@@ -520,7 +532,20 @@ function AllMissionRails(props: {
               left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
               width: `${layout().railWidths.coordinator}px`,
             }}
-          />
+          >
+            <Show when={wait.labelY !== undefined}>
+              <span
+                class="orca-wait-label"
+                style={{
+                  top: `${wait.labelY! - wait.startY}px`,
+                  left: `${labelLeft() - layout().coordinatorX + layout().railWidths.coordinator / 2 - 3}px`,
+                  "max-width": `${Math.max(48, props.layout.width - labelLeft() - 4)}px`,
+                }}
+              >
+                {waitLabel(wait, props.plugin)}
+              </span>
+            </Show>
+          </span>
         )}
       </For>
       <ol class="orca-event-list" aria-label={props.plugin.t("timeline.events")}>
@@ -531,12 +556,12 @@ function AllMissionRails(props: {
                 event,
                 { orders: orders(), decisions: decisions() },
                 props.plugin,
-                props.width < 300,
+                props.layout.width < 300,
               )
             const link = () => eventLink(event)
             const wake = () => wakeupConnector(layout())
             return (
-              <li class="orca-event-row" style={{ top: `${event.y}px` }}>
+              <li class="orca-event-row" data-kind={event.kind} style={{ top: `${event.y}px` }}>
                 <Show when={event.wakeup}>
                   <span
                     class="orca-wakeup"
@@ -613,6 +638,7 @@ function AllMissionRails(props: {
             <button
               type="button"
               class="orca-bar"
+              tabIndex={-1}
               aria-label={title()}
               data-tone={status().tone}
               data-status={bar.status}
@@ -642,12 +668,6 @@ function AllMissionRails(props: {
           }}
         >
           +{timeline().overflowCount}
-        </span>
-      </Show>
-      <Show when={nowY() !== undefined}>
-        <span class="orca-now orca-all-segment-now" aria-hidden="true" style={{ top: `${nowY()}px` }}>
-          <span class="orca-now-dot" style={{ left: `${layout().coordinatorX - 2.5}px` }} />
-          <span class="orca-now-label">{props.plugin.t("now")}</span>
         </span>
       </Show>
     </div>
@@ -829,34 +849,29 @@ export function MissionPanelView(props: MissionPanelContentProps) {
   const layout = createMemo(() => {
     return timelineLayout(measuredWidth() || 260, columns())
   })
+  // One geometry for the whole All view: one measured width, one lane count,
+  // one constant worker band. Every segment, rail and pinned header reads it.
+  const allLayout = createMemo(() =>
+    allMissionsLayout(
+      measuredWidth() || 260,
+      Math.max(0, allModel().laneCount - 1),
+      ALL_WORKER_COLUMNS,
+    ),
+  )
+  const laneNames = () =>
+    [
+      plugin().t("lane.main"),
+      ...Array.from({ length: allLayout().laneCount }, (_, index) =>
+        `${plugin().t("lane.coordinator")} ${index + 1}`,
+      ),
+      plugin().t("lane.workers"),
+    ].join(", ")
   const labelLeft = createMemo(() => layout().labelLeft)
   /** A returned event sits on the sub-column of its own bar, not always column 0. */
-  const eventNodeCenter = (event: TimelineEvent): number => {
-    if (event.lane !== "workers") return laneRailX(layout(), event.lane)
-    return workerBarLeft(layout(), event.nodeColumn ?? 0) + layout().barWidth / 2
-  }
+  const eventNodeCenter = (event: TimelineEvent): number =>
+    timelineEventNodeCenter(layout(), event)
   const eventNodeLeft = (event: TimelineEvent) => eventNodeCenter(event) - layout().nodeSize / 2
-  const eventLink = (event: TimelineEvent): { left: number; width: number; dir: "left" | "right" } | undefined => {
-    const current = layout()
-    const coordinatorLeft = current.coordinatorX - current.nodeSize / 2
-    const coordinatorRight = current.coordinatorX + current.nodeSize / 2
-    switch (event.kind) {
-      case "delegated": {
-        const start = current.mainX + current.nodeSize / 2
-        return { left: start, width: Math.max(0, coordinatorLeft - start), dir: "right" }
-      }
-      case "dispatched": {
-        const target = workerBarLeft(current, 0)
-        return { left: coordinatorRight, width: Math.max(0, target - coordinatorRight), dir: "right" }
-      }
-      case "returned": {
-        const start = eventNodeCenter(event) - current.nodeSize / 2
-        return { left: coordinatorRight, width: Math.max(0, start - coordinatorRight), dir: "left" }
-      }
-      default:
-        return undefined
-    }
-  }
+  const eventLink = (event: TimelineEvent) => timelineEventLink(layout(), event)
 
   // ── Mission list scrolling ────────────────────────────────────────
   let missionsScroll: HTMLDivElement | undefined
@@ -960,12 +975,29 @@ export function MissionPanelView(props: MissionPanelContentProps) {
       isNearEnd(element.scrollTop, element.scrollHeight, element.clientHeight, SCROLL_END_SLOP_PX),
     )
   }
+  let allScrollTop = 0
+  let allScrollHeight = 0
+  const rememberScroll = () => {
+    const element = timelineRegionElement
+    if (!element) return
+    allScrollTop = element.scrollTop
+    allScrollHeight = element.scrollHeight
+  }
   const onAllScroll = () => {
     if (programmatic()) return
     const element = timelineRegionElement
     if (!element) return
+    const top = element.scrollTop
+    const height = element.scrollHeight
+    const grew = height > allScrollHeight
+    const moved = Math.abs(top - allScrollTop) > 0.5
+    allScrollTop = top
+    allScrollHeight = height
+    // Content growth (a detail arriving, a final report) can fire a scroll
+    // event without the human moving anything; it must not end following.
+    if (!moved && grew) return
     setAllFollowing(
-      isNearEnd(element.scrollTop, element.scrollHeight, element.clientHeight, SCROLL_END_SLOP_PX),
+      isNearEnd(top, height, element.clientHeight, SCROLL_END_SLOP_PX),
     )
   }
   const scrollAllToNow = (smooth: boolean) => {
@@ -976,9 +1008,14 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     const reduce =
       typeof matchMedia === "function" &&
       matchMedia("(prefers-reduced-motion: reduce)").matches
-    programmaticUntil = performance.now() + (smooth && !reduce ? 900 : 150)
-    if (smooth && !reduce) element.scrollTo({ top, behavior: "smooth" })
-    else element.scrollTop = top
+    if (smooth && !reduce) {
+      // A smooth jump must not be cancelled by the follow effect mid-flight.
+      programmaticUntil = performance.now() + 900
+      element.scrollTo({ top, behavior: "smooth" })
+    } else {
+      element.scrollTop = top
+    }
+    rememberScroll()
   }
   const jumpToNow = () => {
     setAllFollowing(true)
@@ -1074,55 +1111,16 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     event.preventDefault()
   }
 
-  const openWorker = (bar: TimelineWorkerBar) => {
-    if (canOpenWorker(bar)) props.onOpenSession(bar.childSessionID!)
-  }
+  const openWorker = (bar: TimelineWorkerBar) => openWorkerSession(bar, props.onOpenSession)
 
   const eventLabelText = (event: TimelineEvent): EventText =>
     eventText(event, viewModel(), plugin(), (measuredWidth() || 260) < 300)
 
-  const allUsage = (usage: ReturnType<typeof formatUsage>, p: PanelPlugin, parts: string[]) => {
-    if (!usage) return
-    if (usage.input !== undefined) parts.push(`${p.t("tokens.in")} ${usage.input}`)
-    if (usage.output !== undefined) parts.push(`${p.t("tokens.out")} ${usage.output}`)
-    if (usage.reasoning !== undefined) parts.push(`${p.t("tokens.reasoning")} ${usage.reasoning}`)
-    if (usage.cacheRead !== undefined) parts.push(`${p.t("tokens.cached")} ${usage.cacheRead}`)
-    if (usage.cacheWrite !== undefined) parts.push(`${p.t("tokens.cacheWrite")} ${usage.cacheWrite}`)
-  }
+  const workerMeta = (bar: TimelineWorkerBar): string[] =>
+    workerMetaParts(bar, plugin())
 
-  const workerMeta = (bar: TimelineWorkerBar): string[] => {
-    const p = plugin()
-    const parts: string[] = []
-    const duration = formatDuration(bar.durationMs)
-    if (duration) parts.push(duration)
-    const usage = formatUsage(bar.usage)
-    if (usage) {
-      allUsage(usage, p, parts)
-    } else {
-      parts.push(p.t("tokens.unknown"))
-    }
-    const cost = formatOrderCost(bar.cost, bar.costSource, bar.costBasis)
-    const label = formatOrderCostLabel(cost, (key, params) => p.t(key, params))
-    if (label) {
-      parts.push(label)
-    } else {
-      parts.push(p.t("cost.unknown"))
-    }
-    return parts
-  }
-
-  const barTitle = (bar: TimelineWorkerBar): string => {
-    const p = plugin()
-    const status = workerStatus(bar, p)
-    return [
-      bar.goal,
-      `${p.t("worker.agent")}: ${bar.agent}`,
-      `${p.t("worker.status")}: ${status.label}`,
-      ...(workerOutcome(bar) === "report" ? [p.t("status.reportHint")] : []),
-      ...workerMeta(bar),
-      canOpenWorker(bar) ? p.t("openChild") : p.t("session.unavailable"),
-    ].join("\n")
-  }
+  const barTitle = (bar: TimelineWorkerBar): string =>
+    workerBarTitle(bar, plugin())
 
   return (
     <div
@@ -1265,31 +1263,88 @@ export function MissionPanelView(props: MissionPanelContentProps) {
             data-region="timeline"
             onScroll={onAllScroll}
           >
-            <div class="orca-all-lane-legend" aria-hidden="true">
-              <span class="orca-all-legend-main">
-                {plugin().t("lane.main")}
+            <div
+              class="orca-all-lane-heads"
+              role="group"
+              aria-label={laneNames()}
+            >
+              <span
+                class="orca-all-lane-head"
+                data-lane="main"
+                data-label="main"
+                role="img"
+                aria-label={plugin().t("lane.main")}
+                title={plugin().t("lane.main")}
+                style={{ left: `${allLayout().mainX - 5}px` }}
+              >
+                <span class="orca-lane-swatch" data-lane="main" aria-hidden="true">
+                  M
+                </span>
               </span>
-              <span class="orca-all-legend-lanes">
-                {Array.from({ length: allModel().laneCount }, (_, index) => (
-                  <span class="orca-all-legend-lane" data-lane={index}>
-                    {index + 1}
+              <Index each={allLayout().laneX}>
+                {(x, index) => (
+                  <span
+                    class="orca-all-lane-head"
+                    data-lane="coordinator"
+                    data-label={`coordinator-${index + 1}`}
+                    role="img"
+                    aria-label={`${plugin().t("lane.coordinator")} ${index + 1}`}
+                    title={`${plugin().t("lane.coordinator")} ${index + 1}`}
+                    data-lane-count={allLayout().laneCount}
+                    style={{ left: `${x() - (allLayout().laneCount > 1 ? 6 : 5)}px` }}
+                  >
+                    <span class="orca-lane-swatch" data-lane="coordinator" aria-hidden="true">
+                      <Show when={allLayout().laneCount > 1} fallback="C">
+                        {`C${index + 1}`}
+                      </Show>
+                    </span>
                   </span>
-                ))}
+                )}
+              </Index>
+              <span
+                class="orca-all-lane-head"
+                data-lane="workers"
+                data-label="workers"
+                role="img"
+                aria-label={plugin().t("lane.workers")}
+                title={plugin().t("lane.workers")}
+                style={{ left: `${allLayout().workersX - 5}px` }}
+              >
+                <span class="orca-lane-swatch" data-lane="workers" aria-hidden="true">
+                  W
+                </span>
               </span>
               <Show when={allModel().overflowCount > 0}>
-                <span class="orca-all-legend-overflow">
+                <span class="orca-all-lane-overflow" aria-hidden="true">
                   +{allModel().overflowCount}
                 </span>
               </Show>
             </div>
             <div class="orca-all-rail-wrap">
               <span
+                class="orca-workers-track orca-all-workers-track"
+                aria-hidden="true"
+                style={{
+                  left: `${allLayout().workerLaneLeft}px`,
+                  width: `${allLayout().workerLaneWidth}px`,
+                }}
+              />
+              <span
+                class="orca-rail orca-all-workers-rail"
+                data-lane="workers"
+                aria-hidden="true"
+                style={{
+                  left: `${allLayout().workersX - allLayout().railWidths.workers / 2}px`,
+                  width: `${allLayout().railWidths.workers}px`,
+                }}
+              />
+              <span
                 class="orca-rail orca-all-main-rail"
                 data-lane="main"
                 aria-hidden="true"
                 style={{
-                  left: `${allMissionLayout(measuredWidth() || 260, 0).mainX - 1}px`,
-                  width: `${allMissionLayout(measuredWidth() || 260, 0).railWidths.main}px`,
+                  left: `${allLayout().mainX - allLayout().railWidths.main / 2}px`,
+                  width: `${allLayout().railWidths.main}px`,
                 }}
               />
               <ol
@@ -1298,16 +1353,7 @@ export function MissionPanelView(props: MissionPanelContentProps) {
               >
               <For each={allSegmentRows}>
                 {(segment) => {
-                  const layout = () =>
-                    allMissionLayout(
-                      measuredWidth() || 260,
-                      segment.lane,
-                      segment.timeline?.columns ?? 0,
-                      Math.max(0, allModel().laneCount - 1),
-                    )
                   const canToggle = () => !isActiveState(segment.summary.state)
-                  const expanded = () =>
-                    segment.expanded && segment.timeline !== undefined
                   const entry = () => props.details?.[segment.summary.id]
                   const detailID = () => `orca-all-detail-${segment.summary.id}`
                   const status = () => missionStatus(segment.summary.state)
@@ -1330,15 +1376,37 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                     formatMissionTotalCost(segment.summary.total, (key, params) =>
                       plugin().t(key, params),
                     )
-                  const meta = () =>
+                  const stateLabel = () => plugin().t(status().key)
+                  const outcomeLabel = () => {
+                    const value = outcome()
+                    return value === undefined ? undefined : verdictLabel(value, plugin())
+                  }
+                  const laneLabel = () =>
+                    allModel().laneCount > 1
+                      ? `${copy(plugin(), "all.lane", "lane")} ${segment.lane + 1}`
+                      : undefined
+                  const metaParts = (compact: boolean): string[] => {
+                    const parts: string[] = [stateLabel()]
+                    const verdict = outcomeLabel()
+                    if (
+                      verdict !== undefined &&
+                      (!compact || verdict.toLowerCase() !== stateLabel().toLowerCase())
+                    ) {
+                      parts.push(verdict)
+                    }
+                    if (!compact || segment.workerCount !== undefined) parts.push(workerText())
+                    if (duration() !== undefined) parts.push(duration()!)
+                    if (!compact || segment.summary.total !== undefined) parts.push(cost())
+                    return parts
+                  }
+                  const meta = (compact = false) => metaParts(compact).join(" · ")
+                  const headLabel = () =>
                     [
-                      plugin().t(status().key),
-                      ...(outcome() !== undefined
-                        ? [verdictLabel(outcome(), plugin())]
-                        : []),
-                      workerText(),
-                      ...(duration() !== undefined ? [duration()!] : []),
-                      cost(),
+                      segment.summary.goal,
+                      stateLabel(),
+                      ...(outcomeLabel() !== undefined ? [outcomeLabel()!] : []),
+                      ...(laneLabel() !== undefined ? [laneLabel()!] : []),
+                      meta(false),
                     ].join(" · ")
                   const hintParts = () => {
                     const parts: string[] = []
@@ -1359,32 +1427,58 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                   const toggle = () => {
                     if (!canToggle()) return
                     const region = timelineRegionElement
-                    const row = region?.querySelector<HTMLElement>(
+                    if (!region) {
+                      props.onToggleMission?.(segment.summary.id)
+                      return
+                    }
+                    // Anchor whatever the human is actually looking at: the
+                    // toggled head when it is in view, otherwise the first head
+                    // at or below the viewport. Expanding or collapsing a row
+                    // above the viewport must not move the visible rows.
+                    const regionBox = region.getBoundingClientRect()
+                    const own = region.querySelector<HTMLElement>(
                       `[data-mission-id="${segment.summary.id}"] .orca-all-head`,
                     )
-                    const before = row?.getBoundingClientRect().top
+                    const heads = [
+                      ...region.querySelectorAll<HTMLElement>(
+                        ".orca-all-segment .orca-all-head",
+                      ),
+                    ]
+                    const ownBox = own?.getBoundingClientRect()
+                    const anchor =
+                      ownBox &&
+                      ownBox.top >= regionBox.top &&
+                      ownBox.bottom <= regionBox.bottom
+                        ? own
+                        : (heads.find(
+                            (head) => head.getBoundingClientRect().top >= regionBox.top,
+                          ) ?? own)
+                    const anchorID = anchor
+                      ?.closest<HTMLElement>("[data-mission-id]")
+                      ?.dataset.missionId
+                    const before = anchor?.getBoundingClientRect().top
                     suppressFollow()
                     props.onToggleMission?.(segment.summary.id)
-                    if (region && before !== undefined) {
+                    if (region && anchorID !== undefined && before !== undefined) {
                       queueMicrotask(() => {
                         const next = region.querySelector<HTMLElement>(
-                          `[data-mission-id="${segment.summary.id}"] .orca-all-head`,
+                          `[data-mission-id="${anchorID}"] .orca-all-head`,
                         )
                         if (next) {
                           const delta = next.getBoundingClientRect().top - before
                           if (Math.abs(delta) > 0.5) region.scrollTop += delta
+                          rememberScroll()
                         }
                         releaseFollowAfterAnchor()
                       })
+                    } else {
+                      releaseFollowAfterAnchor()
                     }
                   }
+                  const headMeta = () => meta(!segment.expanded)
                   const headContent = () => (
                     <>
-                      <span class="orca-all-marker" data-tone={status().tone} aria-hidden="true">
-                        {status().glyph}
-                      </span>
                       <span class="orca-all-goal">{segment.summary.goal}</span>
-                      <span class="orca-all-meta">{meta()}</span>
                       <Show when={segment.lane > 0 || segment.overflow}>
                         <span class="orca-all-lane-chip" aria-hidden="true">
                           {segment.overflow
@@ -1397,8 +1491,63 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                           {segment.expanded ? "⌃" : "⌄"}
                         </span>
                       </Show>
+                      <span class="orca-all-meta" title={meta(false)}>
+                        {headMeta()}
+                      </span>
                     </>
                   )
+                  const collapsedPresentation = () => {
+                    const value = outcome()
+                    if (value === "verified") {
+                      return { tone: "success", glyph: "✓", label: verdictLabel(value, plugin()) }
+                    }
+                    if (value === "reviewed") {
+                      return { tone: "review", glyph: "◎", label: verdictLabel(value, plugin()) }
+                    }
+                    if (value === "unverified") {
+                      return { tone: "warning", glyph: "?", label: verdictLabel(value, plugin()) }
+                    }
+                    if (value === "failed" || segment.summary.state === "failed") {
+                      return {
+                        tone: "danger",
+                        glyph: "×",
+                        label: verdictLabel(value ?? "failed", plugin()),
+                      }
+                    }
+                    if (segment.summary.state === "running") {
+                      return {
+                        tone: "progress",
+                        glyph: "•",
+                        label: plugin().t("state.running"),
+                      }
+                    }
+                    return {
+                      tone: "muted",
+                      glyph: "?",
+                      label: plugin().t("verdict.unknown"),
+                    }
+                  }
+                  const collapsedStubSpans = () => {
+                    const current = allLayout()
+                    const start = current.mainX + current.nodeSize / 2
+                    const target = current.laneX[segment.lane]! - 3.5
+                    if (segment.lane === 0) {
+                      return [{ left: start, width: Math.max(0, target - start) }]
+                    }
+                    // A parallel mission's branch crosses the shared workers
+                    // band. Leave a visible gap under the track instead of a
+                    // line through it, so it reads as passing behind the band.
+                    const gapStart = current.workerLaneLeft - 3
+                    const gapEnd = current.workerLaneRight + 3
+                    return [
+                      ...(gapStart > start
+                        ? [{ left: start, width: Math.max(0, gapStart - start) }]
+                        : []),
+                      ...(target > gapEnd
+                        ? [{ left: gapEnd, width: Math.max(0, target - gapEnd) }]
+                        : []),
+                    ]
+                  }
                   return (
                     <li
                       class="orca-all-segment"
@@ -1408,73 +1557,39 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                       data-state={segment.summary.state}
                       data-mission-id={segment.summary.id}
                     >
-                      <span
-                        class="orca-rail orca-all-coordinator-rail"
-                        data-lane="coordinator"
-                        aria-hidden="true"
-                        style={{
-                          left: `${
-                            layout().coordinatorX - layout().railWidths.coordinator / 2
-                          }px`,
-                          width: `${layout().railWidths.coordinator}px`,
-                        }}
-                      />
-                      <span
-                        class="orca-link"
-                        data-kind="delegated"
-                        data-dir="right"
-                        aria-hidden="true"
-                        style={{
-                          top: "8px",
-                          left: `${layout().mainX + layout().nodeSize / 2}px`,
-                          width: `${Math.max(
-                            0,
-                            layout().coordinatorX -
-                              layout().nodeSize / 2 -
-                              (layout().mainX + layout().nodeSize / 2),
-                          )}px`,
-                        }}
-                      />
                       <Show when={!segment.expanded}>
-                        <For each={segment.events}>
-                          {(event) => (
-                            <Show when={event.wakeup}>
+                        <div class="orca-all-collapsed" aria-hidden="true">
+                          <For each={collapsedStubSpans()}>
+                            {(span) => (
                               <span
-                                class="orca-wakeup orca-all-wakeup"
-                                aria-hidden="true"
-                                data-kind={event.kind}
+                                class="orca-all-stub"
                                 style={{
-                                  left: `${layout().mainX + layout().nodeSize / 2 + 6}px`,
-                                  width: `${Math.max(
-                                    0,
-                                    layout().coordinatorX -
-                                      layout().nodeSize / 2 -
-                                      (layout().mainX + layout().nodeSize / 2 + 6),
-                                  )}px`,
+                                  left: `${span.left}px`,
+                                  width: `${span.width}px`,
                                 }}
                               />
-                              <span
-                                class="orca-wakeup-arrow orca-all-wakeup-arrow"
-                                aria-hidden="true"
-                                data-kind={event.kind}
-                                style={{
-                                  left: `${layout().mainX + layout().nodeSize / 2 + 1}px`,
-                                  "border-right-width": "6px",
-                                }}
-                              />
-                              <span
-                                class="orca-main-node orca-all-main-node"
-                                aria-hidden="true"
-                                data-kind={event.kind}
-                                style={{
-                                  left: `${layout().mainX - layout().wakeNodeSize / 2}px`,
-                                  width: `${layout().wakeNodeSize}px`,
-                                  height: `${layout().wakeNodeSize}px`,
-                                }}
-                              />
-                            </Show>
-                          )}
-                        </For>
+                            )}
+                          </For>
+                          <span
+                            class="orca-all-branch-dot"
+                            style={{ left: `${allLayout().laneX[segment.lane]}px` }}
+                          />
+                          <span
+                            class="orca-main-node orca-all-final-node"
+                            title={collapsedPresentation().label}
+                            data-kind="final"
+                            data-outcome={outcome() ?? segment.summary.state}
+                            data-tone={collapsedPresentation().tone}
+                            style={{
+                              top: "50%",
+                              left: `${allLayout().mainX - allLayout().nodeSize / 2}px`,
+                              width: `${allLayout().nodeSize}px`,
+                              height: `${allLayout().nodeSize}px`,
+                            }}
+                          >
+                            {collapsedPresentation().glyph}
+                          </span>
+                        </div>
                       </Show>
                       <Show
                         when={canToggle()}
@@ -1483,9 +1598,13 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                             class="orca-all-head orca-all-head-static"
                             role="heading"
                             aria-level={3}
-                            aria-controls={detailID()}
+                            aria-controls={segment.expanded ? detailID() : undefined}
+                            aria-label={headLabel()}
                             title={segment.summary.goal}
-                            style={{ "margin-left": `${layout().labelLeft}px` }}
+                            style={{
+                              "margin-left": `${allLayout().labelLeft}px`,
+                              width: `calc(100% - ${allLayout().labelLeft}px)`,
+                            }}
                           >
                             {headContent()}
                           </div>
@@ -1495,15 +1614,19 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                           type="button"
                           class="orca-all-head"
                           aria-expanded={segment.expanded}
-                          aria-controls={detailID()}
-                          aria-label={`${segment.summary.goal} · ${meta()}`}
+                          aria-controls={segment.expanded ? detailID() : undefined}
+                          aria-label={headLabel()}
                           title={`${segment.summary.goal}
+${meta(false)}
 ${copy(
                             plugin(),
                             segment.expanded ? "all.collapse" : "all.expand",
                             segment.expanded ? "Collapse mission" : "Expand mission",
                           )}`}
-                          style={{ "margin-left": `${layout().labelLeft}px` }}
+                          style={{
+                            "margin-left": `${allLayout().labelLeft}px`,
+                            width: `calc(100% - ${allLayout().labelLeft}px)`,
+                          }}
                           onClick={toggle}
                         >
                           {headContent()}
@@ -1520,7 +1643,10 @@ ${copy(
                             fallback={
                               <div
                                 class="orca-all-placeholder"
-                                style={{ "min-height": `${EXPANDED_MIN_PX}px` }}
+                                style={{
+                                  "min-height": `${EXPANDED_MIN_PX}px`,
+                                  "margin-left": `${allLayout().labelLeft}px`,
+                                }}
                                 data-error={entry()?.error ? "true" : undefined}
                               >
                                 <Show
@@ -1542,8 +1668,7 @@ ${copy(
                                     detail: detail(),
                                     timeline: segment.timeline,
                                   }}
-                                  width={measuredWidth() || 260}
-                                  maxLane={Math.max(0, allModel().laneCount - 1)}
+                                  layout={allLayout()}
                                   plugin={plugin()}
                                   now={props.now}
                                   onOpenSession={props.onOpenSession}
@@ -1553,6 +1678,7 @@ ${copy(
                                     class="orca-all-stale"
                                     data-tone="attention"
                                     title={entry()!.error}
+                                    style={{ "margin-left": `${allLayout().labelLeft}px` }}
                                   >
                                     {copy(
                                       plugin(),
@@ -1564,7 +1690,11 @@ ${copy(
                                   </p>
                                 </Show>
                                 <Show when={hintParts().length > 0}>
-                                  <p class="orca-hint orca-hints" title={hintParts().join(" · ")}>
+                                  <p
+                                    class="orca-hint orca-hints"
+                                    title={hintParts().join(" · ")}
+                                    style={{ "margin-left": `${allLayout().labelLeft}px` }}
+                                  >
                                     {hintParts().join(" · ")}
                                   </p>
                                 </Show>
@@ -1969,7 +2099,7 @@ ${copy(
                                 const wake = () => wakeupConnector(layout())
                                 const text = createMemo(() => eventLabelText(event))
                                 return (
-                                  <li class="orca-event-row" style={{ top: `${event.y}px` }}>
+                                  <li class="orca-event-row" data-kind={event.kind} style={{ top: `${event.y}px` }}>
                                     <Show when={event.wakeup}>
                                       <span
                                         class="orca-wakeup"
