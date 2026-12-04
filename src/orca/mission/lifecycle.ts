@@ -362,9 +362,9 @@ export async function nudgeCoordinator(
  * unless the ledger shows work still in flight under it. An unreadable ledger
  * falls back to the generic nudge (a queued prompt never preempts a busy
  * coordinator, and an already-idle one may never idle again) and leaves a
- * diagnostic. A coordinator that was already nudged before `startupBefore` (a
- * nudge from an earlier process) and is idle again with nothing to show for it
- * is stalled once instead of being nudged forever.
+ * diagnostic. A coordinator that was already nudged by an earlier process or
+ * store generation and is idle again with nothing to show for it is stalled
+ * once instead of being nudged forever.
  */
 export async function checkMissionLiveness(
   ctx: OrcaContext,
@@ -372,7 +372,6 @@ export async function checkMissionLiveness(
   missionIDValue: string,
   ledger: MissionLedger | undefined,
   signal?: AbortSignal,
-  startupBefore: number = store.storeCreatedAt,
 ): Promise<void> {
   if (signal?.aborted) return
   const mission = await store.get(missionIDValue)
@@ -477,7 +476,7 @@ export async function checkMissionLiveness(
   // Already nudged, no work, no decision, still idle: the idle event after that
   // nudge was lost. Stall once so main is told instead of waiting forever. A
   // nudge this process sent does not qualify: its prompt may still be queued.
-  const stalled = await store.stallIfNudgedQuiet(missionIDValue, startupBefore)
+  const stalled = await store.stallIfNudgedQuiet(missionIDValue)
   if (stalled?.action !== "stalled") return
   try {
     await sendNotice(ctx, store, missionIDValue, "stalled", signal)
@@ -506,9 +505,6 @@ export async function reconcileMissions(
   let delivered = 0
   try {
     const missions = await withAbort(store.listAll(signal), signal)
-    // Resolved after `listAll` adopts the process's shared state. Only a nudge
-    // recorded before this instant can predate this process.
-    const startupBefore = store.storeCreatedAt
     for (const mission of missions) {
       if (signal.aborted) break
       // A nudge claimed before a crash but never sent is not sent. Release only
@@ -609,7 +605,7 @@ export async function reconcileMissions(
       }
       if (coordinatorPrompted || answerOwed) continue
       try {
-        await checkMissionLiveness(ctx, store, mission.id, ledger, signal, startupBefore)
+        await checkMissionLiveness(ctx, store, mission.id, ledger, signal)
       } catch (error) {
         if (!signal.aborted) {
           console.warn("[orca] failed to check mission liveness", error)

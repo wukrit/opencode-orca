@@ -55,6 +55,20 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
     return owner.generation === this.generation
   }
 
+  /**
+   * True when the record's delivered nudge was sent by this process's shared
+   * state. Identity, not timestamps: two processes restarting in the same
+   * millisecond must still be told apart.
+   */
+  private nudgeWasSentHere(mission: MissionRecord): boolean {
+    const owner = parseNudgeClaimOwner(mission.nudgeDeliveryOwner)
+    return (
+      owner !== undefined &&
+      owner.instance === this.processInstance &&
+      owner.generation === this.generation
+    )
+  }
+
   /** Drop a `pending` nudge claim, leaving a delivered one (`nudgedAt`) alone. */
   private clearPendingNudge(mission: MissionRecord): void {
     mission.nudgeDelivery = undefined
@@ -559,15 +573,15 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
    * Stall it once with one stalled notice. Never a nudge and never a second
    * notice: the record must already be nudged, not pending, and not stalled.
    *
-   * `nudgedBefore` is the startup cutoff (the creation time of this process's
-   * shared store state). A nudge recorded after the cutoff belongs to this
-   * process, so its prompt may still be queued and unprocessed; stalling it
-   * here would race a nudge this process just sent. Only a nudge from an
-   * earlier process can be a lost-idle startup stall.
+   * A nudge this process's shared state sent is never a stall candidate: its
+   * prompt may still be queued and unprocessed, so stalling it here would race
+   * a nudge just sent. The persisted claim owner names the sender, so only a
+   * nudge from an earlier process or an earlier store generation stalls. A
+   * missing owner is a legacy record, treated as an earlier process just as the
+   * old wall-clock cutoff did.
    */
   async stallIfNudgedQuiet(
     id: string,
-    nudgedBefore: number = this.storeCreatedAt,
   ): Promise<{ mission: MissionRecord; action: "stalled" | "silent" } | undefined> {
     return this.enqueue(id, async () => {
       const mission = await this.get(id)
@@ -585,7 +599,7 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
         return { mission, action: "silent" }
       }
       if (mission.nudgeDelivery === "pending") return { mission, action: "silent" }
-      if (mission.nudgedAt === undefined || mission.nudgedAt >= nudgedBefore) {
+      if (mission.nudgedAt === undefined || this.nudgeWasSentHere(mission)) {
         return { mission, action: "silent" }
       }
       mission.notices.stalled = { at: Date.now(), delivery: "pending" }
@@ -608,7 +622,10 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
       }
       mission.nudgedAt = Date.now()
       mission.nudgeDelivery = "sent"
-      mission.nudgeDeliveryOwner = undefined
+      // Keep the owner that claimed this nudge: it names the process and store
+      // generation that sent it, so a later startup can tell its own nudge from
+      // an earlier process's by identity rather than by wall-clock equality.
+      mission.nudgeDeliveryOwner = this.nudgeOwner
       mission.nudgeAttemptAt = undefined
     })
   }

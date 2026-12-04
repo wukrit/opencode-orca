@@ -3613,7 +3613,7 @@ describe("restart recovery: nudge ownership and startup stalls", () => {
     }
   })
 
-  test("only a nudge older than this process's shared state can stall at startup", async () => {
+  test("only a nudge from an earlier process or generation can stall at startup", async () => {
     const harness = createHarness()
     const store = new MissionStore(harness.ctx.storage as any)
     const mission = await store.create({
@@ -3623,15 +3623,42 @@ describe("restart recovery: nudge ownership and startup stalls", () => {
     })
     expect((await store.nudgeIfQuiet(mission.id))?.action).toBe("nudge")
     await store.markNudgeSent(mission.id)
-    expect((await store.get(mission.id))?.nudgedAt).toBeGreaterThanOrEqual(store.storeCreatedAt)
+    // This shared state sent it (even in the same millisecond), so it may still
+    // be queued: never a stall candidate.
+    expect((await store.get(mission.id))?.nudgedAt).toBeDefined()
     expect((await store.stallIfNudgedQuiet(mission.id))?.action).toBe("silent")
 
-    // A nudge recorded by an earlier process predates this one and stalls once.
+    // A nudge whose persisted claim owner is another process predates this one
+    // and stalls once, regardless of wall-clock timestamps.
     await store.update(mission.id, (record) => {
-      record.nudgedAt = store.storeCreatedAt - 60_000
+      record.nudgeDeliveryOwner = "proc_earlier:gen_earlier"
     })
     expect((await store.stallIfNudgedQuiet(mission.id))?.action).toBe("stalled")
     expect((await store.stallIfNudgedQuiet(mission.id))?.action).toBe("silent")
+  })
+
+  test("a restart in the same millisecond still stalls an earlier nudge", async () => {
+    const harness = createHarness()
+    const first = new MissionStore(harness.ctx.storage as any)
+    const mission = await first.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_same_ms_restart",
+      goal: "Same millisecond restart",
+    })
+    expect((await first.nudgeIfQuiet(mission.id))?.action).toBe("nudge")
+    await first.markNudgeSent(mission.id)
+
+    // A crash and restart inside one millisecond: the new shared state is
+    // created at the same timestamp as the earlier nudge. Ownership, not the
+    // timestamp, must decide that this is an earlier process.
+    restartProcess(harness)
+    const second = new MissionStore(harness.ctx.storage as any)
+    await second.get(mission.id)
+    const createdAt = second.storeCreatedAt
+    await second.update(mission.id, (record) => {
+      record.nudgedAt = createdAt
+    })
+    expect((await second.stallIfNudgedQuiet(mission.id))?.action).toBe("stalled")
   })
 
   test("a busy coordinator is left alone at startup even with returned reports", async () => {

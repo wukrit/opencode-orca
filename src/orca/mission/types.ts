@@ -201,11 +201,12 @@ export interface MissionRecord {
    */
   nudgeDelivery?: "pending" | "sent"
   /**
-   * Process instance and store generation that hold an in-flight `pending`
-   * nudge, as `instance:generation`. Additive and optional: a legacy record
-   * omits it and its claim is treated as a crash remnant. Persisting the owner
-   * keeps a second OpenCode process from releasing a nudge that is still being
-   * sent here.
+   * Process instance and store generation that hold or sent this nudge, as
+   * `instance:generation`. Additive and optional: a legacy record omits it and
+   * its nudge is treated as an earlier process's. Persisting the owner keeps a
+   * second OpenCode process from releasing a nudge that is still being sent
+   * here, and lets startup tell its own nudge from an earlier process's without
+   * comparing wall-clock milliseconds.
    */
   nudgeDeliveryOwner?: string
   /** When the in-flight nudge claim was made; bounds a claim orphaned by a dead process. */
