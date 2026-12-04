@@ -653,20 +653,32 @@ design; none measures this exact three-layer system.
 **Choice:** keep worker completions out of the human's chat; the main session is a thin
 layer, and a human-owned question is asked once instead of being buried in progress noise.
 
-**Why and sources:** Ryan Vogel's personal workflow posts describe the same shape: "the main
-session ... only gets notified when a response is needed so it stays extremely clean and not
-noisy" ([post](https://x.com/ryanvogel/status/2128290510133444669)), and "the main session is
-a thin layer over the orchestrator, the orchestrator gets all the noise ... the main session
-gets passed up stuff that only I (the human) needs to see"
-([post](https://x.com/ryanvogel/status/2128307153882476663)). A third
-[video post](https://x.com/ryanvogel/status/2128309830775374302) is linked for context; its
-spoken reasoning was not transcribed, so no claim is attributed to it.
+**Intent:** an orchestrator that manages many workers shares one inbox between two very
+different kinds of traffic: worker completions, which arrive constantly, and questions for
+the human, which are rare and matter. When both land in the human's chat, the question gets
+interrupted by the next completion, repeated, or dropped, and the human has to read progress
+noise to find what needs them. Moving questions into a separate tool fixes the queue but
+means leaving the conversation to answer them.
 
-**Evidence kind:** personal workflow posts, with no measurement. The mechanism also matches
-product documentation: LangChain's subagents pattern says subagents work in clean contexts
-and return results to the main agent, not the user, and OpenAI's handoffs docs note that a
-handoff passes the whole conversation history unless filtered — the contrast case that
-motivates subagent-as-tool isolation.
+Orca instead separates the roles. The coordinator absorbs everything that does not need a
+person: worker reports, verification, fix rounds, reminders. The main session stays a thin
+layer the human can keep talking to, and receives only what a person must see: a decision,
+asked once and answered in the same chat; a stalled or failed notice; and the final report.
+As the number of workers grows, unsolicited messages in the human's chat should track the
+number of human decisions, not the number of workers.
+
+**Evidence kind:** a workflow design with no published measurement. On an isolated real
+host, Orca's own smokes observed zero worker-completion deliveries to the main session (see
+[Host smokes](#host-smokes)). The mechanism also matches product documentation: LangChain's
+subagents pattern says subagents work in clean contexts and return results to the main
+agent, not the user, and OpenAI's handoffs docs note that a handoff passes the whole
+conversation history unless filtered — the contrast case that motivates subagent-as-tool
+isolation.
+
+**Credit:** the three-layer inbox comes from a workflow shared by
+[@ryanvogel](https://x.com/ryanvogel/status/2128290510133444669)
+([rationale](https://x.com/ryanvogel/status/2128307153882476663),
+[video](https://x.com/ryanvogel/status/2128309830775374302)).
 
 ### Why a verifying hub
 
@@ -819,6 +831,5 @@ MIT. See [LICENSE](LICENSE).
 The orchestration doctrine was originally inspired by
 [Foreman for Claude Code](https://github.com/ilkemerol/foreman), an MIT-licensed plugin
 (repository history supports this: an earlier README carried the credit and the project was
-named Foreman before the rename to Orca). The three-layer inbox design also draws on Ryan
-Vogel's posts about keeping the main session thin and passing up only what the human needs
-to see.
+named Foreman before the rename to Orca). The three-layer inbox design is credited to
+[@ryanvogel](https://x.com/ryanvogel); see [Why three layers](#why-three-layers).
