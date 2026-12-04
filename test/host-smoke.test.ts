@@ -48,6 +48,7 @@ import {
   assertWorktreeMissionSurvived,
   buildServerEnv,
   buildSmokeConfig,
+  CANONICAL_MISSION_EXPECTATION,
   canonicalPrompt,
   classifyFailedNotice,
   classifyStalledNotice,
@@ -103,6 +104,7 @@ import {
   rpcOutput,
   sanitizedGitEnv,
   SCENARIO_PROMPT_BUDGETS,
+  singleRunMissionMatches,
   scenarioPromptBudget,
   scratchXdgPaths,
   scratchProjectDirectory,
@@ -124,6 +126,7 @@ import {
   worktreeMissionPrompt,
   worktreeMissionPromptBudget,
   WORKTREE_BRANCH_PREFIX,
+  WORKTREE_MISSION_EXPECTATION,
   type DeliveryObservation,
   type DiagnosticEvent,
   type IsolationPaths,
@@ -284,7 +287,8 @@ describe("host smoke pure helpers", () => {
         event: "verify.ok",
         runID: "run_test",
         subsystem: "verify",
-        data: { orders: 1, verdict: "verified" },
+        outcome: "ok",
+        data: { orders: 1 },
       }),
     ]
 
@@ -292,7 +296,7 @@ describe("host smoke pure helpers", () => {
       dispatch: 1,
       track: 1,
       verify: 1,
-      stages: 1,
+      orderStageEvents: 1,
     })
 
     // Production persists the verified stage without an order.stage event, so
@@ -302,12 +306,23 @@ describe("host smoke pure helpers", () => {
       dispatch: 1,
       track: 1,
       verify: 1,
-      stages: 0,
+      orderStageEvents: 0,
     })
 
     expect(() =>
       assertCanonicalDiagnostics(events.filter((entry) => entry.event !== "verify.ok"), "run_test", "smoke-read"),
     ).toThrow(/verify.ok/)
+
+    // `reviewed` is non-proof, so a canonical verify.ok must not publish a
+    // proof verdict in its diagnostics data.
+    const withProof = events.map((entry) =>
+      entry.event === "verify.ok"
+        ? { ...entry, data: { orders: 1, verdict: "verified" } }
+        : entry,
+    )
+    expect(() =>
+      assertCanonicalDiagnostics(withProof, "run_test", "smoke-read"),
+    ).toThrow(/reviewed outcome/)
   })
 
   test("shapes location and worktree requests without extra fields", () => {
@@ -1092,6 +1107,16 @@ describe("host smoke mission helpers", () => {
         runID,
       ),
     ).toThrow(/error diagnostic/)
+
+    const reviewed = events.map((entry) =>
+      entry.event === "verify.ok" ? { ...entry, data: { orders: 2 } } : entry,
+    )
+    expect(
+      assertMissionDiagnostics(reviewed, runID, { verifyVerdict: "reviewed" }),
+    ).toEqual({ dispatch: 1, verify: 1, stages: 1 })
+    expect(() => assertMissionDiagnostics(reviewed, runID)).toThrow(
+      /did not record a verified verdict/,
+    )
   })
 
   test("accepts two verified builder orders and rejects a missing file or verdict", () => {
@@ -2283,11 +2308,14 @@ describe("host smoke lifecycle helpers", () => {
     ).toBe("mission-single-worker")
   })
 
-  test("requires canonical to pass exactly the configured default check", () => {
+  test("requires canonical to be a reviewed report-only order with no checks", () => {
     const order = orderFixture({
       agent: "orca-researcher",
       files: [],
-      checks: [{ name: "git status --porcelain", passed: true }],
+      stage: "returned",
+      verdict: "reviewed",
+      reasons: [],
+      checks: [],
     })
     expect(() => assertCanonicalOrder(order)).not.toThrow()
     expect(() =>
@@ -2295,18 +2323,145 @@ describe("host smoke lifecycle helpers", () => {
         orderFixture({
           agent: "orca-researcher",
           files: [],
-          checks: [{ name: "some other check", passed: true }],
+          stage: "returned",
+          verdict: "verified",
+          checks: [],
         }),
       ),
-    ).toThrow(/expected the default check/)
+    ).toThrow(/expected reviewed/)
     expect(() =>
       assertCanonicalOrder(
-        orderFixture({ agent: "orca-researcher", files: ["README.md"], checks: [{ name: "git status --porcelain", passed: true }] }),
+        orderFixture({
+          agent: "orca-researcher",
+          files: [],
+          stage: "verified",
+          verdict: "reviewed",
+          checks: [],
+        }),
+      ),
+    ).toThrow(/expected returned/)
+    expect(() =>
+      assertCanonicalOrder(
+        orderFixture({
+          agent: "orca-researcher",
+          files: [],
+          stage: "returned",
+          verdict: "reviewed",
+          checks: [{ name: "git status --porcelain", passed: true }],
+        }),
+      ),
+    ).toThrow(/runs no checks/)
+    expect(() =>
+      assertCanonicalOrder(
+        orderFixture({
+          agent: "orca-researcher",
+          files: ["README.md"],
+          stage: "returned",
+          verdict: "reviewed",
+          checks: [],
+        }),
       ),
     ).toThrow(/declared files/)
     expect(() =>
-      assertCanonicalOrder(orderFixture({ agent: "orca-builder", files: [], checks: [{ name: "git status --porcelain", passed: true }] }) as never),
+      assertCanonicalOrder(
+        orderFixture({
+          agent: "orca-researcher",
+          files: [],
+          stage: "returned",
+          verdict: "reviewed",
+          reasons: [],
+          checks: [],
+          stale: true,
+        }),
+      ),
+    ).toThrow(/stale/)
+    expect(() =>
+      assertCanonicalOrder(
+        orderFixture({
+          agent: "orca-researcher",
+          files: [],
+          stage: "returned",
+          verdict: "reviewed",
+          reasons: ["run has unattributed changes"],
+          checks: [],
+        }),
+      ),
+    ).toThrow(/retained reasons/)
+    expect(() =>
+      assertCanonicalOrder(
+        orderFixture({
+          agent: "orca-builder",
+          files: [],
+          stage: "returned",
+          verdict: "reviewed",
+          checks: [],
+        }) as never,
+      ),
     ).toThrow(/orca-researcher/)
+  })
+
+  test("pins canonical and worktree single-run expectations", () => {
+    const reviewed = runFixture([
+      orderFixture({
+        agent: "orca-researcher",
+        files: [],
+        stage: "returned",
+        verdict: "reviewed",
+        checks: [],
+      }),
+    ])
+    const unverifiedCounts = {
+      mainFinal: 1,
+      mainFinalOutcome: "unverified",
+      mainOther: 0,
+      mainUnsolicited: 1,
+    } as const
+    expect(
+      singleRunMissionMatches(reviewed, "done", unverifiedCounts, CANONICAL_MISSION_EXPECTATION),
+    ).toBe(true)
+    expect(
+      singleRunMissionMatches(
+        reviewed,
+        "done",
+        { ...unverifiedCounts, mainFinalOutcome: "verified" },
+        CANONICAL_MISSION_EXPECTATION,
+      ),
+    ).toBe(false)
+    expect(
+      singleRunMissionMatches(
+        runFixture([
+          orderFixture({
+            agent: "orca-researcher",
+            files: [],
+            stage: "verified",
+            verdict: "verified",
+            checks: [],
+          }),
+        ]),
+        "done",
+        unverifiedCounts,
+        CANONICAL_MISSION_EXPECTATION,
+      ),
+    ).toBe(false)
+
+    const verified = runFixture([orderFixture()])
+    const verifiedCounts = {
+      mainFinal: 1,
+      mainFinalOutcome: "verified",
+      mainOther: 0,
+      mainUnsolicited: 1,
+    } as const
+    expect(
+      singleRunMissionMatches(verified, "done", verifiedCounts, WORKTREE_MISSION_EXPECTATION),
+    ).toBe(true)
+    expect(
+      singleRunMissionMatches(
+        verified,
+        "done",
+        { ...verifiedCounts, mainFinalOutcome: "unverified" },
+        WORKTREE_MISSION_EXPECTATION,
+      ),
+    ).toBe(false)
   })
 
   test("restart keeps every pre-restart run id and the mission/decision ids", () => {
@@ -2422,7 +2577,15 @@ describe("host smoke lifecycle helpers", () => {
             id: MISSION,
             state: "stalled",
             notices: [{ kind: "stalled", at: 1 }],
-            runs: [{ id: "run_1", orders: [{ id: "ord_1", stage: "verified", stale: true }] }],
+            runs: [
+              {
+                id: "run_1",
+                verdict: "reviewed",
+                orders: [
+                  { id: "ord_1", stage: "returned", verdict: "reviewed", stale: true },
+                ],
+              },
+            ],
           },
         ],
       },
@@ -2432,7 +2595,13 @@ describe("host smoke lifecycle helpers", () => {
         id: MISSION,
         state: "stalled",
         notices: ["stalled"],
-        runs: [{ id: "run_1", orders: [{ id: "ord_1", stage: "verified", stale: true }] }],
+        runs: [
+          {
+            id: "run_1",
+            verdict: "reviewed",
+            orders: [{ id: "ord_1", stage: "returned", verdict: "reviewed", stale: true }],
+          },
+        ],
       },
     ])
     expect(() => assertMissionState(timelines, MISSION, "stalled")).not.toThrow()
@@ -2449,6 +2618,8 @@ describe("host smoke lifecycle helpers", () => {
     }
     expect(canonicalPrompt()).toContain("orca-researcher")
     expect(canonicalPrompt()).toContain("files [], acceptance []")
+    expect(canonicalPrompt()).toContain("verify returns `reviewed`")
+    expect(canonicalPrompt()).toContain('outcome: \\"unverified\\"')
     expect(worktreeDelegatePrompt()).toContain("smoke.txt")
     expect(stalledResumePrompt()).toContain("RESUME-NOTE")
     expect(stalledResumePrompt()).toContain("reply with")

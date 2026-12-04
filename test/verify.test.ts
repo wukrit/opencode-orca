@@ -43,7 +43,7 @@ const VERIFY_DESCRIPTION = [
   "report-only order (no files on a trusted read-only agent) is `reviewed` when it returned a",
   "well-formed done report, needs no checks, and keeps its returned stage. A run of only",
   "reviewed reports is `reviewed`, never `verified`. Never call an order done without it.",
-  "Pass the runID from orca_dispatch; omit it only when exactly one run is active.",
+  "Pass the runID; omit it to resolve the active (most recently created) run.",
 ].join(" ")
 
 function diffEntry(file: string, patch = `@@ ${file} @@`): DiffEntry {

@@ -29,8 +29,10 @@
  *              main deliveries (decision + final), and no dropped diagnostics.
  *   canonical  one provider prompt to main. Main delegates a mission; the
  *              coordinator dispatches one read-only orca-researcher order,
- *              verifies it with the non-mutating default check, and escalates
- *              one verified final. Main receives only that final.
+ *              verifies it; report-only verification returns `reviewed`
+ *              without checks, so the coordinator escalates one `unverified`
+ *              final because the gate needs a verified write order. Main
+ *              receives only that final.
  *   worktree   one provider prompt to main in a linked worktree. The
  *              coordinator runs one writing orca-builder order, verifies it and
  *              escalates one final. An external edit makes the persisted
@@ -3344,7 +3346,11 @@ export interface MissionTimelineObservation {
   coordinatorSessionID?: string
   isolation?: MissionIsolation
   worktree?: MissionWorktreeRef
-  runs: Array<{ id: string; orders: Array<{ id: string; stage: string; stale?: boolean }> }>
+  runs: Array<{
+    id: string
+    verdict?: string
+    orders: Array<{ id: string; stage: string; verdict?: string; stale?: boolean }>
+  }>
 }
 
 /** Parse the `missions` RPC output without inventing state it does not carry. */
@@ -3372,12 +3378,19 @@ export function parseMissionTimelines(value: unknown): MissionTimelineObservatio
                   {
                     id: order.id,
                     stage: typeof order.stage === "string" ? order.stage : "unknown",
+                    ...(typeof order.verdict === "string" ? { verdict: order.verdict } : {}),
                     ...(typeof order.stale === "boolean" ? { stale: order.stale } : {}),
                   },
                 ]
               })
             : []
-          return [{ id: run.id, orders }]
+          return [
+            {
+              id: run.id,
+              ...(typeof run.verdict === "string" ? { verdict: run.verdict } : {}),
+              orders,
+            },
+          ]
         })
       : []
     const final =
@@ -3645,7 +3658,7 @@ export function assertCanonicalDiagnostics(
   events: readonly DiagnosticEvent[],
   runID: string,
   orderID: string,
-): { dispatch: number; track: number; verify: number; stages: number } {
+): { dispatch: number; track: number; verify: number; orderStageEvents: number } {
   const relevant = events.filter((event) => event.runID === runID)
   const errors = relevant.filter((event) => event.event.endsWith(".error"))
   if (errors.length > 0) {
@@ -3655,7 +3668,11 @@ export function assertCanonicalDiagnostics(
   const dispatch = countEvents(relevant, "dispatch.ok")
   const track = countEvents(relevant, "track.report", (event) => event.orderID === orderID)
   const verify = countEvents(relevant, "verify.ok")
-  const stages = countEvents(relevant, "order.stage", (event) => event.orderID === orderID)
+  const orderStageEvents = countEvents(
+    relevant,
+    "order.stage",
+    (event) => event.orderID === orderID,
+  )
   if (dispatch !== 1) {
     throw new SmokeError("diagnostics", `expected one dispatch.ok event, found ${dispatch}`)
   }
@@ -3679,15 +3696,18 @@ export function assertCanonicalDiagnostics(
   }
 
   const verifyEvents = relevant.filter((event) => event.event === "verify.ok")
-  if (verifyEvents.at(-1)?.data?.verdict !== "verified") {
-    throw new SmokeError("diagnostics", "verify.ok did not record a verified verdict")
+  const lastVerify = verifyEvents.at(-1)
+  // A reviewed verdict is non-proof, so the diagnostics schema omits it and
+  // records the successful outcome instead.
+  if (lastVerify?.outcome !== "ok" || lastVerify.data?.verdict !== undefined) {
+    throw new SmokeError("diagnostics", "verify.ok did not record the reviewed outcome")
   }
 
   // The documented canonical evidence is dispatch.ok + track.report + verify.ok.
-  // `order.stage` is informational: verification persists the `verified` stage
+  // `order.stage` is informational: verification persists the terminal stage
   // through the ledger without emitting a separate order.stage diagnostic, so
   // requiring that value here would assert something production never emits.
-  return { dispatch, track, verify, stages }
+  return { dispatch, track, verify, orderStageEvents }
 }
 
 /** Preflight a scratch path before anything is created under it. */
@@ -4568,9 +4588,10 @@ async function waitForStale(
 }
 
 /**
- * Canonical's read-only order: the researcher agent, no declared files, and
- * exactly the configured non-mutating default check (not merely any passing
- * check).
+ * Canonical's read-only order: the researcher agent, no declared files, no
+ * acceptance checks, and the `reviewed` outcome report-only verification
+ * records. A reviewed order keeps its truthful done stage (`returned`); it is
+ * never labelled `verified`.
  */
 export function assertCanonicalOrder(order: RunOrderLike): void {
   if (order.agent !== READ_ONLY_AGENT) {
@@ -4579,21 +4600,29 @@ export function assertCanonicalOrder(order: RunOrderLike): void {
   if (!Array.isArray(order.files) || order.files.length !== 0) {
     throw new SmokeError("canonical-dispatch", "the read-only order declared files")
   }
-  if (!Array.isArray(order.checks) || order.checks.length !== 1) {
+  if (order.verdict !== "reviewed") {
     throw new SmokeError(
       "canonical-verify",
-      `expected exactly the configured default check, found ${order.checks?.length ?? 0} checks`,
+      `the read-only order was ${order.verdict ?? "unverdict"}, expected reviewed`,
     )
   }
-  const check = order.checks[0]!
-  if (check.name !== DEFAULT_CHECK) {
+  if (order.stage !== "returned") {
     throw new SmokeError(
       "canonical-verify",
-      `the passed check was ${JSON.stringify(check.name ?? "")}, expected the default check`,
+      `the reviewed order stage was ${order.stage}, expected returned`,
     )
   }
-  if (check.passed !== true || check.incomplete === true) {
-    throw new SmokeError("canonical-verify", "the default check did not pass")
+  if (order.stale === true) {
+    throw new SmokeError("canonical-verify", "the reviewed order is stale")
+  }
+  if (!Array.isArray(order.checks) || order.checks.length !== 0) {
+    throw new SmokeError(
+      "canonical-verify",
+      `a reviewed report-only order runs no checks, found ${order.checks?.length ?? 0}`,
+    )
+  }
+  if (!Array.isArray(order.reasons) || order.reasons.length > 0) {
+    throw new SmokeError("canonical-verify", "the reviewed order retained reasons")
   }
 }
 
@@ -4795,8 +4824,10 @@ export function decisionAnswerPrompt(missionID: string, decisionID: string): str
 
 /**
  * Canonical, ported to the coordinator: main delegates one read-only
- * researcher order. The coordinator verifies with the configured default check
- * (a read-only `git status --porcelain`) and escalates one verified final.
+ * researcher order. Report-only verification reviews the report without
+ * running checks, so the coordinator escalates one `unverified` final: the
+ * verified-final gate needs at least one verified write order and this
+ * mission has none.
  */
 export function canonicalPrompt(): string {
   const researcherPrompt = [
@@ -4820,11 +4851,12 @@ export function canonicalPrompt(): string {
     researcherPrompt,
     "",
     "orca_dispatch returns the run id. Wait for the worker completion, then call",
-    "`orca_verify({ runID })` exactly once with that run id. The order has no explicit",
-    "acceptance list, so verify runs the configured default check, which is read-only",
-    "and must pass. Only if verify returns `verified`, call",
-    '`orca_escalate({ kind: "final", outcome: "verified", summary, evidence })`',
-    "with a concise summary and the verified verdict as evidence.",
+    "`orca_verify({ runID })` exactly once with that run id. The order has no files or",
+    "acceptance list, so it is report-only: verify returns `reviewed`, not `verified`,",
+    "and runs no checks. The verified-final gate needs at least one verified write order,",
+    "so call",
+    '`orca_escalate({ kind: "final", outcome: "unverified", summary, evidence })`',
+    "with a concise summary and the reviewed verdict as evidence.",
   ].join("\n")
 
   return [
@@ -5223,14 +5255,14 @@ async function runCanonical(
     )
     coordinatorSessionID = coordinator.id
 
-    const observed = await waitForSingleVerifiedMission(
+    const observed = await waitForSingleRunMission(
       client,
       scratch,
       session.id,
       coordinator.id,
       prompt,
       recorder,
-      READ_ONLY_AGENT,
+      CANONICAL_MISSION_EXPECTATION,
       "canonical",
     )
     missionID = observed.missionID
@@ -5247,6 +5279,14 @@ async function runCanonical(
     assertCanonicalOrder(order)
     if (!Array.isArray(run.unattributed) || run.unattributed.length > 0) {
       throw new SmokeError("canonical-verify", "the read-only run has unattributed changes")
+    }
+    const mission = assertMissionState(observed.missions, missionID, "done")
+    const timelineRun = mission.runs.find((entry) => entry.id === runID)
+    if (timelineRun?.verdict !== "reviewed") {
+      throw new SmokeError(
+        "canonical-verify",
+        `the read-only run was ${timelineRun?.verdict ?? "unverdict"}, expected reviewed`,
+      )
     }
 
     const exported = assertDiagnosticsEnvelope(
@@ -5269,9 +5309,13 @@ async function runCanonical(
       dispatches: 1,
       orders: 1,
       spawned: 1,
+      verifyVerdict: "reviewed",
       phase: "canonical-diagnostics",
     })
     const canonicalCounts = assertCanonicalDiagnostics(exported.events, runID, order.id)
+    // `assertMissionDiagnostics` counts only `verified` stage events; a reviewed
+    // report keeps its `returned` stage, so this is 0 by design, not a gap.
+    const { stages: verifiedStages, ...missionDiagnosticCounts } = diagnosticCounts
     budget.assert()
 
     await writeFile(
@@ -5279,7 +5323,8 @@ async function runCanonical(
       `${JSON.stringify(
         {
           scenario: "canonical",
-          verdict: "verified",
+          verdict: "reviewed",
+          finalOutcome: counts.mainFinalOutcome,
           mainSessionID: session.id,
           coordinatorSessionID: coordinator.id,
           missionID,
@@ -5292,8 +5337,10 @@ async function runCanonical(
             events: exported.events.length,
             total: exported.total,
             dropped: exported.dropped,
-            ...diagnosticCounts,
+            ...missionDiagnosticCounts,
+            verifiedStages,
           },
+          canonicalDiagnostics: canonicalCounts,
           providerInvocations: budget.used,
         },
         null,
@@ -5302,11 +5349,14 @@ async function runCanonical(
     )
 
     console.log(`doctor: healthy (${doctor.checks.length}/${DOCTOR_CHECK_NAMES.length} checks)`)
-    console.log("canonical: verified (1 read-only researcher order through the coordinator)")
+    console.log("canonical: reviewed (1 read-only researcher order through the coordinator)")
     console.log(`main: ${session.id}`)
     console.log(`coordinator: ${coordinator.id}`)
     console.log(`mission: ${missionID} run: ${runID}`)
-    console.log(`orders: 1 (${READ_ONLY_AGENT}, ${order.files.length} files, default check passed)`)
+    console.log(
+      `orders: 1 (${READ_ONLY_AGENT}, ${order.files.length} files, 0 checks, reviewed); ` +
+        `final: ${counts.mainFinalOutcome}`,
+    )
     console.log(printControlCounts(counts))
     console.log(
       `diagnostics: enabled, ${exported.events.length} events, ` +
@@ -5353,14 +5403,16 @@ async function runCanonical(
 
 /**
  * The mission's run must show its expected dispatch shape and at least one
- * verify for the same run, ending verified. The defaults describe the mission
- * scenario (one dispatch of two orders); the decision scenario passes one order
- * per dispatch because it dispatches once per run.
+ * verify for the same run, ending verified (or reviewed for a report-only
+ * run). The defaults describe the mission scenario (one dispatch of two
+ * orders); the decision scenario passes one order per dispatch because it
+ * dispatches once per run, and canonical passes `reviewed`.
  */
 export interface MissionDiagnosticExpectations {
   dispatches?: number
   orders?: number
   spawned?: number
+  verifyVerdict?: "verified" | "reviewed"
   phase?: string
 }
 
@@ -5373,6 +5425,7 @@ export function assertMissionDiagnostics(
   const expectedDispatches = expectations.dispatches ?? 1
   const expectedOrders = expectations.orders ?? 2
   const expectedSpawned = expectations.spawned ?? 2
+  const expectedVerifyVerdict = expectations.verifyVerdict ?? "verified"
   const relevant = events.filter((event) => event.runID === runID)
   const errors = relevant.filter((event) => event.event.endsWith(".error"))
   if (errors.length > 0) {
@@ -5406,7 +5459,14 @@ export function assertMissionDiagnostics(
   if (verifyEvents.length < 1) {
     throw new SmokeError(phase, "expected a verify.ok event for the run")
   }
-  if (verifyEvents.at(-1)?.data?.verdict !== "verified") {
+  const lastVerify = verifyEvents.at(-1)!
+  if (expectedVerifyVerdict === "reviewed") {
+    // The diagnostics verdict enum publishes only the three proof verdicts, so
+    // a reviewed verify.ok records `outcome: "ok"` and omits `verdict`.
+    if (lastVerify.outcome !== "ok" || lastVerify.data?.verdict !== undefined) {
+      throw new SmokeError(phase, "verify.ok did not record the reviewed outcome")
+    }
+  } else if (lastVerify.data?.verdict !== "verified") {
     throw new SmokeError(phase, "verify.ok did not record a verified verdict")
   }
 
@@ -6242,19 +6302,74 @@ async function waitForFailedWindow(
   throw new SmokeError("failed-timeout", `the mission did not fail in time (${last})`)
 }
 
+/** The terminal order/run shape and final outcome a single-run mission expects. */
+export interface SingleMissionExpectation {
+  agent: string
+  orderVerdict: "verified" | "reviewed"
+  orderStage: "verified" | "returned"
+  finalOutcome: MissionFinalOutcome
+}
+
+/** The delivery counts the single-run expectation consults. */
+export type SingleMissionCounts = Pick<
+  MissionControlCounts,
+  "mainFinal" | "mainFinalOutcome" | "mainOther" | "mainUnsolicited"
+>
+
+/** Canonical's read-only mission: a reviewed report and the unverified final the gate allows. */
+export const CANONICAL_MISSION_EXPECTATION: SingleMissionExpectation = {
+  agent: READ_ONLY_AGENT,
+  orderVerdict: "reviewed",
+  orderStage: "returned",
+  finalOutcome: "unverified",
+}
+
+/** Worktree's write mission: one verified builder and a verified final. */
+export const WORKTREE_MISSION_EXPECTATION: SingleMissionExpectation = {
+  agent: WORKTREE_AGENT,
+  orderVerdict: "verified",
+  orderStage: "verified",
+  finalOutcome: "verified",
+}
+
+/**
+ * The pure terminal predicate behind the single-run waiter. Exported so tests
+ * can prove each scenario's expectations without a server.
+ */
+export function singleRunMissionMatches(
+  run: RunLike | undefined,
+  missionState: string | undefined,
+  counts: SingleMissionCounts,
+  expected: SingleMissionExpectation,
+): boolean {
+  return (
+    run !== undefined &&
+    run.orders.length === 1 &&
+    run.orders[0]!.stage === expected.orderStage &&
+    run.orders[0]!.verdict === expected.orderVerdict &&
+    run.orders[0]!.stale !== true &&
+    run.orders[0]!.agent === expected.agent &&
+    missionState === "done" &&
+    counts.mainFinal === 1 &&
+    counts.mainFinalOutcome === expected.finalOutcome &&
+    counts.mainOther === 0 &&
+    counts.mainUnsolicited === 1
+  )
+}
+
 /**
  * Wait for one coordinated mission with a single run. Shared by canonical
- * (read-only researcher) and worktree (one builder) so their delivery
- * invariants are identical.
+ * (read-only researcher, `reviewed`) and worktree (one builder, `verified`) so
+ * their delivery invariants are identical.
  */
-async function waitForSingleVerifiedMission(
+async function waitForSingleRunMission(
   client: HttpClient,
   scratch: string,
   mainSessionID: string,
   coordinatorSessionID: string,
   rootPrompt: string,
   recorder: EventRecorder,
-  expectedAgent: string,
+  expected: SingleMissionExpectation,
   phase: string,
 ): Promise<ControlObservation & { missionID: string }> {
   const deadline = Date.now() + MISSION_COMPLETE_TIMEOUT_MS
@@ -6274,12 +6389,7 @@ async function waitForSingleVerifiedMission(
       throw new SmokeError(phase, `the mission has ${observed.runs.length} runs, expected exactly 1`)
     }
     const run = observed.runs[0]
-    const verified =
-      run !== undefined &&
-      run.orders.length === 1 &&
-      run.orders[0]!.stage === "verified" &&
-      run.orders[0]!.verdict === "verified" &&
-      run.orders[0]!.stale !== true
+    const settled = singleRunMissionMatches(run, mission?.state, observed.counts, expected)
     if (run !== undefined && run.orders.length > 1) {
       throw new SmokeError(phase, `the run holds ${run.orders.length} orders, expected exactly 1`)
     }
@@ -6296,19 +6406,10 @@ async function waitForSingleVerifiedMission(
       throw new SmokeError(phase, "main received worker or coordinator-idle deliveries")
     }
     last =
-      `state=${mission?.state ?? "none"} verified=${verified} ` +
+      `state=${mission?.state ?? "none"} settled=${settled} ` +
       `workers=${observed.counts.coordinatorWorkerCompletions}/${observed.builderSessionIDs.length} ` +
       `final=${observed.counts.mainFinal}`
-    if (
-      run !== undefined &&
-      verified &&
-      run.orders[0]!.agent === expectedAgent &&
-      mission?.state === "done" &&
-      observed.counts.mainFinal === 1 &&
-      observed.counts.mainFinalOutcome === "verified" &&
-      observed.counts.mainOther === 0 &&
-      observed.counts.mainUnsolicited === 1
-    ) {
+    if (run !== undefined && mission !== undefined && settled) {
       assertSingleRunMission(
         observed.runs,
         observed.builderSessionIDs,
@@ -7688,14 +7789,14 @@ async function runWorktree(
     )
     coordinatorSessionID = coordinator.id
 
-    const observed = await waitForSingleVerifiedMission(
+    const observed = await waitForSingleRunMission(
       active.client,
       linked,
       session.id,
       coordinator.id,
       prompt,
       recorder,
-      WORKTREE_AGENT,
+      WORKTREE_MISSION_EXPECTATION,
       "worktree",
     )
     missionID = observed.missionID
@@ -8923,8 +9024,9 @@ export function usageText(): string[] {
     "                  decision; the second answers `beta`, then a second builder",
     "                  runs and the coordinator escalates one verified final.",
     "  canonical       hard budget: 1 harness prompt to main; the coordinator runs",
-    "                  one read-only orca-researcher order, verifies with the",
-    "                  default non-mutating check, and escalates one final.",
+    "                  one read-only orca-researcher order, verifies it as",
+    "                  `reviewed` without checks, and escalates one `unverified`",
+    "                  final because the gate needs a verified write order.",
     "  worktree        hard budget: 1 harness prompt to main; one builder writes",
     "                  smoke.txt in a linked worktree, verify and final run through",
     "                  the coordinator, then a server restart proves the stale view.",

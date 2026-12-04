@@ -13,7 +13,8 @@
     "src",
     "dist",
     "skill",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build:gui": "vite build",

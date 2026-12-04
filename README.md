@@ -552,7 +552,7 @@ worker provider calls are spent beyond that budget.
 | `stalled-resume` | 2 | A no-op mission is nudged once and stalls; prompt 2 resumes it; one builder writes the exact line, verifies, and sends one final. |
 | `failed` | 1 | Coordinator interrupted mid-execution; main gets exactly one failed notice and no decision or final. |
 | `restart` | 2 | An open decision survives a server stop and start on the same scratch data without redelivery; prompt 2 answers it once for one final. |
-| `canonical` | 1 | As written: one read-only `orca-researcher` order with no files or acceptance; the scenario expects the configured default check to pass and a verified final. Its recorded pass predates the report-only `reviewed` rule; the assertions have not been updated or re-run against current code. |
+| `canonical` | 1 | One read-only `orca-researcher` order with no files or acceptance; its report is `reviewed`, the run is `reviewed` with no unattributed changes, and the coordinator sends the `unverified` final the gate permits for a review-only mission. The revised scenario passed on 2026-12-03 on the canonical provider model against the working tree, on its first attempt. |
 | `worktree` | 1 | A builder writes in a linked worktree; an external edit makes the verdict stale without changing revision; restart preserves the stale view. |
 | `worktree-mission` | 1 | Two missions in one main session each use worktree isolation, commit on their own branch, verify again, and send one verified final with a land command. Built but not yet run on a real host. |
 
@@ -572,6 +572,7 @@ bun run smoke:host -- --scenario worktree-mission
 this source worktree. `decision` writes `decision-observation.json`; `stalled-resume`,
 `failed`, and `restart` write `mission-observation.json`. `--replay <file>` accepts either
 and re-runs the classification offline with no server, credentials, or provider call.
+`canonical` writes only `result.json`, so `--replay` cannot re-check it.
 
 ### Recorded results
 
@@ -579,12 +580,16 @@ Results recorded on 2026-12-03 on provider model `opencode-go/deepseek-v4.1-flas
 
 - `doctor` passed 7/7 with zero pre-existing sessions.
 - `mission` and `decision` passed on the then-current tree.
-- `stalled-resume`, `failed`, `restart`, `canonical`, and `worktree` passed against a frozen
-  snapshot of commit `bc9fd15`; `restart` passed on its one retry after a harness fix.
+- `stalled-resume`, `failed`, `restart`, and `worktree` passed against a frozen snapshot of
+  commit `bc9fd15`; `restart` passed on its one retry after a harness fix.
+- The revised `canonical` scenario passed on 2026-12-03 on provider model
+  `opencode-go/deepseek-v4.1-flash`, against the working tree that introduced its report-only
+  assertions. It passed on its first attempt; no retry was used.
 
 `worktree-mission` is absent because it has never been run on a real host. These results were
 recorded by hand; no result artifacts are checked in, and no result record names a commit
-later than `bc9fd15`. Some assertions were tightened after those runs, so
+later than `bc9fd15`. The revised `canonical` pass names no commit because it ran against an
+uncommitted working tree. Some assertions were tightened after the earlier runs, so
 `restart`, `failed`, and `worktree` have unit coverage for the newest checks but were not
 re-run. The scenarios are opt-in and are not part of `bun run check`.
 
@@ -798,13 +803,16 @@ Other limits:
 - Manual desktop and mobile sign-off is not recorded. The panel's one headless exercise was
   recorded by hand; no harness or result artifact is checked in, and the checked-in GUI
   tests do not cover rendering.
-- The `canonical` host-smoke scenario still expects a files-empty researcher order to pass
-  the default check and reach a verified final; it needs updating for the report-only
-  `reviewed` rule and has not been re-run.
+- The revised `canonical` host-smoke scenario passed on 2026-12-03 on the canonical provider
+  model against the working tree, with no retry. The result is recorded by hand; no result
+  artifact is checked in.
 - Ignored-file mutations are outside VCS fingerprint coverage.
 - Diagnostics are in-memory per plugin context; export before a server restart.
 - Final reports are point-in-time snapshots; the RPC shows when a verdict has gone stale.
-- `package.json` declares MIT, but the repository has no `LICENSE` file yet.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ## Acknowledgments
 
