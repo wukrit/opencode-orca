@@ -173,11 +173,16 @@ describe("levels", () => {
 })
 
 describe("rpc method allowlist", () => {
-  test("records both the state and missions method tags on request and error", () => {
+  test("records every RPC method tag on request and error", () => {
     const ctx = context()
     configureDiagnostics(ctx, { enabled: true })
 
-    for (const method of ["state", "missions"] as const) {
+    for (const method of [
+      "state",
+      "missions",
+      "missionList",
+      "missionDetail",
+    ] as const) {
       expect(emitDiagnostic(ctx, { event: "rpc.request", data: { method } })?.data).toEqual({
         method,
       })

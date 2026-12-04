@@ -154,7 +154,7 @@ const diagnosticsDataSchema = {
       type: "string",
       enum: ["done", "blocked", "needs-agent", "needs-decision", "needs-info", "needs-review", "unknown"],
     },
-    method: { type: "string", enum: ["state", "missions"] },
+    method: { type: "string", enum: ["state", "missions", "missionList", "missionDetail"] },
     ok: { type: "boolean" },
   },
   additionalProperties: false,
@@ -416,6 +416,11 @@ export const missionTimelineSchema = {
       enum: ["running", "needs-decision", "done", "failed", "stalled"],
     },
     coordinatorSessionID: { type: "string" },
+    revision: {
+      type: "string",
+      description:
+        "Opaque mission-record revision, equal to the missionList summary revision. It changes when the mission record changes, not when a run, usage or session-model update lands; clients must invalidate cached detail on changed/missionChanged events.",
+    },
     coordinatorModel: { type: "string" },
     mainModel: { type: "string" },
     isolation: { type: "string", enum: ["shared", "worktree"] },
@@ -463,6 +468,52 @@ export const missionsOutputSchema = {
   additionalProperties: false,
 } as const
 
+/** One summary row: no runs, orders or usage. Optional keys mean unknown. */
+export const missionSummarySchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    goal: { type: "string" },
+    state: {
+      type: "string",
+      enum: ["running", "needs-decision", "done", "failed", "stalled"],
+    },
+    createdAt: { type: "number" },
+    updatedAt: { type: "number" },
+    revision: { type: "string" },
+    isolation: { type: "string", enum: ["shared", "worktree"] },
+    final: timelineFinalSchema,
+    openDecisions: { type: "number" },
+    total: timelineTotalSchema,
+  },
+  required: ["id", "goal", "state", "createdAt", "updatedAt", "revision"],
+  additionalProperties: false,
+} as const
+
+export const missionListOutputSchema = {
+  type: "object",
+  description:
+    "Bounded, newest-first mission summaries for one main session. Never includes runs, orders, ledger usage, session models or git state.",
+  properties: {
+    missions: { type: "array", items: missionSummarySchema },
+    missionsTruncated: { type: "boolean" },
+    partial: { type: "boolean" },
+  },
+  required: ["missions"],
+  additionalProperties: false,
+} as const
+
+export const missionDetailOutputSchema = {
+  type: "object",
+  description:
+    "The full bounded timeline for one mission owned by the requested main session. `mission` is omitted when the mission is unknown or not owned.",
+  properties: {
+    mission: missionTimelineSchema,
+    partial: { type: "boolean" },
+  },
+  additionalProperties: false,
+} as const
+
 export const Orca = Rpc.define({
   id: "orca",
   methods: {
@@ -497,6 +548,35 @@ export const Orca = Rpc.define({
         additionalProperties: false,
       },
       output: missionsOutputSchema,
+    },
+    /**
+     * Bounded mission summaries for one main session. Additive: `missions` keeps
+     * returning the full timelines older bundles expect.
+     */
+    missionList: {
+      input: {
+        type: "object",
+        properties: { mainSessionID: { type: "string" } },
+        required: ["mainSessionID"],
+        additionalProperties: false,
+      },
+      output: missionListOutputSchema,
+    },
+    /**
+     * The full timeline for exactly one mission owned by `mainSessionID`.
+     * Unknown or foreign missions return `{}` rather than revealing existence.
+     */
+    missionDetail: {
+      input: {
+        type: "object",
+        properties: {
+          mainSessionID: { type: "string" },
+          missionID: { type: "string" },
+        },
+        required: ["mainSessionID", "missionID"],
+        additionalProperties: false,
+      },
+      output: missionDetailOutputSchema,
     },
     diagnosticsExport: {
       input: diagnosticsExportFilterSchema,

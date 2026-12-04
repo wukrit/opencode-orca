@@ -522,11 +522,17 @@ paths, prompts, or raw errors.
 
 ### RPC
 
-The `orca` RPC exposes `state`, `missions`, `diagnosticsExport`, and `doctor`, plus `changed`
-and `missionChanged` events. `state` returns open/active runs plus only the newest 10 settled
-runs for a root; it is not the full history. `missions` returns the bounded mission timeline
-for one main session. `changed` carries `rootSessionID`, `runID`, and `revision`;
-`missionChanged` carries `mainSessionID` and `missionID`.
+The `orca` RPC exposes `state`, `missions`, `missionList`, `missionDetail`,
+`diagnosticsExport`, and `doctor`, plus `changed` and `missionChanged` events. `state`
+returns open/active runs plus only the newest 10 settled runs for a root; it is not the
+full history. `missions` returns the full bounded mission timeline for one main session
+(kept for older bundles). `missionList` returns bounded newest-first summaries for the
+panel refresh: no runs, orders, ledger usage, session models or git state; an optional
+`total` is only attached from a detail read cached under the same mission-record
+`revision`, and the server drops that cache entry whenever it emits a change event.
+`missionDetail` returns that one mission's full timeline and re-checks ownership, so an
+unknown or foreign mission yields `{}`. `changed` carries `rootSessionID`, `runID`, and
+`revision`; `missionChanged` carries `mainSessionID` and `missionID`.
 
 ## Host smokes
 
@@ -610,7 +616,7 @@ Layout:
 
 ```
 src/index.ts                  server plugin: registration, RPC, tracking
-src/rpc.ts                    state / missions / diagnosticsExport / doctor + events
+src/rpc.ts                    state / missions / missionList / missionDetail / diagnosticsExport / doctor + events
 src/gui.tsx                   desktop GUI entry: Orca Run panel + menu item
 src/gui/contract.ts           GUI-side mission timeline contract
 src/gui/controller.ts         fetch, follow, coalesce, stale-drop

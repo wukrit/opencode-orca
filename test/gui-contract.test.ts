@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import * as contract from "../src/gui/contract.ts"
 import type {
+  MissionDetailOutput,
+  MissionListOutput,
+  MissionSummary,
   MissionTimeline,
   MissionsOutput,
   TimelineCoordinator,
@@ -12,13 +15,23 @@ import type {
   TimelineUsage,
 } from "../src/gui/contract.ts"
 import type {
+  MissionDetailOutput as BackendMissionDetailOutput,
+  MissionListOutput as BackendMissionListOutput,
+  MissionSummary as BackendMissionSummary,
   MissionTimeline as BackendMissionTimeline,
   MissionsOutput as BackendMissionsOutput,
   TimelineOrder as BackendTimelineOrder,
   TimelineRun as BackendTimelineRun,
   TimelineTotals as BackendTimelineTotals,
 } from "../src/orca/timeline.ts"
-import { Orca, missionsOutputSchema } from "../src/rpc.ts"
+import {
+  Orca,
+  missionDetailOutputSchema,
+  missionListOutputSchema,
+  missionSummarySchema,
+  missionsOutputSchema,
+  missionTimelineSchema,
+} from "../src/rpc.ts"
 
 type Equal<Left, Right> =
   (<Value>() => Value extends Left ? 1 : 2) extends <Value>() => Value extends Right ? 1 : 2
@@ -41,10 +54,19 @@ type RunSchema = MissionSchema["properties"]["runs"]["items"]
 type WorktreeSchema = MissionSchema["properties"]["worktree"]
 type CoordinatorSchema = MissionSchema["properties"]["coordinator"]
 type TotalSchema = MissionSchema["properties"]["total"]
+type ListSchema = typeof missionListOutputSchema
+type SummarySchema = typeof missionSummarySchema
+type DetailSchema = typeof missionDetailOutputSchema
+type SummaryFinalSchema = NonNullable<SummarySchema["properties"]["final"]>
 
 /** The contract is the backend's own exported type, with no GUI shims. */
 type _MissionsOutputMatchesBackend = Assert<Equal<MissionsOutput, BackendMissionsOutput>>
 type _MissionTimelineMatchesBackend = Assert<Equal<MissionTimeline, BackendMissionTimeline>>
+type _MissionSummaryMatchesBackend = Assert<Equal<MissionSummary, BackendMissionSummary>>
+type _MissionListOutputMatchesBackend = Assert<Equal<MissionListOutput, BackendMissionListOutput>>
+type _MissionDetailOutputMatchesBackend = Assert<
+  Equal<MissionDetailOutput, BackendMissionDetailOutput>
+>
 type _OrderMatchesBackend = Assert<Equal<TimelineOrder, BackendTimelineOrder>>
 type _RunMatchesBackend = Assert<Equal<TimelineRun, BackendTimelineRun>>
 type _TotalsMatchesBackend = Assert<Equal<TimelineTotals, BackendTimelineTotals>>
@@ -84,6 +106,14 @@ type _TotalFields = Assert<
 type _TotalSchemaFields = Assert<
   Equal<Exclude<Keys<TotalSchema>, keyof NonNullable<MissionTimeline["total"]>>, never>
 >
+type _SummaryFields = Assert<Equal<Exclude<keyof MissionSummary, Keys<SummarySchema>>, never>>
+type _SummarySchemaFields = Assert<Equal<Exclude<Keys<SummarySchema>, keyof MissionSummary>, never>>
+type _ListFields = Assert<Equal<Exclude<keyof MissionListOutput, Keys<ListSchema>>, never>>
+type _ListSchemaFields = Assert<Equal<Exclude<Keys<ListSchema>, keyof MissionListOutput>, never>>
+type _DetailFields = Assert<Equal<Exclude<keyof MissionDetailOutput, Keys<DetailSchema>>, never>>
+type _DetailSchemaFields = Assert<Equal<Exclude<Keys<DetailSchema>, keyof MissionDetailOutput>, never>>
+type _RevisionIsString = Assert<Equal<NonNullable<MissionTimeline["revision"]>, string>>
+type _SummaryRevisionIsString = Assert<Equal<MissionSummary["revision"], string>>
 
 /** Enum values stay in lockstep with the published schema. */
 type _MissionState = Assert<Equal<MissionTimeline["state"], EnumValues<MissionSchema["properties"]["state"]>>>
@@ -131,9 +161,30 @@ type _CoordinatorCostBasis = Assert<
     EnumValues<CoordinatorSchema["properties"]["costBasis"]>
   >
 >
+type _SummaryState = Assert<
+  Equal<MissionSummary["state"], EnumValues<SummarySchema["properties"]["state"]>>
+>
+type _SummaryIsolation = Assert<
+  Equal<NonNullable<MissionSummary["isolation"]>, EnumValues<SummarySchema["properties"]["isolation"]>>
+>
+type _SummaryFinalOutcome = Assert<
+  Equal<
+    NonNullable<MissionSummary["final"]>["outcome"],
+    EnumValues<SummaryFinalSchema["properties"]["outcome"]>
+  >
+>
+type _SummaryTotalMatchesTimeline = Assert<
+  Equal<NonNullable<MissionSummary["total"]>, NonNullable<MissionTimeline["total"]>>
+>
 
 /** The RPC still exposes the method and both change events the panel follows. */
 type _MissionsMethod = Assert<Equal<Extract<"missions", keyof typeof Orca["methods"]>, "missions">>
+type _MissionListMethod = Assert<
+  Equal<Extract<"missionList", keyof typeof Orca["methods"]>, "missionList">
+>
+type _MissionDetailMethod = Assert<
+  Equal<Extract<"missionDetail", keyof typeof Orca["methods"]>, "missionDetail">
+>
 type _MissionEvents = Assert<
   Equal<
     Extract<"missionChanged" | "changed", keyof typeof Orca["events"]>,
@@ -171,5 +222,44 @@ describe("GUI mission contract", () => {
       required: ["mainSessionID"],
       additionalProperties: false,
     })
+  })
+
+  test("exposes the additive missionList and missionDetail methods", () => {
+    expect(Orca.methods.missionList.output).toBe(missionListOutputSchema)
+    expect(Orca.methods.missionList.input).toEqual({
+      type: "object",
+      properties: { mainSessionID: { type: "string" } },
+      required: ["mainSessionID"],
+      additionalProperties: false,
+    })
+    expect(Orca.methods.missionDetail.output).toBe(missionDetailOutputSchema)
+    expect(Orca.methods.missionDetail.input).toEqual({
+      type: "object",
+      properties: {
+        mainSessionID: { type: "string" },
+        missionID: { type: "string" },
+      },
+      required: ["mainSessionID", "missionID"],
+      additionalProperties: false,
+    })
+    expect(missionDetailOutputSchema.properties.mission).toBe(missionTimelineSchema)
+  })
+
+  test("the list summary schema requires the summary fields and forbids extras", () => {
+    expect(missionSummarySchema.required).toEqual([
+      "id",
+      "goal",
+      "state",
+      "createdAt",
+      "updatedAt",
+      "revision",
+    ])
+    expect(missionListOutputSchema.required).toEqual(["missions"])
+    expect(missionListOutputSchema.additionalProperties).toBe(false)
+    expect(missionDetailOutputSchema.additionalProperties).toBe(false)
+    expect("required" in missionDetailOutputSchema).toBe(false)
+    expect(missionSummarySchema.properties.total).toBe(
+      missionsOutputSchema.properties.missions.items.properties.total,
+    )
   })
 })

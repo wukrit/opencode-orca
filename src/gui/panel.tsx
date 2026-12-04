@@ -5,12 +5,19 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  createUniqueId,
   onCleanup,
+  onMount,
   type JSX,
 } from "solid-js"
-import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
-import type { MissionTimeline } from "./contract.ts"
-import { createRunController, type RunClient } from "./controller.ts"
+import { createStore, reconcile } from "solid-js/store"
+import { usePanel, usePlugin, type MountedSession } from "@opencode/plugin/gui"
+import type { MissionSummary, MissionTimeline } from "./contract.ts"
+import {
+  createRunController,
+  type RunClient,
+  type RunPanelState,
+} from "./controller.ts"
 import {
   formatCoordinatorCost,
   formatDuration,
@@ -20,6 +27,7 @@ import {
   formatUsage,
   truncateMiddle,
 } from "./format.ts"
+import { LAYOUT_CSS_VARIABLES, SCROLL_END_SLOP_PX } from "./layout.ts"
 import {
   EVENT_ROW_GAP,
   buildTimeline,
@@ -27,14 +35,14 @@ import {
   laneRailX,
   overflowBadgeLeft,
   overflowBadgeWidth,
-  pickMission,
-  pickPinnedMission,
+  pickMissionSummary,
   timelineLayout,
   wakeupConnector,
   workerBarLeft,
   workerOutcome,
   type LaneHeader,
   type TimelineEvent,
+  type TimelineModel,
   type TimelineWait,
   type TimelineWorkerBar,
 } from "./timeline-model.ts"
@@ -63,13 +71,19 @@ export interface PanelPlugin {
 }
 
 export interface MissionPanelContentProps {
-  missions: readonly MissionTimeline[]
+  missions: readonly MissionSummary[]
   missionsTruncated?: boolean
   partial?: boolean
   loading: boolean
   error: string
   now: number
   selectedMissionID?: string
+  /** Scopes per-mission scroll memory; a session change clears it. */
+  sessionID?: string
+  detail?: MissionTimeline
+  detailLoading?: boolean
+  detailPartial?: boolean
+  detailError?: string
   plugin: PanelPlugin
   onSelectMission(id: string): void
   onRetry(): void
@@ -129,10 +143,7 @@ function roleLabel(role: string, plugin: PanelPlugin): string {
 
 function laneModelText(header: LaneHeader, plugin: PanelPlugin): string {
   if (header.model.kind === "unknown") return plugin.t("model.unknown")
-  const base =
-    header.model.kind === "mixed"
-      ? plugin.t("model.mixed")
-      : header.model.name
+  const base = header.model.kind === "mixed" ? plugin.t("model.mixed") : header.model.name
   return header.model.someUnknown ? `${base}, ${plugin.t("model.someUnknown")}` : base
 }
 
@@ -214,17 +225,114 @@ function eventTone(event: TimelineEvent): string {
   return "muted"
 }
 
+function summaryCost(summary: MissionSummary | undefined, plugin: PanelPlugin): string {
+  return formatMissionTotalCost(summary?.total, (key, params) =>
+    plugin.t(key, params),
+  )
+}
+
+interface EventText {
+  main: string
+  detail?: string
+  title?: string
+}
+
+/**
+ * Event copy as plain strings. Keeping the row's DOM structure static and
+ * letting only these strings update means an unchanged event's label is not
+ * recreated when another part of the mission changes.
+ */
+function eventText(
+  event: TimelineEvent,
+  model:
+    | { orders: Map<string, TimelineWorkerBar>; decisions: Map<string, { question: string }> }
+    | undefined,
+  plugin: PanelPlugin,
+  narrow: boolean,
+): EventText {
+  switch (event.kind) {
+    case "delegated":
+      return { main: plugin.t("event.delegated") }
+    case "dispatched":
+      return { main: dispatchLabel(event, plugin) }
+    case "returned": {
+      const bar = event.orderID ? model?.orders.get(event.orderID) : undefined
+      return {
+        main: plugin.t("event.returned"),
+        ...(bar ? { detail: bar.goal, title: bar.goal } : {}),
+      }
+    }
+    case "verify": {
+      if (event.fanout) {
+        return {
+          main: narrow ? plugin.t("event.fanoutShort") : plugin.t("event.fanout"),
+          ...(event.verdict !== undefined ? { detail: verdictLabel(event.verdict, plugin) } : {}),
+        }
+      }
+      return {
+        main: plugin.t("event.verify"),
+        detail: verdictLabel(event.verdict, plugin),
+      }
+    }
+    case "decision-asked": {
+      const decision = event.decisionID ? model?.decisions.get(event.decisionID) : undefined
+      return {
+        main: plugin.t("event.decisionAsked"),
+        ...(decision ? { detail: decision.question, title: decision.question } : {}),
+      }
+    }
+    case "decision-answered":
+      return { main: plugin.t("event.decisionAnswered") }
+    case "resumed":
+      return { main: plugin.t("event.resumed") }
+    case "stalled":
+      return { main: plugin.t("event.stalled") }
+    case "failed":
+      return { main: plugin.t("event.failed") }
+    case "final":
+      return { main: plugin.t("event.final"), detail: verdictLabel(event.outcome, plugin) }
+  }
+}
+
+/** The always-mounted timeline shell while a detail loads or none is selected. */
+const EMPTY_TIMELINE: TimelineModel = {
+  missionID: "",
+  events: [],
+  bars: [],
+  waits: [],
+  headers: [],
+  scale: { points: [], top: 0, toY: () => 0 },
+  lastEventAt: 0,
+  lastEventY: 0,
+  height: 0,
+  columns: 0,
+  overflowCount: 0,
+  eventsTruncated: 0,
+}
+
 export function MissionPanelView(props: MissionPanelContentProps) {
   const plugin = () => props.plugin
   const UiIcon = (iconProps: Parameters<PanelUi["Icon"]>[0]) => props.plugin.ui.Icon(iconProps)
   const UiLoader = (loaderProps: Parameters<PanelUi["Loader"]>[0]) => props.plugin.ui.Loader(loaderProps)
   const UiButton = (buttonProps: Parameters<PanelUi["Button"]>[0]) => props.plugin.ui.Button(buttonProps)
-  const selected = createMemo(() => pickMission(props.missions, props.selectedMissionID))
-  // The model only rebuilds when the mission changes. The live now marker is a
-  // separate position calculated from the model's scale, so the 15s tick never
-  // recreates event or worker rows.
-  const context = createMemo(() => {
-    const mission = selected()
+
+  const [missionRows, setMissionRows] = createStore<MissionSummary[]>([])
+  createEffect(() => {
+    setMissionRows(reconcile([...props.missions], { key: "id" }))
+  })
+
+  const selectedSummary = createMemo(() => pickMissionSummary(missionRows, props.selectedMissionID))
+  const detailMission = createMemo(() => {
+    const detail = props.detail
+    if (!detail) return undefined
+    if (props.selectedMissionID !== undefined && detail.id !== props.selectedMissionID) return undefined
+    return detail
+  })
+  // The view model only rebuilds when the selected mission's detail changes.
+  // Summaries are not part of it, so a non-selected mission's cost update does
+  // not touch the timeline.
+  const viewModel = createMemo(() => {
+    const mission = detailMission()
     if (!mission) return undefined
     const orders = new Map<string, TimelineWorkerBar>()
     const timeline = buildTimeline(mission, { now: mission.updatedAt })
@@ -232,8 +340,25 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     const decisions = new Map(mission.decisions.map((decision) => [decision.id, decision]))
     return { mission, timeline, orders, decisions }
   })
-  const liveNowY = createMemo(() => {
-    const current = context()
+  // Rows are stores fed by reconcile(key: "id"), and every list is rendered by
+  // keyed <For>. An unchanged mission row or timeline event keeps its object
+  // identity, so its DOM node is patched only when a field really changed.
+  const [eventRows, setEventRows] = createStore<TimelineEvent[]>([])
+  const [barRows, setBarRows] = createStore<TimelineWorkerBar[]>([])
+  const [waitRows, setWaitRows] = createStore<TimelineWait[]>([])
+  createEffect(() => {
+    setEventRows(reconcile(viewModel()?.timeline.events ?? [], { key: "id" }))
+  })
+  createEffect(() => {
+    setBarRows(reconcile(viewModel()?.timeline.bars ?? [], { key: "id" }))
+  })
+  createEffect(() => {
+    setWaitRows(reconcile(viewModel()?.timeline.waits ?? [], { key: "id" }))
+  })
+
+  const hasModel = createMemo(() => viewModel() !== undefined)
+  const columns = createMemo(() => viewModel()?.timeline.columns ?? 0)
+  const liveNowY = createMemo(() => {    const current = viewModel()
     if (!current || current.mission.state !== "running") return undefined
     return Math.max(
       current.timeline.scale.toY(props.now),
@@ -241,37 +366,56 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     )
   })
   const timelineHeight = createMemo(() => {
-    const current = context()
+    const current = viewModel()
     if (!current) return 0
     const nowY = liveNowY()
     return Math.max(current.timeline.height, nowY === undefined ? 0 : nowY + 18)
   })
-  // The rail gutter is derived from the real panel width: a 20px pitch floor in
-  // the sidebar and a 34px cap that uses the room of a wide panel.
+
+  // The rail gutter is derived from the real timeline width: a 20px pitch floor
+  // in the sidebar and a 34px cap that uses the room of a wide panel. The
+  // timeline region has a stable scrollbar gutter, so clientWidth never jumps
+  // when the scrollbar appears and the sticky lane headers stay aligned.
   const [measuredWidth, setMeasuredWidth] = createSignal(0)
+  const [timelineClientHeight, setTimelineClientHeight] = createSignal(0)
+  const [shortPanel, setShortPanel] = createSignal(false)
+  const missionsTitleID = createUniqueId()
+  let panelObserver: ResizeObserver | undefined
+  const observePanel = (element: HTMLDivElement | undefined) => {
+    panelObserver?.disconnect()
+    panelObserver = undefined
+    if (!element) return
+    const update = () => setShortPanel(element.clientHeight < 330)
+    update()
+    panelObserver = new ResizeObserver(update)
+    panelObserver.observe(element)
+  }
+  onCleanup(() => panelObserver?.disconnect())
   let timelineObserver: ResizeObserver | undefined
-  // A ref callback observes the timeline whenever it mounts, not only on the
-  // first render: the panel often mounts empty and receives missions later.
+  let timelineRegionElement: HTMLDivElement | undefined
   const observeTimeline = (element: HTMLDivElement | undefined) => {
+    timelineRegionElement = element
     timelineObserver?.disconnect()
     timelineObserver = undefined
     if (!element) return
-    const update = () => setMeasuredWidth(element.clientWidth)
+    const update = () => {
+      setMeasuredWidth(element.clientWidth)
+      setTimelineClientHeight(element.clientHeight)
+    }
     update()
     timelineObserver = new ResizeObserver(update)
     timelineObserver.observe(element)
   }
   onCleanup(() => timelineObserver?.disconnect())
+
   const layout = createMemo(() => {
-    const current = context()
-    return timelineLayout(measuredWidth() || 260, current?.timeline.columns ?? 0)
+    return timelineLayout(measuredWidth() || 260, columns())
   })
   const labelLeft = createMemo(() => layout().labelLeft)
   /** A returned event sits on the sub-column of its own bar, not always column 0. */
   const eventNodeCenter = (event: TimelineEvent): number => {
     if (event.lane !== "workers") return laneRailX(layout(), event.lane)
-    const bar = event.orderID ? context()?.orders.get(event.orderID) : undefined
-    return workerBarLeft(layout(), bar?.column ?? 0) + layout().barWidth / 2
+    return workerBarLeft(layout(), event.nodeColumn ?? 0) + layout().barWidth / 2
   }
   const eventNodeLeft = (event: TimelineEvent) => eventNodeCenter(event) - layout().nodeSize / 2
   const eventLink = (event: TimelineEvent): { left: number; width: number; dir: "left" | "right" } | undefined => {
@@ -296,79 +440,146 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     }
   }
 
+  // ── Mission list scrolling ────────────────────────────────────────
+  let missionsScroll: HTMLDivElement | undefined
+  let scrolledSelection: string | undefined
+  createEffect(() => {
+    const id = props.selectedMissionID
+    if (id === undefined) {
+      scrolledSelection = undefined
+      return
+    }
+    // Only a selection change or the first load moves the list; later refreshes
+    // never yank the user's scroll position.
+    if (id === scrolledSelection) return
+    scrolledSelection = id
+    queueMicrotask(() => {
+      const container = missionsScroll
+      if (!container) return
+      const row = container.querySelector<HTMLElement>('[data-selected="true"]')
+      row?.scrollIntoView({ block: "nearest", inline: "nearest" })
+    })
+  })
+
+  // ── Timeline scrolling: per-mission position, stick to the running end ──
+  const scrollState = new Map<string, { top: number; follow: boolean }>()
+  let scrollSession: string | undefined
+  let restoredMission: string | undefined
+  createEffect(() => {
+    const session = props.sessionID
+    if (session === scrollSession) return
+    scrollSession = session
+    scrollState.clear()
+    restoredMission = undefined
+  })
+  const onTimelineScroll = () => {
+    const element = timelineRegionElement
+    const id = props.selectedMissionID
+    if (!element || id === undefined) return
+    const nearEnd =
+      element.scrollHeight - element.scrollTop - element.clientHeight <= SCROLL_END_SLOP_PX
+    scrollState.set(id, { top: element.scrollTop, follow: nearEnd })
+  }
+  createEffect(() => {
+    const id = props.selectedMissionID
+    if (id === undefined) {
+      restoredMission = undefined
+      return
+    }
+    const mission = detailMission()
+    // Wait for the real detail: restoring against the empty shell would record
+    // follow:false and lose the end position before the timeline arrives.
+    if (mission === undefined || mission.id !== id) return
+    if (id === restoredMission) return
+    restoredMission = id
+    queueMicrotask(() => {
+      const element = timelineRegionElement
+      if (!element) return
+      const saved = scrollState.get(id)
+      if (saved) {
+        element.scrollTop = saved.top
+        return
+      }
+      const follow = mission.state === "running" || mission.state === "needs-decision"
+      element.scrollTop = follow ? element.scrollHeight : 0
+      scrollState.set(id, { top: element.scrollTop, follow })
+    })
+  })
+  createEffect(() => {
+    // Read the height and the live tick so an appended event or a running clock
+    // follows the end; a user who scrolled away has follow=false and is never yanked.
+    void timelineHeight()
+    // A details open/close or a panel resize changes the timeline viewport
+    // without changing its content height; follow the end again in that case.
+    void timelineClientHeight()
+    void props.now
+    const id = props.selectedMissionID
+    if (id === undefined) return
+    queueMicrotask(() => {
+      const element = timelineRegionElement
+      if (!element) return
+      if (scrollState.get(id)?.follow) element.scrollTop = element.scrollHeight
+    })
+  })
+
+  const [goalExpanded, setGoalExpanded] = createSignal(false)
+  const [workersOpen, setWorkersOpen] = createSignal(false)
+  let goalMission: string | undefined
+  createEffect(() => {
+    const id = detailMission()?.id ?? selectedSummary()?.id
+    if (id === goalMission) return
+    goalMission = id
+    setGoalExpanded(false)
+    setWorkersOpen(false)
+  })
+
+  /** Arrow/Page/Home/End scroll the expanded goal, which is a focusable button. */
+  const scrollGoalBy = (event: KeyboardEvent) => {
+    if (!goalExpanded()) return
+    const text = (event.currentTarget as HTMLElement).querySelector<HTMLElement>(
+      ".orca-goal-text",
+    )
+    if (!text) return
+    const page = Math.max(16, text.clientHeight - 16)
+    switch (event.key) {
+      case "ArrowDown":
+        text.scrollTop += 16
+        break
+      case "ArrowUp":
+        text.scrollTop -= 16
+        break
+      case "PageDown":
+        text.scrollTop += page
+        break
+      case "PageUp":
+        text.scrollTop -= page
+        break
+      case "Home":
+        text.scrollTop = 0
+        break
+      case "End":
+        text.scrollTop = text.scrollHeight
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+  }
+
   const openWorker = (bar: TimelineWorkerBar) => {
     if (canOpenWorker(bar)) props.onOpenSession(bar.childSessionID!)
   }
 
-  const eventLabel = (event: TimelineEvent): JSX.Element => {
-    const current = context()
-    if (!current) return null
-    const p = plugin()
-    switch (event.kind) {
-      case "delegated":
-        return <span class="orca-event-text">{p.t("event.delegated")}</span>
-      case "dispatched":
-        return <span class="orca-event-text">{dispatchLabel(event, p)}</span>
-      case "returned": {
-        const bar = event.orderID ? current.orders.get(event.orderID) : undefined
-        return (
-          <span class="orca-event-text" title={bar?.goal}>
-            {p.t("event.returned")}
-            <Show when={bar}>
-              <span class="orca-event-detail"> · {bar!.goal}</span>
-            </Show>
-          </span>
-        )
-      }
-      case "verify": {
-        if (event.fanout) {
-          const label =
-            (measuredWidth() || 260) < 300
-              ? p.t("event.fanoutShort")
-              : p.t("event.fanout")
-          return (
-            <span class="orca-event-text">
-              {label}
-              <Show when={event.verdict !== undefined}>
-                <span class="orca-event-detail"> · {verdictLabel(event.verdict, p)}</span>
-              </Show>
-            </span>
-          )
-        }
-        return (
-          <span class="orca-event-text">
-            {p.t("event.verify")}
-            <span class="orca-event-detail"> · {verdictLabel(event.verdict, p)}</span>
-          </span>
-        )
-      }
-      case "decision-asked": {
-        const decision = event.decisionID ? current.decisions.get(event.decisionID) : undefined
-        return (
-          <span class="orca-event-text" title={decision?.question}>
-            {p.t("event.decisionAsked")}
-            <Show when={decision}>
-              <span class="orca-event-detail"> · {decision!.question}</span>
-            </Show>
-          </span>
-        )
-      }
-      case "decision-answered":
-        return <span class="orca-event-text">{p.t("event.decisionAnswered")}</span>
-      case "resumed":
-        return <span class="orca-event-text">{p.t("event.resumed")}</span>
-      case "stalled":
-        return <span class="orca-event-text">{p.t("event.stalled")}</span>
-      case "failed":
-        return <span class="orca-event-text">{p.t("event.failed")}</span>
-      case "final":
-        return (
-          <span class="orca-event-text">
-            {p.t("event.final")}
-            <span class="orca-event-detail"> · {verdictLabel(event.outcome, p)}</span>
-          </span>
-        )
-    }
+  const eventLabelText = (event: TimelineEvent): EventText =>
+    eventText(event, viewModel(), plugin(), (measuredWidth() || 260) < 300)
+
+  const allUsage = (usage: ReturnType<typeof formatUsage>, p: PanelPlugin, parts: string[]) => {
+    if (!usage) return
+    if (usage.input !== undefined) parts.push(`${p.t("tokens.in")} ${usage.input}`)
+    if (usage.output !== undefined) parts.push(`${p.t("tokens.out")} ${usage.output}`)
+    if (usage.reasoning !== undefined) parts.push(`${p.t("tokens.reasoning")} ${usage.reasoning}`)
+    if (usage.cacheRead !== undefined) parts.push(`${p.t("tokens.cached")} ${usage.cacheRead}`)
+    if (usage.cacheWrite !== undefined) parts.push(`${p.t("tokens.cacheWrite")} ${usage.cacheWrite}`)
   }
 
   const workerMeta = (bar: TimelineWorkerBar): string[] => {
@@ -392,15 +603,6 @@ export function MissionPanelView(props: MissionPanelContentProps) {
     return parts
   }
 
-  const allUsage = (usage: ReturnType<typeof formatUsage>, p: PanelPlugin, parts: string[]) => {
-    if (!usage) return
-    if (usage.input !== undefined) parts.push(`${p.t("tokens.in")} ${usage.input}`)
-    if (usage.output !== undefined) parts.push(`${p.t("tokens.out")} ${usage.output}`)
-    if (usage.reasoning !== undefined) parts.push(`${p.t("tokens.reasoning")} ${usage.reasoning}`)
-    if (usage.cacheRead !== undefined) parts.push(`${p.t("tokens.cached")} ${usage.cacheRead}`)
-    if (usage.cacheWrite !== undefined) parts.push(`${p.t("tokens.cacheWrite")} ${usage.cacheWrite}`)
-  }
-
   const barTitle = (bar: TimelineWorkerBar): string => {
     const p = plugin()
     const status = workerStatus(bar, p)
@@ -417,20 +619,25 @@ export function MissionPanelView(props: MissionPanelContentProps) {
   return (
     <div
       class="orca-run"
+      ref={observePanel}
+      style={LAYOUT_CSS_VARIABLES}
       role="region"
       aria-label={plugin().t("panel.title")}
       aria-busy={props.loading}
+      data-short-panel={shortPanel() ? "true" : undefined}
+      data-details-open={workersOpen() ? "true" : undefined}
+      data-missions-min={missionRows.length > 2 ? "true" : undefined}
     >
       <header class="orca-header">
         <h1 class="orca-title">{plugin().t("panel.title")}</h1>
         <span class="orca-header-spacer" />
-        <Show when={props.loading && props.missions.length > 0}>
+        <Show when={props.loading && missionRows.length > 0}>
           <UiLoader size="small" class="orca-refreshing" />
         </Show>
       </header>
 
       <Show when={props.error}>
-        <div class="orca-error" role="alert">
+        <div class="orca-error" role="alert" title={props.error}>
           <UiIcon name="circle-exclamation" size="small" />
           <span class="orca-error-text">{props.error}</span>
           <UiButton variant="neutral" size="small" busy={props.loading} onClick={props.onRetry}>
@@ -439,14 +646,14 @@ export function MissionPanelView(props: MissionPanelContentProps) {
         </div>
       </Show>
 
-      <Show when={props.loading && props.missions.length === 0 && !props.error}>
+      <Show when={props.loading && missionRows.length === 0 && !props.error}>
         <div class="orca-loading" role="status">
           <UiLoader size="small" />
           <span>{plugin().t("status.loading")}</span>
         </div>
       </Show>
 
-      <Show when={!props.loading && !props.error && props.missions.length === 0}>
+      <Show when={!props.loading && !props.error && missionRows.length === 0}>
         <div class="orca-empty">
           <UiIcon name="sessions-stack" size="large" />
           <p class="orca-empty-title">{plugin().t("empty.title")}</p>
@@ -454,55 +661,67 @@ export function MissionPanelView(props: MissionPanelContentProps) {
         </div>
       </Show>
 
-      <Show when={props.missions.length > 0}>
-        <section class="orca-missions" aria-labelledby="orca-missions-title">
-          <div class="orca-section-head">
-            <h2 class="orca-section-title" id="orca-missions-title">
-              {plugin().t("missions.title")}
-            </h2>
-            <span class="orca-section-count">{props.missions.length}</span>
-            <span class="orca-section-rule" />
-          </div>
-          <ul class="orca-mission-list">
-            <Index each={props.missions}>
-              {(mission) => {
-                const status = () => missionStatus(mission().state)
-                const cost = () => formatMissionTotalCost(mission().total, (key, params) => plugin().t(key, params))
-                return (
-                  <li>
-                    <button
-                      type="button"
-                      class="orca-mission"
-                      aria-pressed={selected()?.id === mission().id}
-                      title={mission().goal}
-                      onClick={() => props.onSelectMission(mission().id)}
-                    >
-                      <span class="orca-mission-state" data-tone={status().tone}>
-                        <span class="orca-glyph" aria-hidden="true">
-                          {status().glyph}
+      <Show when={missionRows.length > 0}>
+        <section class="orca-missions" role="region" aria-labelledby={missionsTitleID}>
+          <div
+            class="orca-missions-scroll"
+            ref={missionsScroll}
+            tabIndex={0}
+            role="group"
+            aria-label={plugin().t("missions.title")}
+            data-region="missions"
+          >
+            <div class="orca-section-head">
+              <h2 class="orca-section-title" id={missionsTitleID}>
+                {plugin().t("missions.title")}
+              </h2>
+              <span class="orca-section-count">{missionRows.length}</span>
+              <span class="orca-section-rule" />
+            </div>
+            <ul class="orca-mission-list">
+              <For each={missionRows}>
+                {(mission) => {
+                  const status = () => missionStatus(mission.state)
+                  const cost = () => summaryCost(mission, plugin())
+                  const selected = () => props.selectedMissionID === mission.id
+                  return (
+                    <li>
+                      <button
+                        type="button"
+                        class="orca-mission"
+                        data-selected={selected() ? "true" : undefined}
+                        aria-current={selected() ? "true" : undefined}
+                        title={mission.goal}
+                        onClick={() => props.onSelectMission(mission.id)}
+                      >
+                        <span class="orca-mission-state" data-tone={status().tone}>
+                          <span class="orca-glyph" aria-hidden="true">
+                            {status().glyph}
+                          </span>
+                          <span>{plugin().t(status().key)}</span>
                         </span>
-                        <span>{plugin().t(status().key)}</span>
-                      </span>
-                      <span class="orca-mission-goal">{mission().goal}</span>
-                      <span class="orca-mission-cost" title={cost()}>
-                        {cost()}
-                      </span>
-                    </button>
-                  </li>
-                )
-              }}
-            </Index>
-          </ul>
+                        <span class="orca-mission-goal">{mission.goal}</span>
+                        <span class="orca-mission-cost" title={cost()}>
+                          {cost()}
+                        </span>
+                      </button>
+                    </li>
+                  )
+                }}
+              </For>
+            </ul>
+          </div>
         </section>
       </Show>
 
-      <Show when={context()}>
-        {(current) => {
-          const mission = () => current().mission
-          const timeline = () => current().timeline
-          const cost = () => formatMissionTotalCost(mission().total, (key, params) => plugin().t(key, params))
-          const worktree = () =>
-            mission().isolation === "worktree" ? mission().worktree : undefined
+      <Show when={selectedSummary()}>
+        {(summary) => {
+          const current = () => viewModel()
+          const detail = () => detailMission()
+          const missionTotal = () =>
+            detail()?.total !== undefined ? detail()!.total : summary().total
+          const cost = () => formatMissionTotalCost(missionTotal(), (key, params) => plugin().t(key, params))
+          const worktree = () => (detail()?.isolation === "worktree" ? detail()?.worktree : undefined)
           const worktreePath = () => {
             const tree = worktree()
             if (!tree) return ""
@@ -521,33 +740,60 @@ export function MissionPanelView(props: MissionPanelContentProps) {
             return parts.join(", ")
           }
           const coordinatorCost = () =>
-            formatCoordinatorCost(mission().coordinator, (key, params) => plugin().t(key, params))
+            formatCoordinatorCost(detail()?.coordinator, (key, params) => plugin().t(key, params))
           const hintParts = () => {
             const parts: string[] = []
-            if (mission().decisionsTruncated) parts.push(plugin().t("hint.decisions"))
-            if (mission().runs.some((run) => run.ordersTruncated)) parts.push(plugin().t("hint.orders"))
-            if (mission().runsTruncated) parts.push(plugin().t("hint.runs"))
+            const timeline = current()?.timeline
+            if (detail()?.decisionsTruncated) parts.push(plugin().t("hint.decisions"))
+            if (detail()?.runs.some((run) => run.ordersTruncated)) parts.push(plugin().t("hint.orders"))
+            if (detail()?.runsTruncated) parts.push(plugin().t("hint.runs"))
             if (props.missionsTruncated) parts.push(plugin().t("hint.missions"))
-            if (mission().partial || props.partial) parts.push(plugin().t("hint.partial"))
-            if (timeline().eventsTruncated > 0) {
-              parts.push(plugin().plural("hint.events", timeline().eventsTruncated))
+            if (detail()?.partial || props.partial || props.detailPartial) parts.push(plugin().t("hint.partial"))
+            if (timeline !== undefined && timeline.eventsTruncated > 0) {
+              parts.push(plugin().plural("hint.events", timeline.eventsTruncated))
             }
             return parts
           }
+          const state = () => missionStatus(detail()?.state ?? summary().state)
+          const goal = () => detail()?.goal ?? summary().goal
           return (
-            <section class="orca-detail" aria-label={plugin().t("mission.aria", { goal: mission().goal })}>
-              <div class="orca-mission-head">
-                <span class="orca-mission-state" data-tone={missionStatus(mission().state).tone}>
+            <section
+              class="orca-detail"
+              role="region"
+              aria-label={plugin().t("mission.aria", { goal: goal() })}
+            >
+              <div
+                class="orca-detail-head"
+                tabIndex={0}
+                role="group"
+                aria-label={plugin().t("mission.aria", { goal: goal() })}
+              >
+                <div class="orca-mission-head">
+                <span class="orca-mission-state" data-tone={state().tone}>
                   <span class="orca-glyph" aria-hidden="true">
-                    {missionStatus(mission().state).glyph}
+                    {state().glyph}
                   </span>
-                  <span>{plugin().t(missionStatus(mission().state).key)}</span>
+                  <span>{plugin().t(state().key)}</span>
                 </span>
                 <span class="orca-mission-cost" title={cost()}>
                   {cost()}
                 </span>
               </div>
-              <p class="orca-goal">{mission().goal}</p>
+              <button
+                type="button"
+                class="orca-goal"
+                aria-expanded={goalExpanded()}
+                title={goal()}
+                onClick={() => setGoalExpanded((value) => !value)}
+                onKeyDown={scrollGoalBy}
+              >
+                <span class="orca-goal-text" data-expanded={goalExpanded() ? "true" : undefined}>
+                  {goal()}
+                </span>
+                <span class="orca-goal-more" aria-hidden="true">
+                  {goalExpanded() ? "⌃" : "⌄"}
+                </span>
+              </button>
 
               <Show when={worktree()}>
                 <p class="orca-worktree" title={worktreeText()} aria-label={worktreeText()}>
@@ -571,38 +817,41 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                 </p>
               </Show>
 
-              <Show when={mission().coordinator}>
+              <Show when={detail()?.coordinator}>
                 <p class="orca-coordinator-cost" title={coordinatorCost()} aria-label={coordinatorCost()}>
                   <span class="orca-coordinator-label">{plugin().t("cost.coordinator")}</span>
                   <span class="orca-coordinator-value">{coordinatorCost()}</span>
                 </p>
               </Show>
 
-              <Show when={timeline().bars.length > 0}>
-                <details class="orca-workers">
+              <Show when={barRows.length > 0}>
+                <details
+                  class="orca-workers"
+                  onToggle={(event) => setWorkersOpen(event.currentTarget.open)}
+                >
                   <summary>
                     <span class="orca-workers-summary">
-                      {plugin().plural("workers", timeline().bars.length)}
+                      {plugin().plural("workers", barRows.length)}
                     </span>
                     <span class="orca-summary-hint">{plugin().t("workers.detail")}</span>
                     <span class="orca-disclosure-chevron" aria-hidden="true">⌄</span>
                   </summary>
-                  <ul class="orca-worker-list">
-                    <Index each={timeline().bars}>
-                      {(barItem) => {
-                        const bar = () => barItem()
-                        const status = () => workerStatus(bar(), plugin())
+                  <ul class="orca-worker-list" data-region="workers" tabIndex={0} role="group" aria-label={plugin().plural("workers", barRows.length)}>
+                    <For each={barRows}>
+                      {(bar) => {
+                        const status = () => workerStatus(bar, plugin())
+                        const meta = createMemo(() => workerMeta(bar).join(" · "))
                         return (
                           <li>
                             <Show
-                              when={canOpenWorker(bar())}
+                              when={canOpenWorker(bar)}
                               fallback={
                                 <div class="orca-worker" aria-disabled="true">
-                                  <span class="orca-worker-goal">{bar().goal}</span>
+                                  <span class="orca-worker-goal">{bar.goal}</span>
                                   <span class="orca-worker-status" data-tone={status().tone}>
                                     {status().label}
                                   </span>
-                                  <span class="orca-worker-meta">{workerMeta(bar()).join(" · ")}</span>
+                                  <span class="orca-worker-meta">{meta()}</span>
                                   <span class="orca-worker-unavailable">
                                     {plugin().t("session.unavailable")}
                                   </span>
@@ -612,330 +861,397 @@ export function MissionPanelView(props: MissionPanelContentProps) {
                               <button
                                 type="button"
                                 class="orca-worker"
-                                title={`${bar().goal}\n${plugin().t("openChild")}`}
-                                onClick={() => openWorker(bar())}
+                                title={`${bar.goal}\n${plugin().t("openChild")}`}
+                                onClick={() => openWorker(bar)}
                               >
-                                <span class="orca-worker-goal">{bar().goal}</span>
+                                <span class="orca-worker-goal">{bar.goal}</span>
                                 <span class="orca-worker-status" data-tone={status().tone}>
                                   {status().label}
                                 </span>
-                                <span class="orca-worker-meta">{workerMeta(bar()).join(" · ")}</span>
+                                <span class="orca-worker-meta">{meta()}</span>
                               </button>
                             </Show>
                           </li>
                         )
                       }}
-                    </Index>
+                    </For>
                   </ul>
-                  <Show when={timeline().overflowCount > 0}>
+                  <Show when={current() && current()!.timeline.overflowCount > 0}>
                     <p class="orca-hint">
-                      {plugin().plural("workers.overflowHint", timeline().overflowCount)}
+                      {plugin().plural("workers.overflowHint", current()!.timeline.overflowCount)}
                     </p>
                   </Show>
                 </details>
               </Show>
 
-              <div
-                class="orca-lane-heads"
-                role="group"
-                aria-label={plugin().t("lanes.aria")}
-                style={{ height: `${timeline().headers.length * 24 + 2}px` }}
-              >
-                <Index each={timeline().headers}>
-                  {(headerItem, index) => {
-                    const header = () => headerItem()
-                    const modelText = () => laneModelText(header(), plugin())
-                    const label = () => `${plugin().t(`lane.${header().role}`)} · ${modelText()}`
-                    const headStyle = () => {
-                      const current = layout()
-                      const x = laneRailX(current, header().lane)
-                      return {
-                        top: `${index * 24}px`,
-                        left: `${x - 5}px`,
-                        "max-width": `${Math.max(48, (measuredWidth() || 260) - x + 5 - 4)}px`,
-                      }
-                    }
-                    const content = () => (
-                      <>
-                        <span class="orca-lane-swatch" data-lane={header().lane} aria-hidden="true" />
-                        <span class="orca-lane-role">{plugin().t(`lane.${header().role}`)}</span>
-                        <span class="orca-lane-model">{modelText()}</span>
-                        <span
-                          class="orca-lane-leader"
-                          aria-hidden="true"
-                          style={{
-                            height: `${(timeline().headers.length - 1 - index) * 24 + 11}px`,
-                          }}
-                        />
-                      </>
-                    )
-                    return (
-                      <Show
-                        when={header().lane === "coordinator"}
-                        fallback={
-                          <span
-                            class="orca-lane-head"
-                            data-lane={header().lane}
-                            style={headStyle()}
-                            title={label()}
-                          >
-                            {content()}
-                          </span>
-                        }
-                      >
-                        <button
-                          type="button"
-                          class="orca-lane-head orca-lane-button"
-                          data-lane={header().lane}
-                          style={headStyle()}
-                          title={`${label()}\n${plugin().t("openCoordinator")}`}
-                          aria-label={`${plugin().t("openCoordinator")} · ${label()}`}
-                          onClick={() => props.onOpenSession(mission().coordinatorSessionID)}
-                        >
-                          {content()}
-                        </button>
-                      </Show>
-                    )
-                  }}
-                </Index>
-              </div>
-
-              <div
-                class="orca-timeline"
-                ref={(element) => {
-                  observeTimeline(element)
-                }}
-                style={{ height: `${timelineHeight()}px` }}
-                role="group"
-                aria-label={plugin().t("timeline.aria")}
-              >
-                <span
-                  class="orca-workers-track"
-                  style={{
-                    left: `${layout().workerLaneLeft}px`,
-                    width: `${layout().workerLaneWidth}px`,
-                  }}
-                  aria-hidden="true"
-                />
-                <span
-                  class="orca-rail"
-                  data-lane="workers"
-                  style={{
-                    left: `${layout().workersX - layout().railWidths.workers / 2}px`,
-                    width: `${layout().railWidths.workers}px`,
-                  }}
-                  aria-hidden="true"
-                />
-                <span
-                  class="orca-rail"
-                  data-lane="main"
-                  style={{
-                    left: `${layout().mainX - layout().railWidths.main / 2}px`,
-                    width: `${layout().railWidths.main}px`,
-                  }}
-                  aria-hidden="true"
-                />
-                <span
-                  class="orca-rail"
-                  data-lane="coordinator"
-                  style={{
-                    left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
-                    width: `${layout().railWidths.coordinator}px`,
-                  }}
-                  aria-hidden="true"
-                />
-                <button
-                  type="button"
-                  class="orca-rail-hit"
-                  tabIndex={-1}
-                  style={{
-                    left: `${layout().coordinatorX - 10}px`,
-                    width: "20px",
-                  }}
-                  aria-label={`${plugin().t("openCoordinator")} · ${plugin().t("lane.coordinator")} · ${laneModelText(
-                    timeline().headers.find((header) => header.lane === "coordinator")!,
-                    plugin(),
-                  )}`}
-                  onClick={() => props.onOpenSession(mission().coordinatorSessionID)}
-                />
-
-                <For each={timeline().waits}>
-                  {(wait) => (
-                    <span
-                      class="orca-wait"
-                      data-kind={wait.kind}
-                      style={{
-                        top: `${wait.startY}px`,
-                        height: `${Math.max(4, wait.endY - wait.startY)}px`,
-                        left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
-                        width: `${layout().railWidths.coordinator}px`,
-                      }}
-                      title={`${waitLabel(wait, plugin())} · ${plugin().t("waiting.hint")}`}
-                      aria-hidden="true"
-                    >
-                      <Show when={wait.labelY !== undefined}>
-                        <span
-                          class="orca-wait-label"
-                          style={{
-                            top: `${wait.labelY! - wait.startY}px`,
-                            left: `${labelLeft() - layout().coordinatorX + layout().railWidths.coordinator / 2 - 3}px`,
-                            "max-width": `${Math.max(48, (measuredWidth() || 260) - labelLeft() - 4)}px`,
-                          }}
-                        >
-                          {waitLabel(wait, plugin())}
-                        </span>
-                      </Show>
-                    </span>
-                  )}
-                </For>
-
-                <ol class="orca-event-list" aria-label={plugin().t("timeline.events")}>
-                  <Index each={timeline().events}>
-                    {(eventItem) => {
-                      const event = () => eventItem()
-                      const link = () => eventLink(event())
-                      const wake = () => wakeupConnector(layout())
-                      return (
-                        <li class="orca-event-row" style={{ top: `${event().y}px` }}>
-                          <Show when={event().wakeup}>
-                            <span
-                              class="orca-wakeup"
-                              style={{
-                                left: `${wake().lineLeft}px`,
-                                width: `${wake().lineWidth}px`,
-                              }}
-                              aria-hidden="true"
-                            />
-                            <span
-                              class="orca-wakeup-arrow"
-                              style={{
-                                left: `${wake().arrowLeft}px`,
-                                "border-right-width": `${wake().arrowWidth}px`,
-                              }}
-                              aria-hidden="true"
-                            />
-                            <span
-                              class="orca-main-node"
-                              style={{
-                                left: `${layout().mainX - layout().wakeNodeSize / 2}px`,
-                                width: `${layout().wakeNodeSize}px`,
-                                height: `${layout().wakeNodeSize}px`,
-                              }}
-                              aria-hidden="true"
-                            />
-                          </Show>
-                          <Show when={link()}>
-                            <span
-                              class="orca-link"
-                              data-kind={event().kind}
-                              data-dir={link()!.dir}
-                              style={{
-                                left: `${link()!.left}px`,
-                                width: `${link()!.width}px`,
-                              }}
-                              aria-hidden="true"
-                            />
-                          </Show>
-                          <span
-                            class="orca-node"
-                            data-lane={event().lane}
-                            data-tone={eventTone(event())}
-                            style={{
-                              left: `${eventNodeLeft(event())}px`,
-                              width: `${layout().nodeSize}px`,
-                              height: `${layout().nodeSize}px`,
-                            }}
-                            aria-hidden="true"
-                          >
-                            {eventMark(event())}
-                          </span>
-                          <span class="orca-sr-only">{plugin().t(`lane.${event().lane}`)}: </span>
-                          <span
-                            class="orca-event"
-                            data-tone={eventTone(event())}
-                            data-lane={event().lane}
-                            style={{ left: `${labelLeft()}px` }}
-                          >
-                            {eventLabel(event())}
-                          </span>
-                          <Show when={event().wakeup}>
-                            <span class="orca-sr-only">
-                              {" "}
-                              · {plugin().t("event.wakesMain")}
-                            </span>
-                          </Show>
-                        </li>
-                      )
-                    }}
-                  </Index>
-                </ol>
-
-                <Index each={timeline().bars}>
-                  {(barItem) => {
-                    const bar = () => barItem()
-                    const status = () => workerStatus(bar(), plugin())
-                    return (
-                      <button
-                        type="button"
-                        class="orca-bar"
-                        tabIndex={-1}
-                        aria-hidden="true"
-                        data-tone={status().tone}
-                        data-status={bar().status}
-                        data-overflow={bar().overflow ? "true" : undefined}
-                        style={{
-                          top: `${bar().startY}px`,
-                          height: `${Math.max(3, bar().endY - bar().startY)}px`,
-                          left: `${workerBarLeft(layout(), bar().column)}px`,
-                          width: `${layout().barWidth}px`,
-                        }}
-                        disabled={!canOpenWorker(bar())}
-                        title={barTitle(bar())}
-                        onClick={() => openWorker(bar())}
-                      />
-                    )
-                  }}
-                </Index>
-
-                <Show when={timeline().overflowCount > 0}>
-                  <span
-                    class="orca-overflow"
-                    role="img"
-                    aria-label={plugin().plural("workers.overflowHint", timeline().overflowCount)}
-                    title={plugin().plural("workers.overflowHint", timeline().overflowCount)}
-                    style={{
-                      top: `${Math.max(0, (timeline().overflowY ?? 0) - 20)}px`,
-                      left: `${overflowBadgeLeft(layout(), timeline().overflowCount)}px`,
-                      width: `${overflowBadgeWidth(timeline().overflowCount)}px`,
-                    }}
-                  >
-                    +{timeline().overflowCount}
-                  </span>
-                </Show>
-
-                <Show when={liveNowY() !== undefined}>
-                  <span class="orca-now" style={{ top: `${liveNowY()}px` }} aria-hidden="true">
-                    <span
-                      class="orca-now-dot"
-                      style={{ left: `${layout().coordinatorX - 2.5}px` }}
-                    />
-                    <span class="orca-now-label">{plugin().t("now")}</span>
-                  </span>
-                </Show>
-
-                <ul class="orca-sr-only" aria-label={plugin().t("timeline.notes")}>
-                  <For each={timeline().waits}>
-                    {(wait) => <li>{waitLabel(wait, plugin())}</li>}
-                  </For>
-                  <Show when={liveNowY() !== undefined}>
-                    <li>{plugin().t("now")}</li>
-                  </Show>
-                </ul>
-              </div>
+              <Show when={hasModel() && props.detailError}>
+                <p class="orca-detail-error" role="alert" title={props.detailError}>
+                  {props.detailError}
+                </p>
+              </Show>
 
               <Show when={hintParts().length > 0}>
-                <p class="orca-hint">{hintParts().join(" · ")}</p>
+                <p class="orca-hint orca-hints" title={hintParts().join(" · ")}>
+                  {hintParts().join(" · ")}
+                </p>
               </Show>
+              </div>
+
+              <div
+                class="orca-timeline-region"
+                ref={observeTimeline}
+                tabIndex={0}
+                role="group"
+                aria-label={plugin().t("timeline.aria")}
+                data-region="timeline"
+                onScroll={onTimelineScroll}
+              >
+                {(() => {
+                    // Rendered once: the timeline shell stays mounted across
+                    // refreshes, and each binding updates on its own. A keyed
+                    // <Show when={object}> would recreate the whole subtree.
+                    const timeline = () => viewModel()?.timeline ?? EMPTY_TIMELINE
+                    const coordinatorHeader = () =>
+                      timeline().headers.find((header) => header.lane === "coordinator")
+                    return (
+                      <>
+                        <div
+                          class="orca-lane-heads"
+                          role="group"
+                          aria-label={plugin().t("lanes.aria")}
+                          style={{ height: `${timeline().headers.length * 24 + 2}px` }}
+                        >
+                          <Index each={timeline().headers}>
+                            {(headerItem, index) => {
+                              const header = () => headerItem()
+                              const modelText = () => laneModelText(header(), plugin())
+                              const label = () => `${plugin().t(`lane.${header().role}`)} · ${modelText()}`
+                              const headStyle = () => {
+                                const currentLayout = layout()
+                                const x = laneRailX(currentLayout, header().lane)
+                                return {
+                                  top: `${index * 24}px`,
+                                  left: `${x - 5}px`,
+                                  "max-width": `${Math.max(48, (measuredWidth() || 260) - x + 5 - 4)}px`,
+                                }
+                              }
+                              const content = () => (
+                                <>
+                                  <span
+                                    class="orca-lane-swatch"
+                                    data-lane={header().lane}
+                                    aria-hidden="true"
+                                  />
+                                  <span class="orca-lane-role">{plugin().t(`lane.${header().role}`)}</span>
+                                  <span class="orca-lane-model">{modelText()}</span>
+                                  <span
+                                    class="orca-lane-leader"
+                                    aria-hidden="true"
+                                    style={{
+                                      height: `${(timeline().headers.length - 1 - index) * 24 + 11}px`,
+                                    }}
+                                  />
+                                </>
+                              )
+                              return (
+                                <Show
+                                  when={header().lane === "coordinator"}
+                                  fallback={
+                                    <span
+                                      class="orca-lane-head"
+                                      data-lane={header().lane}
+                                      style={headStyle()}
+                                      title={label()}
+                                    >
+                                      {content()}
+                                    </span>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    class="orca-lane-head orca-lane-button"
+                                    data-lane={header().lane}
+                                    style={headStyle()}
+                                    title={`${label()}\n${plugin().t("openCoordinator")}`}
+                                    aria-label={`${plugin().t("openCoordinator")} · ${label()}`}
+                                    onClick={() =>
+                                      props.onOpenSession(
+                                        viewModel()?.mission.coordinatorSessionID ?? "",
+                                      )
+                                    }
+                                  >
+                                    {content()}
+                                  </button>
+                                </Show>
+                              )
+                            }}
+                          </Index>
+                        </div>
+
+                        <div
+                          class="orca-timeline"
+                          style={{ height: `${timelineHeight()}px` }}
+                        >
+                          <span
+                            class="orca-workers-track"
+                            style={{
+                              left: `${layout().workerLaneLeft}px`,
+                              width: `${layout().workerLaneWidth}px`,
+                            }}
+                            aria-hidden="true"
+                          />
+                          <span
+                            class="orca-rail"
+                            data-lane="workers"
+                            style={{
+                              left: `${layout().workersX - layout().railWidths.workers / 2}px`,
+                              width: `${layout().railWidths.workers}px`,
+                            }}
+                            aria-hidden="true"
+                          />
+                          <span
+                            class="orca-rail"
+                            data-lane="main"
+                            style={{
+                              left: `${layout().mainX - layout().railWidths.main / 2}px`,
+                              width: `${layout().railWidths.main}px`,
+                            }}
+                            aria-hidden="true"
+                          />
+                          <span
+                            class="orca-rail"
+                            data-lane="coordinator"
+                            style={{
+                              left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
+                              width: `${layout().railWidths.coordinator}px`,
+                            }}
+                            aria-hidden="true"
+                          />
+                          <Show when={coordinatorHeader()}>
+                            <button
+                              type="button"
+                              class="orca-rail-hit"
+                              tabIndex={-1}
+                              style={{
+                                left: `${layout().coordinatorX - 10}px`,
+                                width: "20px",
+                              }}
+                              aria-label={`${plugin().t("openCoordinator")} · ${plugin().t("lane.coordinator")} · ${laneModelText(
+                                coordinatorHeader()!,
+                                plugin(),
+                              )}`}
+                              onClick={() =>
+                                props.onOpenSession(
+                                  viewModel()?.mission.coordinatorSessionID ?? "",
+                                )
+                              }
+                            />
+                          </Show>
+
+                          <For each={waitRows}>
+                            {(wait) => (
+                              <span
+                                class="orca-wait"
+                                data-kind={wait.kind}
+                                style={{
+                                  top: `${wait.startY}px`,
+                                  height: `${Math.max(4, wait.endY - wait.startY)}px`,
+                                  left: `${layout().coordinatorX - layout().railWidths.coordinator / 2}px`,
+                                  width: `${layout().railWidths.coordinator}px`,
+                                }}
+                                title={`${waitLabel(wait, plugin())} · ${plugin().t("waiting.hint")}`}
+                                aria-hidden="true"
+                              >
+                                <Show when={wait.labelY !== undefined}>
+                                  <span
+                                    class="orca-wait-label"
+                                    style={{
+                                      top: `${wait.labelY! - wait.startY}px`,
+                                      left: `${labelLeft() - layout().coordinatorX + layout().railWidths.coordinator / 2 - 3}px`,
+                                      "max-width": `${Math.max(48, (measuredWidth() || 260) - labelLeft() - 4)}px`,
+                                    }}
+                                  >
+                                    {waitLabel(wait, plugin())}
+                                  </span>
+                                </Show>
+                              </span>
+                            )}
+                          </For>
+
+                          <ol class="orca-event-list" aria-label={plugin().t("timeline.events")}>
+                            <For each={eventRows}>
+                              {(event) => {
+                                const link = () => eventLink(event)
+                                const wake = () => wakeupConnector(layout())
+                                const text = createMemo(() => eventLabelText(event))
+                                return (
+                                  <li class="orca-event-row" style={{ top: `${event.y}px` }}>
+                                    <Show when={event.wakeup}>
+                                      <span
+                                        class="orca-wakeup"
+                                        style={{
+                                          left: `${wake().lineLeft}px`,
+                                          width: `${wake().lineWidth}px`,
+                                        }}
+                                        aria-hidden="true"
+                                      />
+                                      <span
+                                        class="orca-wakeup-arrow"
+                                        style={{
+                                          left: `${wake().arrowLeft}px`,
+                                          "border-right-width": `${wake().arrowWidth}px`,
+                                        }}
+                                        aria-hidden="true"
+                                      />
+                                      <span
+                                        class="orca-main-node"
+                                        style={{
+                                          left: `${layout().mainX - layout().wakeNodeSize / 2}px`,
+                                          width: `${layout().wakeNodeSize}px`,
+                                          height: `${layout().wakeNodeSize}px`,
+                                        }}
+                                        aria-hidden="true"
+                                      />
+                                    </Show>
+                                    <Show when={link()}>
+                                      <span
+                                        class="orca-link"
+                                        data-kind={event.kind}
+                                        data-dir={link()!.dir}
+                                        style={{
+                                          left: `${link()!.left}px`,
+                                          width: `${link()!.width}px`,
+                                        }}
+                                        aria-hidden="true"
+                                      />
+                                    </Show>
+                                    <span
+                                      class="orca-node"
+                                      data-lane={event.lane}
+                                      data-tone={eventTone(event)}
+                                      style={{
+                                        left: `${eventNodeLeft(event)}px`,
+                                        width: `${layout().nodeSize}px`,
+                                        height: `${layout().nodeSize}px`,
+                                      }}
+                                      aria-hidden="true"
+                                    >
+                                      {eventMark(event)}
+                                    </span>
+                                    <span class="orca-sr-only">{plugin().t(`lane.${event.lane}`)}: </span>
+                                    <span
+                                      class="orca-event"
+                                      data-tone={eventTone(event)}
+                                      data-lane={event.lane}
+                                      style={{ left: `${labelLeft()}px` }}
+                                    >
+                                      <span
+                                        class="orca-event-text"
+                                        title={text().title}
+                                      >
+                                        {text().main}
+                                        <Show when={text().detail}>
+                                          {(detail) => (
+                                            <span class="orca-event-detail"> · {detail()}</span>
+                                          )}
+                                        </Show>
+                                      </span>
+                                    </span>
+                                    <Show when={event.wakeup}>
+                                      <span class="orca-sr-only"> · {plugin().t("event.wakesMain")}</span>
+                                    </Show>
+                                  </li>
+                                )
+                              }}
+                            </For>
+                          </ol>
+
+                          <For each={barRows}>
+                            {(bar) => {
+                              const status = () => workerStatus(bar, plugin())
+                              const title = createMemo(() => barTitle(bar))
+                              return (
+                                <button
+                                  type="button"
+                                  class="orca-bar"
+                                  tabIndex={-1}
+                                  aria-label={title()}
+                                  data-tone={status().tone}
+                                  data-status={bar.status}
+                                  data-overflow={bar.overflow ? "true" : undefined}
+                                  style={{
+                                    top: `${bar.startY}px`,
+                                    height: `${Math.max(3, bar.endY - bar.startY)}px`,
+                                    left: `${workerBarLeft(layout(), bar.column)}px`,
+                                    width: `${layout().barWidth}px`,
+                                  }}
+                                  disabled={!canOpenWorker(bar)}
+                                  title={title()}
+                                  onClick={() => openWorker(bar)}
+                                />
+                              )
+                            }}
+                          </For>
+
+                          <Show when={timeline().overflowCount > 0}>
+                            <span
+                              class="orca-overflow"
+                              role="img"
+                              aria-label={plugin().plural(
+                                "workers.overflowHint",
+                                timeline().overflowCount,
+                              )}
+                              title={plugin().plural("workers.overflowHint", timeline().overflowCount)}
+                              style={{
+                                top: `${Math.max(0, (timeline().overflowY ?? 0) - 20)}px`,
+                                left: `${overflowBadgeLeft(layout(), timeline().overflowCount)}px`,
+                                width: `${overflowBadgeWidth(timeline().overflowCount)}px`,
+                              }}
+                            >
+                              +{timeline().overflowCount}
+                            </span>
+                          </Show>
+
+                          <Show when={liveNowY() !== undefined}>
+                            <span class="orca-now" style={{ top: `${liveNowY()}px` }} aria-hidden="true">
+                              <span
+                                class="orca-now-dot"
+                                style={{ left: `${layout().coordinatorX - 2.5}px` }}
+                              />
+                              <span class="orca-now-label">{plugin().t("now")}</span>
+                            </span>
+                          </Show>
+
+                          <ul class="orca-sr-only" aria-label={plugin().t("timeline.notes")}>
+                            <For each={waitRows}>
+                              {(wait) => <li>{waitLabel(wait, plugin())}</li>}
+                            </For>
+                            <Show when={liveNowY() !== undefined}>
+                              <li>{plugin().t("now")}</li>
+                            </Show>
+                          </ul>
+                        </div>
+                      </>
+                    )
+                  })()}
+                <Show when={!hasModel()}>
+                  <Show
+                    when={props.detailError}
+                    fallback={
+                      <div class="orca-detail-status" role="status">
+                        {props.detailLoading
+                          ? plugin().t("status.loading")
+                          : plugin().t("session.unavailable")}
+                      </div>
+                    }
+                  >
+                    <div class="orca-detail-status" role="alert">
+                      {props.detailError}
+                    </div>
+                  </Show>
+                </Show>
+              </div>
+
             </section>
           )
         }}
@@ -947,28 +1263,52 @@ export function MissionPanelView(props: MissionPanelContentProps) {
 /** Host-bound content: reads the plugin context and hands the view a small API. */
 export function RunPanelContent(props: Omit<MissionPanelContentProps, "plugin">) {
   const plugin = usePlugin()
-  return (
-    <MissionPanelView
-      {...props}
-      plugin={plugin as unknown as PanelPlugin}
-    />
-  )
+  return <MissionPanelView {...props} plugin={plugin as unknown as PanelPlugin} />
+}
+
+/** Prefer the SDK's panel visibility; fall back to a plain visible accessor. */
+function usePanelVisible(): () => boolean {
+  let panel: ReturnType<typeof usePanel> | undefined
+  try {
+    panel = usePanel()
+  } catch {
+    return () => true
+  }
+  return () => {
+    try {
+      return panel!.visible()
+    } catch {
+      return true
+    }
+  }
 }
 
 /**
  * The desktop Orca Run panel: this chat's missions, the selected mission as a
  * three-rail timeline, and native child/coordinator session navigation. The
  * chat report stays the source of truth on mobile.
+ *
+ * Visibility comes from the host's `usePanel().visible()`, which knows exactly
+ * when the tab's pane is on screen (including a closed side region or a moved
+ * bottom pane). `document.visibilityState` is ANDed in for a minimized window.
+ * A hidden panel spends no RPC calls and refreshes once when it returns.
  */
 export function RunPanel(props: { session: MountedSession }) {
   const plugin = usePlugin()
-  const [missions, setMissions] = createSignal<MissionTimeline[]>([])
-  const [missionsTruncated, setMissionsTruncated] = createSignal(false)
-  const [partial, setPartial] = createSignal(false)
-  const [error, setError] = createSignal("")
-  const [loading, setLoading] = createSignal(true)
-  const [selected, setSelected] = createSignal<string | undefined>()
-  const [pinned, setPinned] = createSignal<string | undefined>()
+  const panelVisible = usePanelVisible()
+  const [state, setState] = createSignal<RunPanelState>({
+    missions: [],
+    missionsTruncated: false,
+    partial: false,
+    error: "",
+    loading: true,
+    detailLoading: false,
+    detailPartial: false,
+    detailError: "",
+  })
+  const [documentVisible, setDocumentVisible] = createSignal(
+    typeof document === "undefined" || document.visibilityState !== "hidden",
+  )
   const [now, setNow] = createSignal(Date.now())
 
   // Read the session's daemon each time: the desktop can be talking to a remote server.
@@ -979,84 +1319,62 @@ export function RunPanel(props: { session: MountedSession }) {
 
   const controller = createRunController({
     getSession: currentSession,
-    onChange: (state) => {
-      setMissions(state.missions)
-      setMissionsTruncated(state.missionsTruncated)
-      setPartial(state.partial)
-      setError(state.error)
-      setLoading(state.loading)
-    },
+    onChange: setState,
   })
 
-  // A target change is a new world: clear the explicit and pinned selection
-  // immediately, before a stale mission id can be clicked under the new server.
-  let lastTargetID: string | undefined
-  let lastTargetClient: unknown
-  createEffect(() => {
-    const sessionID = props.session.id
-    const client = props.session.server.client
-    if (lastTargetID !== undefined && (lastTargetID !== sessionID || lastTargetClient !== client)) {
-      setSelected(undefined)
-      setPinned(undefined)
-    }
-    lastTargetID = sessionID
-    lastTargetClient = client
+  onMount(() => {
+    const update = () => setDocumentVisible(document.visibilityState !== "hidden")
+    update()
+    document.addEventListener("visibilitychange", update)
+    onCleanup(() => document.removeEventListener("visibilitychange", update))
   })
 
-  // Follow the mounted session's own server. Reading props.session and its
-  // client here keeps the effect reactive, so a restarted or re-authenticated
-  // daemon re-subscribes and refetches.
+  // Visibility first: a panel that mounts hidden must not spend the initial
+  // fetch. Then follow the mounted session's own server; reading props.session
+  // and its client here keeps the effect reactive, so a restarted or
+  // re-authenticated daemon re-subscribes and refetches.
+  createEffect(() => controller.setVisible(panelVisible() && documentVisible()))
   createEffect(() => controller.sync())
-
-  // Pin the default once. A newly started mission appears in the list but does
-  // not steal the view until the pinned mission disappears or the user picks.
-  createEffect(() => {
-    const list = missions()
-    const current = pinned()
-    if (current && list.some((mission) => mission.id === current)) return
-    setPinned(pickMission(list)?.id)
-  })
 
   // The live now marker only ticks while the shown mission is actually running.
   createEffect(() => {
-    const current = pickPinnedMission(missions(), pinned(), selected())
-    if (current?.state !== "running") return
+    const detail = state().detail
+    if (detail?.state !== "running") return
     setNow(Date.now())
     const tick = setInterval(() => setNow(Date.now()), 15_000)
     onCleanup(() => clearInterval(tick))
   })
   onCleanup(() => controller.dispose())
 
-  const selectedMissionID = () => {
-    const explicit = selected()
-    if (explicit && missions().some((mission) => mission.id === explicit)) return explicit
-    const current = pinned()
-    if (current && missions().some((mission) => mission.id === current)) return current
-    return pickMission(missions())?.id
-  }
-
   const openSession = (sessionID: string) => {
     if (!sessionID) return
+    const detail = state().detail
     // Only ids present in the current, already-cleared target may open a tab.
-    const known = missions().some(
-      (mission) =>
-        mission.coordinatorSessionID === sessionID ||
-        mission.runs.some((run) => run.orders.some((order) => order.childSessionID === sessionID)),
-    )
+    const known =
+      detail !== undefined &&
+      (detail.coordinatorSessionID === sessionID ||
+        detail.runs.some((run) =>
+          run.orders.some((order) => order.childSessionID === sessionID),
+        ))
     if (!known) return
     plugin.tabs.open({ server: props.session.server.id, id: sessionID }, { focus: true })
   }
 
   return (
     <RunPanelContent
-      missions={missions()}
-      missionsTruncated={missionsTruncated()}
-      partial={partial()}
-      loading={loading()}
-      error={error()}
+      missions={state().missions}
+      missionsTruncated={state().missionsTruncated}
+      partial={state().partial}
+      loading={state().loading}
+      error={state().error}
       now={now()}
-      selectedMissionID={selectedMissionID()}
-      onSelectMission={setSelected}
+      selectedMissionID={state().selectedMissionID}
+      sessionID={props.session.id}
+      detail={state().detail}
+      detailLoading={state().detailLoading}
+      detailPartial={state().detailPartial}
+      detailError={state().detailError}
+      onSelectMission={(id) => controller.select(id)}
       onRetry={() => void controller.refresh()}
       onOpenSession={openSession}
     />

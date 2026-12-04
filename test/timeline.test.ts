@@ -3,12 +3,22 @@ import { MissionStore } from "../src/orca/mission.ts"
 import type { MissionDecision, MissionRecord, MissionRef } from "../src/orca/mission.ts"
 import type { StatusLedgerSnapshot } from "../src/orca/ledger.ts"
 import type { ModelRates } from "../src/orca/pricing.ts"
-import { missionsOutputSchema } from "../src/rpc.ts"
+import {
+  missionDetailOutputSchema,
+  missionListOutputSchema,
+  missionsOutputSchema,
+} from "../src/rpc.ts"
 import { resolveCoordinatorCost } from "../src/orca/final-usage.ts"
 import {
   buildMissionTimeline,
+  clearMissionTotalCache,
+  forgetMissionTotal,
+  missionRevision,
+  readMissionDetail,
+  readMissionList,
   readMissionsTimeline,
   TIMELINE_MAX_GOAL_CHARS,
+  TIMELINE_MAX_LIST_BODY_READS,
   TIMELINE_MISSION_LIMIT,
   TIMELINE_MAX_DECISIONS,
 } from "../src/orca/timeline.ts"
@@ -95,7 +105,18 @@ function ref(record: MissionRecord): MissionRef {
     coordinatorSessionID: record.coordinatorSessionID,
     state: record.state,
     goal: record.goal,
+    createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    revision: record.revision,
+    ...(record.final !== undefined
+      ? {
+          final: {
+            outcome: record.final.outcome,
+            summary: record.final.summary,
+            at: record.final.at,
+          },
+        }
+      : {}),
   }
 }
 
@@ -1507,5 +1528,691 @@ describe("missions timeline coordinator and total", () => {
       "coordinator session unreadable",
     )
     expect(output.missions[0]!.total.includesCoordinator).toBe(false)
+  })
+})
+
+describe("missions list summaries", () => {
+  test("returns owned summaries newest first and never reads ledger, usage, models or git", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_list_a", updatedAt: 100 }))
+    store.add(missionRecord({ id: "mis_list_b", updatedAt: 300, state: "done" }))
+    store.add(
+      missionRecord({
+        id: "mis_list_foreign",
+        mainSessionID: "ses_other",
+        coordinatorSessionID: "ses_other_coord",
+      }),
+    )
+    const calls = { ledger: 0, model: 0, coordinator: 0, worktree: 0, get: 0 }
+    const originalGet = store.get.bind(store)
+    store.get = async (id: string) => {
+      calls.get += 1
+      return originalGet(id)
+    }
+    const output = await readMissionList(
+      {
+        missions: store,
+        ledger: {
+          async listForStatus(): Promise<StatusLedgerSnapshot> {
+            calls.ledger += 1
+            return { runs: [], indexedRuns: 0, truncated: false, unreadable: 0 }
+          },
+        },
+        readModel: async () => {
+          calls.model += 1
+          return "provider/model"
+        },
+        readCoordinatorUsage: async () => {
+          calls.coordinator += 1
+          return undefined
+        },
+        readWorktreeState: async () => {
+          calls.worktree += 1
+          return undefined
+        },
+      },
+      "ses_main",
+    )
+    expect(output.missions.map((mission) => mission.id)).toEqual([
+      "mis_list_b",
+      "mis_list_a",
+    ])
+    expect(output.missions[0]).not.toHaveProperty("runs")
+    expect(output.missions[0]).not.toHaveProperty("orders")
+    expect(JSON.stringify(output)).not.toContain("runs")
+    expect(calls).toEqual({ ledger: 0, model: 0, coordinator: 0, worktree: 0, get: 0 })
+  })
+
+  test("a coordinator id and an unknown id both return an empty list", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord())
+    for (const input of ["ses_coord", "ses_unknown", ""]) {
+      expect(
+        await readMissionList({ missions: store, ledger: ledgerFor({}) }, input),
+      ).toEqual({ missions: [] })
+    }
+  })
+
+  test("is bounded by TIMELINE_MISSION_LIMIT with missionsTruncated", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    for (let index = 0; index < TIMELINE_MISSION_LIMIT + 3; index += 1) {
+      store.add(
+        missionRecord({
+          id: `mis_bound_${String(index).padStart(2, "0")}`,
+          coordinatorSessionID: `ses_bound_${index}`,
+          updatedAt: 100 + index,
+        }),
+      )
+    }
+    const output = await readMissionList({ missions: store, ledger: ledgerFor({}) }, "ses_main")
+    expect(output.missions).toHaveLength(TIMELINE_MISSION_LIMIT)
+    expect(output.missions[0]!.id).toBe(`mis_bound_${TIMELINE_MISSION_LIMIT + 2}`)
+    expect(output.missions.at(-1)!.id).toBe("mis_bound_03")
+    expect(output.missionsTruncated).toBe(true)
+  })
+
+  test("opens no body for enriched refs, and at most the limit for index-only ids", async () => {
+    clearMissionTotalCache()
+    const records = Array.from({ length: TIMELINE_MISSION_LIMIT + 5 }, (_, index) =>
+      missionRecord({
+        id: `mis_cold_${String(index).padStart(2, "0")}`,
+        coordinatorSessionID: `ses_cold_${index}`,
+        updatedAt: 100 + index,
+      }),
+    )
+    let gets = 0
+    const indexOnly = {
+      async listMainIndex() {
+        return { ids: records.map((record) => record.id), refs: [] }
+      },
+      async listByMain() {
+        return []
+      },
+      async get(id: string) {
+        gets += 1
+        return records.find((record) => record.id === id)
+      },
+    }
+    const output = await readMissionList(
+      { missions: indexOnly, ledger: ledgerFor({}) },
+      "ses_main",
+    )
+    expect(gets).toBe(TIMELINE_MISSION_LIMIT)
+    expect(output.missions).toHaveLength(TIMELINE_MISSION_LIMIT)
+    expect(output.missionsTruncated).toBe(true)
+  })
+
+  test("a total appears only after a detail read cached it, under the same revision", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(
+      missionRecord({
+        id: "mis_total_cache",
+        state: "done",
+        final: { outcome: "verified", summary: "s", delivery: "delivered", at: 250 },
+      }),
+    )
+    const deps = () => ({
+      missions: store,
+      ledger: ledgerFor({
+        ses_coord: {
+          runs: [run({ orders: [order({ cost: 1 })] })],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        },
+      }),
+      readCoordinatorUsage: async () => ({ model: "openai/gpt-4o", cost: 0.5 }),
+    })
+    const before = await readMissionList(deps(), "ses_main")
+    expect("total" in before.missions[0]!).toBe(false)
+
+    const detail = await readMissionDetail(deps(), "ses_main", "mis_total_cache")
+    expect(detail.mission?.total).toBeDefined()
+    const after = await readMissionList(deps(), "ses_main")
+    expect(after.missions[0]!.total).toEqual(detail.mission!.total)
+    expect(after.missions[0]!.revision).toBe(detail.mission!.revision!)
+  })
+
+  test("a hung index reports partial instead of hanging", async () => {
+    const store = {
+      async listMainIndex(): Promise<{ ids: string[]; refs: MissionRef[] }> {
+        return new Promise(() => {})
+      },
+      async listByMain(): Promise<MissionRef[]> {
+        return []
+      },
+      async get(): Promise<MissionRecord | undefined> {
+        return undefined
+      },
+    }
+    const started = Date.now()
+    const output = await readMissionList(
+      { missions: store, ledger: ledgerFor({}), deadlineMs: 10 },
+      "ses_main",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(output).toEqual({ missions: [], partial: true })
+  })
+})
+
+describe("mission detail ownership and bounds", () => {
+  const deps = (store: TimelineMissionStore) => ({
+    missions: store,
+    ledger: ledgerFor({}),
+  })
+
+  test("unknown, foreign and coordinator ids leak nothing", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_detail_own" }))
+    expect(await readMissionDetail(deps(store), "ses_other", "mis_detail_own")).toEqual({})
+    expect(await readMissionDetail(deps(store), "ses_coord", "mis_detail_own")).toEqual({})
+    expect(await readMissionDetail(deps(store), "ses_main", "mis_unknown")).toEqual({})
+    expect(await readMissionDetail(deps(store), "ses_main", "ses_coord")).toEqual({})
+    expect(await readMissionDetail(deps(store), "", "mis_detail_own")).toEqual({})
+    expect(await readMissionDetail(deps(store), "ses_main", "")).toEqual({})
+  })
+
+  test("a record whose id no longer matches is not returned", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_detail_own" }))
+    const original = store.get.bind(store)
+    store.get = async (id: string) => {
+      const record = await original(id)
+      return record ? { ...record, id: "mis_mismatched" } : undefined
+    }
+    expect(await readMissionDetail(deps(store), "ses_main", "mis_detail_own")).toEqual({})
+  })
+
+  test("reads runs for exactly one mission and drops foreign-root runs", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_detail_runs", coordinatorSessionID: "ses_own_coord" }))
+    const seen: string[] = []
+    const output = await readMissionDetail(
+      {
+        missions: store,
+        ledger: {
+          async listForStatus(rootSessionID: string): Promise<StatusLedgerSnapshot> {
+            seen.push(rootSessionID)
+            return {
+              runs: [
+                run({ id: "run_owned", rootSessionID: "ses_own_coord" }),
+                run({ id: "run_foreign", rootSessionID: "ses_other_coord" }),
+              ],
+              indexedRuns: 2,
+              truncated: false,
+              unreadable: 0,
+            }
+          },
+        },
+      },
+      "ses_main",
+      "mis_detail_runs",
+    )
+    expect(seen).toEqual(["ses_own_coord"])
+    expect(output.mission?.runs.map((entry) => entry.id)).toEqual(["run_owned"])
+    expect(output.partial).toBe(true)
+  })
+
+  test("reads the optional per-mission evidence only once and only for this mission", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(
+      missionRecord({
+        id: "mis_detail_full",
+        isolation: "worktree",
+        worktree: validWorktree(),
+      }),
+    )
+    const counts = { get: 0, ledger: 0, model: 0, coordinator: 0, worktree: 0 }
+    const originalGet = store.get.bind(store)
+    store.get = async (id: string) => {
+      counts.get += 1
+      return originalGet(id)
+    }
+    const output = await readMissionDetail(
+      {
+        missions: store,
+        ledger: {
+          async listForStatus(): Promise<StatusLedgerSnapshot> {
+            counts.ledger += 1
+            return {
+              runs: [run({ rootSessionID: "ses_coord" })],
+              indexedRuns: 1,
+              truncated: false,
+              unreadable: 0,
+            }
+          },
+        },
+        readModel: async () => {
+          counts.model += 1
+          return "openai/gpt-4o"
+        },
+        readCoordinatorUsage: async () => {
+          counts.coordinator += 1
+          return {
+            model: "openai/gpt-4o",
+            usage: { input: 10, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+          }
+        },
+        readWorktreeState: async () => {
+          counts.worktree += 1
+          return { commitsAhead: 2, uncommitted: false }
+        },
+      },
+      "ses_main",
+      "mis_detail_full",
+    )
+    expect(counts).toEqual({ get: 1, ledger: 1, model: 2, coordinator: 1, worktree: 1 })
+    expect(output.mission?.worktree?.commitsAhead).toBe(2)
+    expect(output.mission?.coordinator?.usage).toEqual({
+      input: 10,
+      output: 5,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    })
+  })
+
+  test("a hung mission body reports partial instead of hanging", async () => {
+    const store = {
+      async listMainIndex(): Promise<{ ids: string[]; refs: MissionRef[] }> {
+        return { ids: [], refs: [] }
+      },
+      async listByMain(): Promise<MissionRef[]> {
+        return []
+      },
+      async get(): Promise<MissionRecord | undefined> {
+        return new Promise(() => {})
+      },
+    }
+    const started = Date.now()
+    const output = await readMissionDetail(
+      { missions: store, ledger: ledgerFor({}), deadlineMs: 10 },
+      "ses_main",
+      "mis_hung",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(output).toEqual({ partial: true })
+  })
+
+  test("a hung ledger reports the mission with runsTruncated and partial", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_detail_hung_runs" }))
+    const output = await readMissionDetail(
+      {
+        missions: store,
+        ledger: {
+          async listForStatus(): Promise<StatusLedgerSnapshot> {
+            return new Promise(() => {})
+          },
+        },
+        deadlineMs: 10,
+      },
+      "ses_main",
+      "mis_detail_hung_runs",
+    )
+    expect(output.mission?.id).toBe("mis_detail_hung_runs")
+    expect(output.mission?.runsTruncated).toBe(true)
+    expect(output.partial).toBe(true)
+  })
+
+  test("a truncated ledger snapshot marks the detail partial", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_detail_truncated" }))
+    const output = await readMissionDetail(
+      {
+        missions: store,
+        ledger: {
+          async listForStatus(): Promise<StatusLedgerSnapshot> {
+            return {
+              runs: [run({ rootSessionID: "ses_coord" })],
+              indexedRuns: 9,
+              truncated: true,
+              unreadable: 0,
+            }
+          },
+        },
+      },
+      "ses_main",
+      "mis_detail_truncated",
+    )
+    expect(output.mission?.runsTruncated).toBe(true)
+    expect(output.partial).toBe(true)
+  })
+})
+
+describe("mission revision and detail schema", () => {
+  test("a finished mission's revision is stable and list/detail agree", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    const record = missionRecord({
+      id: "mis_revision",
+      state: "done",
+      final: { outcome: "verified", summary: "s", delivery: "delivered", at: 250 },
+    })
+    store.add(record)
+    const first = await readMissionDetail(
+      { missions: store, ledger: ledgerFor({}) },
+      "ses_main",
+      "mis_revision",
+    )
+    const second = await readMissionDetail(
+      { missions: store, ledger: ledgerFor({}) },
+      "ses_main",
+      "mis_revision",
+    )
+    const list = await readMissionList({ missions: store, ledger: ledgerFor({}) }, "ses_main")
+    expect(first.mission?.revision).toBe(missionRevision(record))
+    expect(second.mission?.revision).toBe(first.mission?.revision)
+    expect(list.missions[0]!.revision).toBe(first.mission!.revision!)
+  })
+
+  test("the revision changes when the mission record changes", () => {
+    expect(missionRevision({ updatedAt: 100, revision: 1 })).not.toBe(
+      missionRevision({ updatedAt: 101, revision: 1 }),
+    )
+    expect(missionRevision({ updatedAt: 100, revision: 1 })).not.toBe(
+      missionRevision({ updatedAt: 100, revision: 2 }),
+    )
+  })
+
+  test("list and detail outputs validate against their schemas", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_schema_summary" }))
+    const list = await readMissionList({ missions: store, ledger: ledgerFor({}) }, "ses_main")
+    assertSchema(missionListOutputSchema, list)
+    expect(() =>
+      assertSchema(missionListOutputSchema, {
+        missions: [{ ...list.missions[0], extra: true }],
+      }),
+    ).toThrow()
+
+    const detail = await readMissionDetail(
+      { missions: store, ledger: ledgerFor({}) },
+      "ses_main",
+      "mis_schema_summary",
+    )
+    assertSchema(missionDetailOutputSchema, detail)
+    expect(() =>
+      assertSchema(missionDetailOutputSchema, {
+        mission: { ...detail.mission, extra: true },
+      }),
+    ).toThrow()
+    expect(() =>
+      assertSchema(missionDetailOutputSchema, { mission: detail.mission, extra: true }),
+    ).toThrow()
+    assertSchema(missionDetailOutputSchema, {})
+  })
+})
+
+describe("mission detail read-only", () => {
+  test("no storage writes happen during a detail read", async () => {
+    const values = new Map<string, unknown>()
+    const writes: string[] = []
+    const storage = {
+      async get(key: string) {
+        return values.get(key)
+      },
+      async set(key: string, value: unknown) {
+        writes.push(key)
+        values.set(key, value)
+      },
+      async remove(key: string) {
+        writes.push(key)
+        values.delete(key)
+      },
+    }
+    const missions = new MissionStore(storage)
+    const created = await missions.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_coord",
+      goal: "goal",
+    })
+    writes.length = 0
+    clearMissionTotalCache()
+    const output = await readMissionDetail(
+      {
+        missions,
+        ledger: ledgerFor({
+          ses_coord: { runs: [run()], indexedRuns: 1, truncated: false, unreadable: 0 },
+        }),
+      },
+      "ses_main",
+      created.id,
+    )
+    expect(output.mission?.id).toBe(created.id)
+    expect(writes).toEqual([])
+  })
+})
+
+describe("mission total cache correctness", () => {
+  function cacheDeps(store: FakeMissionStore, coordinatorCost = 0.5) {
+    return {
+      missions: store,
+      ledger: ledgerFor({
+        ses_coord: {
+          runs: [run({ orders: [order({ cost: 1, sessionModel: "openai/gpt-4o" })] })],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        },
+      }),
+      rates: new Map<string, ModelRates>([["openai/gpt-4o", { input: 1, output: 1 }]]),
+      readCoordinatorUsage: async () => ({
+        model: "openai/gpt-4o",
+        cost: coordinatorCost,
+      }),
+    }
+  }
+
+  test("a late run usage update plus invalidation stops the old total", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(
+      missionRecord({
+        id: "mis_late_usage",
+        state: "done",
+        final: { outcome: "verified", summary: "s", delivery: "delivered", at: 250 },
+      }),
+    )
+    let orderCost = 1
+    const deps = () => ({
+      ...cacheDeps(store),
+      ledger: ledgerFor({
+        ses_coord: {
+          runs: [
+            run({
+              orders: [
+                order({ cost: orderCost, sessionModel: "openai/gpt-4o" }),
+              ],
+            }),
+          ],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        },
+      }),
+    })
+
+    const first = await readMissionDetail(deps(), "ses_main", "mis_late_usage")
+    expect(first.mission?.total.partial).toBe(false)
+    const cachedList = await readMissionList(deps(), "ses_main")
+    expect(cachedList.missions[0]!.total).toBeDefined()
+
+    // The run gets a late usage/cost update that does not bump the record.
+    orderCost = 5
+    forgetMissionTotal("mis_late_usage")
+
+    const afterInvalidation = await readMissionList(deps(), "ses_main")
+    expect("total" in afterInvalidation.missions[0]!).toBe(false)
+
+    const second = await readMissionDetail(deps(), "ses_main", "mis_late_usage")
+    expect(second.mission!.total.cost).toBeGreaterThan(first.mission!.total.cost!)
+  })
+
+  test("a clipped goal and a 21-order run still cache a complete total", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(
+      missionRecord({
+        id: "mis_cache_clipped",
+        goal: "g".repeat(TIMELINE_MAX_GOAL_CHARS + 50),
+        state: "running",
+      }),
+    )
+    const orders = Array.from({ length: 21 }, (_, index) =>
+      order({ id: `W_cache_${index}`, cost: 0.1 }),
+    )
+    const deps = () => ({
+      ...cacheDeps(store),
+      ledger: ledgerFor({
+        ses_coord: {
+          runs: [run({ orders })],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        },
+      }),
+    })
+    const detail = await readMissionDetail(deps(), "ses_main", "mis_cache_clipped")
+    // Display clipping sets `partial`, but the cost total is still complete.
+    expect(detail.mission?.partial).toBe(true)
+    expect(detail.mission?.total.partial).toBe(false)
+    const list = await readMissionList(deps(), "ses_main")
+    expect(list.missions[0]!.total).toBeDefined()
+  })
+
+  test("a coordinator-timeout total is never cached", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    store.add(missionRecord({ id: "mis_cache_timeout", state: "running" }))
+    const deps = () => ({
+      missions: store,
+      ledger: ledgerFor({
+        ses_coord: {
+          runs: [run({ orders: [order({ cost: 1 })] })],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        },
+      }),
+      readCoordinatorUsage: () => new Promise<undefined>(() => {}),
+      deadlineMs: 20,
+    })
+    const detail = await readMissionDetail(deps(), "ses_main", "mis_cache_timeout")
+    expect(detail.mission?.total.partial).toBe(true)
+    const list = await readMissionList(deps(), "ses_main")
+    expect("total" in list.missions[0]!).toBe(false)
+  })
+
+  test("a cached total is never attached under another main session", async () => {
+    clearMissionTotalCache()
+    const record = missionRecord({
+      id: "mis_cache_scope",
+      mainSessionID: "ses_main_a",
+      coordinatorSessionID: "ses_coord_scope",
+    })
+    const storeA = new FakeMissionStore()
+    storeA.add(record)
+    const depsA = () => ({
+      ...cacheDeps(storeA),
+      ledger: ledgerFor({
+        ses_coord_scope: {
+          runs: [run({ rootSessionID: "ses_coord_scope", orders: [order({ cost: 1 })] })],
+          indexedRuns: 1,
+          truncated: false,
+          unreadable: 0,
+        },
+      }),
+    })
+    await readMissionDetail(depsA(), "ses_main_a", "mis_cache_scope")
+    const listA = await readMissionList(depsA(), "ses_main_a")
+    expect(listA.missions[0]!.total).toBeDefined()
+
+    const foreignRef: MissionRef = { ...ref(record), mainSessionID: "ses_main_b" }
+    const storeB: TimelineMissionStore = {
+      async listByMain(mainSessionID: string) {
+        return mainSessionID === "ses_main_b" ? [foreignRef] : []
+      },
+      async get() {
+        return record
+      },
+    }
+    const listB = await readMissionList(
+      { missions: storeB, ledger: ledgerFor({}) },
+      "ses_main_b",
+    )
+    expect(listB.missions).toHaveLength(1)
+    expect("total" in listB.missions[0]!).toBe(false)
+  })
+})
+
+describe("mission list body-read cap", () => {
+  test("unknown index-only ids cost at most the hard body-read cap", async () => {
+    clearMissionTotalCache()
+    let gets = 0
+    const ids = Array.from(
+      { length: TIMELINE_MAX_LIST_BODY_READS + 15 },
+      (_, index) => `mis_missing_${index}`,
+    )
+    const store: TimelineMissionStore = {
+      async listMainIndex() {
+        return { ids, refs: [] }
+      },
+      async listByMain() {
+        return []
+      },
+      async get() {
+        gets += 1
+        return undefined
+      },
+    }
+    const output = await readMissionList(
+      { missions: store, ledger: ledgerFor({}) },
+      "ses_main",
+    )
+    expect(gets).toBe(TIMELINE_MAX_LIST_BODY_READS)
+    expect(output.missions).toEqual([])
+    expect(output.partial).toBe(true)
+    expect(output.missionsTruncated).toBe(true)
+  })
+
+  test("a legacy ref without createdAt/revision falls back to one body read", async () => {
+    clearMissionTotalCache()
+    const store = new FakeMissionStore()
+    const record = missionRecord({ id: "mis_legacy_ref", updatedAt: 400 })
+    store.add(record)
+    const legacyRef: MissionRef = {
+      id: record.id,
+      mainSessionID: record.mainSessionID,
+      coordinatorSessionID: record.coordinatorSessionID,
+      state: record.state,
+      goal: record.goal,
+      updatedAt: record.updatedAt,
+    }
+    store.listByMain = async () => [legacyRef]
+    let gets = 0
+    const original = store.get.bind(store)
+    store.get = async (id: string) => {
+      gets += 1
+      return original(id)
+    }
+    const output = await readMissionList(
+      { missions: store, ledger: ledgerFor({}) },
+      "ses_main",
+    )
+    expect(gets).toBe(1)
+    expect(output.missions.map((mission) => mission.id)).toEqual(["mis_legacy_ref"])
+    expect(output.missions[0]!.revision).toBe(missionRevision(record))
   })
 })

@@ -20,7 +20,13 @@ import { hydrateMissingUsage, usageFromSession } from "./orca/usage.ts"
 import { loadRates } from "./orca/pricing.ts"
 import { readCoordinatorUsage } from "./orca/final-usage.ts"
 import { isValidWorktreeRecord, readWorktreeStateAsync } from "./orca/mission/worktree.ts"
-import { readMissionsTimeline, TIMELINE_BUDGET_MS } from "./orca/timeline.ts"
+import {
+  forgetMissionTotal,
+  readMissionDetail,
+  readMissionList,
+  readMissionsTimeline,
+  TIMELINE_BUDGET_MS,
+} from "./orca/timeline.ts"
 import type { OrcaOptions, Run, StorageLike } from "./orca/types.ts"
 import { toView } from "./orca/types.ts"
 
@@ -78,6 +84,34 @@ export default Plugin.define({
       })
 
       phase = "rpc"
+      // Full deps for a one-mission detail read: the only path that spends on
+      // ledger runs, coordinator usage, stored session models and git state.
+      const timelineDetailDeps = (deadlineAt: number) => ({
+        missions,
+        ledger: store,
+        rates: loadRates(orca),
+        deadlineAt,
+        // The desktop timeline shows provenance for the human-facing
+        // sessions. Only an actually stored model is reported; an absent
+        // or slow read leaves the field out and the UI shows unknown.
+        readModel: async (sessionID: string) => {
+          const session = await orca.session.get({ sessionID })
+          return usageFromSession(session).model
+        },
+        // The coordinator's own bounded usage read, wired exactly like
+        // orca_status: one host read per coordinator, capped and raced
+        // against the shared timeline deadline by the reader itself.
+        readCoordinatorUsage: (sessionID: string, timeoutMs: number) =>
+          readCoordinatorUsage(orca, sessionID, timeoutMs),
+        // Live worktree progress: a cheap, async, deadline-bound git read. It
+        // runs off the event loop and is capped by the reader's own remaining
+        // budget, so a slow or missing checkout only leaves the fields out.
+        readWorktreeState: async (mission: MissionRecord, timeoutMs: number) => {
+          const worktree = mission.worktree
+          if (!isValidWorktreeRecord(worktree)) return undefined
+          return readWorktreeStateAsync(worktree, { timeoutMs })
+        },
+      })
       const rpc = await ctx.rpc.register(Orca, {
         state: async (input) => {
           const requestStartedAt = Date.now()
@@ -145,33 +179,7 @@ export default Plugin.define({
             // Start the catalog read, but let the timeline clock own the whole
             // call: if rates do not arrive in time, costs stay unknown.
             const output = await readMissionsTimeline(
-              {
-                missions,
-                ledger: store,
-                rates: loadRates(orca),
-                deadlineAt,
-                // The desktop timeline shows provenance for the human-facing
-                // sessions. Only an actually stored model is reported; an absent
-                // or slow read leaves the field out and the UI shows unknown.
-                readModel: async (sessionID: string) => {
-                  const session = await orca.session.get({ sessionID })
-                  return usageFromSession(session).model
-                },
-                // The coordinator's own bounded usage read, wired exactly like
-                // orca_status: one host read per coordinator, capped and raced
-                // against the shared timeline deadline by the reader itself.
-                readCoordinatorUsage: (sessionID: string, timeoutMs: number) =>
-                  readCoordinatorUsage(orca, sessionID, timeoutMs),
-                // Live worktree progress for the missions list: a cheap, async,
-                // deadline-bound git read. It runs off the event loop and is
-                // capped by the reader's own remaining budget, so a slow or
-                // missing checkout only leaves the fields out.
-                readWorktreeState: async (mission, timeoutMs: number) => {
-                  const worktree = mission.worktree
-                  if (!isValidWorktreeRecord(worktree)) return undefined
-                  return readWorktreeStateAsync(worktree, { timeoutMs })
-                },
-              },
+              timelineDetailDeps(deadlineAt),
               mainSessionID,
             )
             emitDiagnostic(orca, {
@@ -196,11 +204,86 @@ export default Plugin.define({
             throw error
           }
         },
+        missionList: async (input) => {
+          // The panel refresh path: summaries only. It deliberately gets no
+          // rates/model/usage/worktree readers, so it cannot trigger a catalog
+          // read or any per-mission server work beyond the cheap index.
+          const requestStartedAt = Date.now()
+          const deadlineAt = requestStartedAt + TIMELINE_BUDGET_MS
+          const { mainSessionID } = input as { mainSessionID: string }
+          try {
+            const output = await readMissionList(
+              { missions, ledger: store, deadlineAt },
+              mainSessionID,
+            )
+            emitDiagnostic(orca, {
+              event: "rpc.request",
+              rootSessionID: mainSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "ok",
+              data: { method: "missionList" },
+            })
+            return output
+          } catch (error) {
+            emitDiagnostic(orca, {
+              event: "rpc.error",
+              rootSessionID: mainSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "error",
+              errorKind: "unknown",
+              errorCode: "mission_list_failed",
+              data: { method: "missionList" },
+            })
+            console.error("[orca] failed to read mission list", error)
+            throw error
+          }
+        },
+        missionDetail: async (input) => {
+          // One mission's full timeline, with ownership re-checked by the
+          // reader. Unknown or foreign ids return `{}`.
+          const requestStartedAt = Date.now()
+          const deadlineAt = requestStartedAt + TIMELINE_BUDGET_MS
+          const { mainSessionID, missionID } = input as {
+            mainSessionID: string
+            missionID: string
+          }
+          try {
+            const output = await readMissionDetail(
+              timelineDetailDeps(deadlineAt),
+              mainSessionID,
+              missionID,
+            )
+            emitDiagnostic(orca, {
+              event: "rpc.request",
+              rootSessionID: mainSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "ok",
+              data: { method: "missionDetail" },
+            })
+            return output
+          } catch (error) {
+            emitDiagnostic(orca, {
+              event: "rpc.error",
+              rootSessionID: mainSessionID,
+              durationMs: Date.now() - requestStartedAt,
+              outcome: "error",
+              errorKind: "unknown",
+              errorCode: "mission_detail_failed",
+              data: { method: "missionDetail" },
+            })
+            console.error("[orca] failed to read mission detail", error)
+            throw error
+          }
+        },
         doctor: async () => runDoctor(orca),
       })
       registrations.push(rpc)
 
       const emitMissionChanged = (mainSessionID: string, missionID: string): void => {
+        // A run, usage or model update may have changed the detail without
+        // bumping the mission record revision, so the cached total is no longer
+        // trustworthy. Drop it before telling clients to invalidate.
+        forgetMissionTotal(missionID)
         const emitStartedAt = Date.now()
         void rpc.events
           .emit("missionChanged", { mainSessionID, missionID })
@@ -259,7 +342,10 @@ export default Plugin.define({
             const ref = await missions.findByCoordinator(run.rootSessionID, {
               fresh: !missions.isCoordinatorSession(run.rootSessionID),
             })
-            if (ref) emitMissionChanged(ref.mainSessionID, ref.id)
+            if (ref) {
+              forgetMissionTotal(ref.id)
+              emitMissionChanged(ref.mainSessionID, ref.id)
+            }
           } catch {
             // A failed lookup must not turn a committed ledger write into an error.
           }

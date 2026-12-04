@@ -140,7 +140,10 @@ export interface MissionRef {
   coordinatorSessionID: string
   state: MissionState
   goal: string
+  createdAt?: number
   updatedAt: number
+  /** Monotonic record revision, so a list can key a cached detail without opening it. */
+  revision?: number
   /** Bounded projection for authority/status; never the full decision list. */
   openDecisions?: Array<{
     id: string
@@ -150,7 +153,7 @@ export interface MissionRef {
   }>
   /** Exact number of open decisions, even when `openDecisions` is capped. */
   openDecisionCount?: number
-  final?: { outcome: string; summary: string }
+  final?: { outcome: string; summary: string; at?: number }
   /** Additive routing projections; absent on legacy records. */
   isolation?: MissionIsolation
   worktree?: Pick<MissionWorktree, "directory" | "branch" | "baseDirectory" | "baseBranch">

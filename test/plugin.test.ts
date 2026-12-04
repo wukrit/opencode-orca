@@ -1546,17 +1546,24 @@ describe("missions rpc and missionChanged event", () => {
     }
   })
 
-  test("the missions handler tags its diagnostics with the method", async () => {
+  test("the mission handlers tag their diagnostics with the method", async () => {
     const harness = createHarness()
     const { cleanup, handlers } = await setupWithDiagnostics(harness, { enabled: true })
     try {
       await handlers.missions({ mainSessionID: "ses_main" }, {} as any)
-      const exported = await handlers.diagnosticsExport({})
-      const request = exported.events.find(
-        (event: any) => event.event === "rpc.request" && event.data?.method === "missions",
+      await handlers.missionList({ mainSessionID: "ses_main" }, {} as any)
+      await handlers.missionDetail(
+        { mainSessionID: "ses_main", missionID: "mis_unknown" },
+        {} as any,
       )
-      expect(request).toBeDefined()
-      expect(request?.outcome).toBe("ok")
+      const exported = await handlers.diagnosticsExport({})
+      for (const method of ["missions", "missionList", "missionDetail"] as const) {
+        const request = exported.events.find(
+          (event: any) => event.event === "rpc.request" && event.data?.method === method,
+        )
+        expect(request, method).toBeDefined()
+        expect(request?.outcome).toBe("ok")
+      }
     } finally {
       await cleanup()
     }

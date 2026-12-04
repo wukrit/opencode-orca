@@ -30,9 +30,23 @@ if (source.trim().length === 0) {
 }
 
 // The panel is mounted with a Style object; its selectors must travel inline.
-for (const marker of [".orca-run", ".orca-mission", "--orca-text"]) {
+for (const marker of [
+  ".orca-run",
+  ".orca-mission",
+  ".orca-missions-scroll",
+  "--orca-text",
+  "--orca-timeline-min",
+]) {
   if (!source.includes(marker)) {
     fail(`panel CSS is not inlined (${marker} missing)`)
+  }
+}
+
+// The panel reads the cheap summary list and one selected detail; the old
+// whole-session `missions` call must not come back as the panel's data path.
+for (const marker of ["missionList", "missionDetail"]) {
+  if (!source.includes(marker)) {
+    fail(`panel does not call ${marker}`)
   }
 }
 

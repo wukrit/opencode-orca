@@ -752,3 +752,49 @@ describe("mission selection", () => {
     expect(pickPinnedMission([started, done], "done", "started")).toBe(started)
   })
 })
+
+describe("render keys", () => {
+  test("returned events carry the packed sub-column of their own bar", () => {
+    const both = [
+      order("A", "returned", { createdAt: 1, startedAt: 1_000, returnedAt: 2_000 }),
+      order("B", "returned", { createdAt: 1, startedAt: 1_000, returnedAt: 2_000 }),
+    ]
+    const model = buildTimeline(
+      mission({
+        runs: [run("run_1", 1, both)],
+      }),
+    )
+    const bars = new Map(model.bars.map((bar) => [bar.orderID, bar]))
+    const returned = model.events.filter((event) => event.kind === "returned")
+    expect(returned).toHaveLength(2)
+    for (const event of returned) {
+      expect(event.nodeColumn).toBe(bars.get(event.orderID!)!.column)
+    }
+    // Different columns, so the nodes do not stack on one another.
+    expect(new Set(returned.map((event) => event.nodeColumn)).size).toBe(2)
+  })
+
+  test("waits have stable, unique keys for keyed rendering", () => {
+    const model = buildTimeline(
+      mission({
+        createdAt: 0,
+        updatedAt: 200_000,
+        runs: [
+          run("run_1", 1, [order("A", "verified", { createdAt: 1, startedAt: 1, returnedAt: 2_000 })], {
+            verifiedAt: 2_000,
+            verdict: "verified",
+          }),
+          run("run_2", 150_000, [order("B", "verified", { createdAt: 150_000, startedAt: 150_000, returnedAt: 151_000 })], {
+            verifiedAt: 151_000,
+            verdict: "verified",
+          }),
+        ],
+      }),
+    )
+    expect(model.waits.length).toBeGreaterThan(0)
+    for (const wait of model.waits) {
+      expect(wait.id).toStartWith("wait:")
+    }
+    expect(new Set(model.waits.map((wait) => wait.id)).size).toBe(model.waits.length)
+  })
+})

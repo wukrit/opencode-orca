@@ -37,6 +37,8 @@ import type { Order, Run, Stage, TokenBreakdown, VerificationVerdict } from "./t
 import type { SessionUsage } from "./usage.ts"
 
 export const TIMELINE_MISSION_LIMIT = STATUS_MISSION_LIMIT
+/** Hard cap on mission bodies one summary-list call may open. */
+export const TIMELINE_MAX_LIST_BODY_READS = TIMELINE_MISSION_LIMIT * 2
 export const TIMELINE_RUN_LIMIT = STATUS_RUN_LIMIT
 export const TIMELINE_MAX_ORDERS_PER_RUN = STATUS_MAX_ORDERS_PER_RUN
 export const TIMELINE_MAX_GOAL_CHARS = STATUS_MAX_GOAL_CHARS
@@ -180,6 +182,13 @@ export interface MissionTimeline {
   goal: string
   state: MissionState
   coordinatorSessionID: string
+  /**
+   * Opaque mission-record revision; equal to the value `MissionSummary.revision`
+   * reports. It changes when the mission record changes, not when a run, usage
+   * or session-model update lands; clients must invalidate cached detail on the
+   * `changed`/`missionChanged` events.
+   */
+  revision?: string
   coordinatorModel?: string
   mainModel?: string
   /** Persisted isolation; omitted for legacy records that never stored it. */
@@ -210,6 +219,41 @@ export interface MissionsOutput {
   /** Newest first, bounded. */
   missions: MissionTimeline[]
   missionsTruncated?: boolean
+  partial?: boolean
+}
+
+/** One row of the missions list: no runs, orders or usage. Optional means unknown, never zero. */
+export interface MissionSummary {
+  id: string
+  goal: string // clipped like MissionTimeline.goal
+  state: MissionState
+  createdAt: number
+  updatedAt: number
+  /**
+   * Opaque mission-record revision. It changes when the mission record changes,
+   * not when a run, usage or session-model update lands; a stable value on a
+   * finished mission only means the record did not change. Clients must
+   * invalidate cached detail on `changed`/`missionChanged`.
+   */
+  revision: string
+  isolation?: "shared" | "worktree"
+  final?: { outcome: "verified" | "unverified" | "failed"; at: number }
+  /** Count of open decisions, when known. */
+  openDecisions?: number
+  /** Mission cost total when it is known without opening the full timeline (e.g. from a bounded server cache); omitted = unknown. */
+  total?: TimelineTotal
+}
+
+/** Newest first, bounded. */
+export interface MissionListOutput {
+  missions: MissionSummary[]
+  missionsTruncated?: boolean
+  partial?: boolean
+}
+
+/** One mission's full timeline. `mission` is omitted when unknown or not owned. */
+export interface MissionDetailOutput {
+  mission?: MissionTimeline
   partial?: boolean
 }
 
@@ -837,6 +881,7 @@ export function buildMissionTimeline(input: MissionTimelineInput): MissionTimeli
     ...(worktree !== undefined ? { worktree } : {}),
     createdAt: finiteNumber(mission.createdAt) ?? 0,
     updatedAt: finiteNumber(mission.updatedAt) ?? 0,
+    revision: missionRevision(mission),
     decisions: decisions.views,
     ...(decisions.truncated ? { decisionsTruncated: true } : {}),
     ...(final !== undefined ? { final } : {}),
@@ -854,6 +899,543 @@ export function buildMissionTimeline(input: MissionTimelineInput): MissionTimeli
 function modelValue(value: unknown, flags: TextFlags): string | undefined {
   if (typeof value !== "string" || value.trim() === "") return undefined
   return clip(value, TIMELINE_MAX_MODEL_CHARS, flags)
+}
+
+/**
+ * Opaque mission-record revision. It pairs the record's monotonic revision with
+ * its update time, so a record mutation always changes it and a finished
+ * mission's value is stable across calls while the record is untouched.
+ *
+ * It deliberately does not cover ledger-run, usage or session-model updates:
+ * those can change detail without bumping the mission record. Clients
+ * invalidate cached detail on `changed`/`missionChanged`; this value is used by
+ * the server's bounded total cache only together with explicit invalidation.
+ */
+export function missionRevision(
+  mission: Pick<MissionRecord, "updatedAt" | "revision">,
+): string {
+  const updatedAt = finiteNumber(mission.updatedAt) ?? 0
+  const revision =
+    typeof mission.revision === "number" && Number.isFinite(mission.revision)
+      ? Math.trunc(mission.revision)
+      : 0
+  return `${Math.trunc(updatedAt)}:${revision}`
+}
+
+/** Bound on the detail-derived mission total cache. */
+export const TIMELINE_TOTAL_CACHE_LIMIT = 256
+const missionTotalCache = new Map<string, TimelineTotal>()
+
+/** Test/support hook: drop every cached mission total. */
+export function clearMissionTotalCache(): void {
+  missionTotalCache.clear()
+}
+
+/**
+ * Drop every cached total for one mission. The host calls this whenever it
+ * emits `changed`/`missionChanged`, because a run, usage or model update does
+ * not necessarily bump the mission record revision.
+ */
+export function forgetMissionTotal(missionID: string): void {
+  if (typeof missionID !== "string" || missionID.length === 0) return
+  const prefix = `${missionID}\u0000`
+  for (const key of [...missionTotalCache.keys()]) {
+    if (key.startsWith(prefix)) missionTotalCache.delete(key)
+  }
+}
+
+function missionTotalKey(mainSessionID: string, id: string, revision: string): string {
+  // The main session is part of the key so a stale/foreign ref can never pick
+  // up another session's cached total, even for an equal id and revision.
+  return `${id}\u0000${mainSessionID}\u0000${revision}`
+}
+
+function cachedMissionTotal(
+  mainSessionID: string,
+  id: string,
+  revision: string,
+): TimelineTotal | undefined {
+  return missionTotalCache.get(missionTotalKey(mainSessionID, id, revision))
+}
+
+/**
+ * Remember a detail total only when it is genuinely complete: the ledger read
+ * was not truncated/unreadable/deadline-cut, and the total itself has no
+ * unknown worker cost, missing coordinator cost or missing rates. Display
+ * clipping (`timeline.partial`) is irrelevant here: a clipped goal or order
+ * list still has a complete cost total.
+ */
+function rememberMissionTotal(
+  mainSessionID: string,
+  timeline: MissionTimeline,
+  ledgerComplete: boolean,
+): void {
+  if (!ledgerComplete || timeline.total.partial || timeline.revision === undefined) return
+  const key = missionTotalKey(mainSessionID, timeline.id, timeline.revision)
+  if (missionTotalCache.has(key)) missionTotalCache.delete(key)
+  missionTotalCache.set(key, timeline.total)
+  while (missionTotalCache.size > TIMELINE_TOTAL_CACHE_LIMIT) {
+    const oldest = missionTotalCache.keys().next().value
+    if (oldest === undefined) break
+    missionTotalCache.delete(oldest)
+  }
+}
+
+interface MissionCandidate {
+  id: string
+  ref?: MissionRef
+}
+
+interface CandidateListing {
+  candidates: MissionCandidate[]
+  totalCandidates: number
+  partial: boolean
+  /** The cheap listing itself did not complete before the deadline. */
+  failed: boolean
+}
+
+/**
+ * Enumerate candidate missions from the cheap main index when the store offers
+ * it, else from the refs-only legacy listing. No mission body is opened here.
+ */
+async function collectMissionCandidates(
+  deps: TimelineDeps,
+  mainSessionID: string,
+  remaining: () => number,
+): Promise<CandidateListing> {
+  const candidates: MissionCandidate[] = []
+
+  if (deps.missions.listMainIndex) {
+    const index = await withinDeadline(
+      deps.missions.listMainIndex(mainSessionID),
+      remaining(),
+    )
+    if (index === undefined) {
+      return { candidates: [], totalCandidates: 0, partial: true, failed: true }
+    }
+    const seen = new Set<string>()
+    // In-memory refs are cheap and newest-first; persisted ids are append
+    // ordered (oldest first), so reversing them approximates newest-first
+    // without opening a body.
+    const refs = index.refs
+      .filter(
+        (ref) =>
+          ref &&
+          typeof ref.id === "string" &&
+          ref.id.length > 0 &&
+          ref.mainSessionID === mainSessionID &&
+          typeof ref.coordinatorSessionID === "string" &&
+          ref.coordinatorSessionID.length > 0,
+      )
+      .sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id))
+    for (const ref of refs) {
+      if (seen.has(ref.id)) continue
+      seen.add(ref.id)
+      candidates.push({ id: ref.id, ref })
+    }
+    for (let indexPosition = index.ids.length - 1; indexPosition >= 0; indexPosition -= 1) {
+      const id = index.ids[indexPosition]
+      if (typeof id !== "string" || id.length === 0 || seen.has(id)) continue
+      seen.add(id)
+      candidates.push({ id })
+    }
+    return { candidates, totalCandidates: candidates.length, partial: false, failed: false }
+  }
+
+  // Legacy/test stores without the cheap listing: read the refs, then still
+  // bound body reads by the cap and the deadline.
+  let listed: MissionRef[] | undefined
+  try {
+    listed = await withinDeadline(deps.missions.listByMain(mainSessionID), remaining())
+  } catch {
+    listed = undefined
+  }
+  if (listed === undefined) {
+    return { candidates: [], totalCandidates: 0, partial: true, failed: true }
+  }
+  const seen = new Set<string>()
+  const ordered = [...listed].sort(
+    (left, right) =>
+      (finiteNumber(right?.updatedAt) ?? 0) - (finiteNumber(left?.updatedAt) ?? 0) ||
+      String(left?.id ?? "").localeCompare(String(right?.id ?? "")),
+  )
+  for (const ref of ordered) {
+    if (!ref || typeof ref.id !== "string" || ref.id.length === 0) continue
+    if (ref.mainSessionID !== mainSessionID) continue
+    if (typeof ref.coordinatorSessionID !== "string" || ref.coordinatorSessionID.length === 0) {
+      continue
+    }
+    if (seen.has(ref.id)) continue
+    seen.add(ref.id)
+    candidates.push({ id: ref.id, ref })
+  }
+  return { candidates, totalCandidates: candidates.length, partial: false, failed: false }
+}
+
+interface MissionRunsRead {
+  runs: Run[]
+  runsTruncated: boolean
+  partial: boolean
+  /** Run budget consumed by this read, for the shared multi-mission budget. */
+  consumed: number
+}
+
+/** Read only the ledger runs rooted at one mission's coordinator. */
+async function readMissionRuns(
+  deps: TimelineDeps,
+  coordinatorSessionID: string,
+  take: number,
+  remaining: () => number,
+): Promise<MissionRunsRead> {
+  if (take <= 0) return { runs: [], runsTruncated: true, partial: true, consumed: 0 }
+  const snapshot = await withinDeadline(
+    deps.ledger.listForStatus(coordinatorSessionID, take),
+    remaining(),
+  )
+  if (snapshot === undefined) {
+    return { runs: [], runsTruncated: true, partial: true, consumed: 0 }
+  }
+  // Defence in depth: only runs rooted at this mission's coordinator may enter
+  // its timeline, even if a faulty ledger returns a foreign one.
+  const owned = snapshot.runs.filter(
+    (entry) => entry.rootSessionID === coordinatorSessionID,
+  )
+  const runsTruncated =
+    snapshot.truncated ||
+    snapshot.unreadable > 0 ||
+    owned.length !== snapshot.runs.length
+  return {
+    runs: owned,
+    runsTruncated,
+    partial: runsTruncated,
+    consumed: Math.min(take, snapshot.runs.length + snapshot.unreadable),
+  }
+}
+
+/** Optional live worktree state, capped and only for a live valid worktree mission. */
+async function readWorktreeStateFor(
+  deps: TimelineDeps,
+  mission: MissionRecord,
+  remaining: () => number,
+): Promise<{ commitsAhead?: number; uncommitted?: boolean | number } | undefined> {
+  if (
+    deps.readWorktreeState === undefined ||
+    mission.isolation !== "worktree" ||
+    !isValidWorktreeRecord(mission.worktree) ||
+    mission.final !== undefined ||
+    remaining() <= 0
+  ) {
+    return undefined
+  }
+  const cap = Math.min(remaining(), TIMELINE_WORKTREE_STATE_TIMEOUT_MS)
+  if (cap <= 0) return undefined
+  return await withinDeadline(deps.readWorktreeState(mission, cap), cap)
+}
+
+/** One actually stored session model, capped and never the requested model. */
+async function readModelWithin(
+  deps: TimelineDeps,
+  sessionID: string,
+  remaining: () => number,
+): Promise<{ model?: string; truncated: boolean }> {
+  if (deps.readModel === undefined || remaining() <= 0) return { truncated: false }
+  const read = await withinDeadline(
+    deps.readModel(sessionID),
+    Math.min(remaining(), 250),
+  )
+  if (read === undefined) return { truncated: false }
+  const flags: TextFlags = { truncated: false }
+  const model = modelValue(read, flags)
+  return {
+    ...(model !== undefined ? { model } : {}),
+    truncated: flags.truncated,
+  }
+}
+
+/** One coordinator usage read raced against its cap and the shared deadline. */
+function readCoordinatorFor(
+  deps: TimelineDeps,
+  coordinatorSessionID: string,
+  remaining: () => number,
+): Promise<CoordinatorRead> {
+  if (deps.readCoordinatorUsage === undefined) return Promise.resolve({ kind: "absent" })
+  const remainingMs = remaining()
+  if (remainingMs <= 0) return Promise.resolve({ kind: "deadline" })
+  const timeoutMs = Math.min(TIMELINE_COORDINATOR_READ_TIMEOUT_MS, remainingMs)
+  return raceCoordinatorUsage(
+    Promise.resolve().then(() =>
+      deps.readCoordinatorUsage!(coordinatorSessionID, timeoutMs),
+    ),
+    timeoutMs,
+  )
+}
+
+function finalFromRef(ref: MissionRef): MissionSummary["final"] | undefined {
+  const final = ref.final
+  if (!final) return undefined
+  if (final.outcome !== "verified" && final.outcome !== "unverified" && final.outcome !== "failed") {
+    return undefined
+  }
+  const at = finiteNumber(final.at)
+  if (at === undefined) return undefined
+  return { outcome: final.outcome, at }
+}
+
+/**
+ * A summary from an enriched ref, or undefined when the ref lacks a field the
+ * summary contract requires (createdAt/revision/final time) and a body read is
+ * needed. A real store's refs carry all of them, so a refresh opens no bodies.
+ */
+function summaryFromRef(ref: MissionRef): MissionSummary | undefined {
+  const createdAt = finiteNumber(ref.createdAt)
+  const updatedAt = finiteNumber(ref.updatedAt)
+  if (createdAt === undefined || updatedAt === undefined) return undefined
+  if (typeof ref.revision !== "number" || !Number.isFinite(ref.revision)) return undefined
+  const final = ref.final === undefined ? undefined : finalFromRef(ref)
+  if (ref.final !== undefined && final === undefined) return undefined
+  const flags: TextFlags = { truncated: false }
+  const openDecisions = finiteNumber(ref.openDecisionCount)
+  return {
+    id: ref.id,
+    goal: clip(ref.goal, TIMELINE_MAX_GOAL_CHARS, flags),
+    state: ref.state,
+    createdAt,
+    updatedAt,
+    revision: missionRevision({ updatedAt, revision: ref.revision }),
+    ...(ref.isolation === "shared" || ref.isolation === "worktree"
+      ? { isolation: ref.isolation }
+      : {}),
+    ...(final !== undefined ? { final } : {}),
+    ...(openDecisions !== undefined && openDecisions >= 0
+      ? { openDecisions: Math.floor(openDecisions) }
+      : {}),
+  }
+}
+
+/** A summary straight from a mission body: still no ledger, usage, model or git. */
+function summaryFromRecord(mission: MissionRecord): MissionSummary {
+  const flags: TextFlags = { truncated: false }
+  const open = Array.isArray(mission.decisions)
+    ? mission.decisions.filter((decision) => decision.status === "open").length
+    : 0
+  const final = finalView(mission)
+  return {
+    id: mission.id,
+    goal: clip(mission.goal, TIMELINE_MAX_GOAL_CHARS, flags),
+    state: mission.state,
+    createdAt: finiteNumber(mission.createdAt) ?? 0,
+    updatedAt: finiteNumber(mission.updatedAt) ?? 0,
+    revision: missionRevision(mission),
+    ...(mission.isolation === "shared" || mission.isolation === "worktree"
+      ? { isolation: mission.isolation }
+      : {}),
+    ...(final !== undefined ? { final } : {}),
+    ...(open > 0 ? { openDecisions: open } : {}),
+  }
+}
+
+/**
+ * Read the bounded mission summary list for one main session.
+ *
+ * This is the panel refresh path. It never reads ledger runs, coordinator
+ * usage, session models or git state. Bodies are opened only for index entries
+ * with no enriched ref, bounded by `TIMELINE_MISSION_LIMIT` and the shared
+ * deadline, and the only cost information is a total already produced by a
+ * detail read (bounded in-process cache keyed by mission id + revision).
+ */
+export async function readMissionList(
+  deps: TimelineDeps,
+  mainSessionID: string,
+): Promise<MissionListOutput> {
+  if (typeof mainSessionID !== "string" || mainSessionID.length === 0) {
+    return { missions: [] }
+  }
+  const deadlineAt =
+    deps.deadlineAt ?? Date.now() + Math.max(1, deps.deadlineMs ?? TIMELINE_BUDGET_MS)
+  const remaining = (): number => deadlineAt - Date.now()
+
+  const listing = await collectMissionCandidates(deps, mainSessionID, remaining)
+  if (listing.failed) return { missions: [], partial: true }
+
+  const missions: MissionSummary[] = []
+  let partial = listing.partial
+  let bodyReads = 0
+
+  for (const candidate of listing.candidates) {
+    if (missions.length >= TIMELINE_MISSION_LIMIT) break
+    if (remaining() <= 0) {
+      partial = true
+      break
+    }
+
+    let summary = candidate.ref !== undefined ? summaryFromRef(candidate.ref) : undefined
+    if (summary === undefined) {
+      // A stale, foreign or unreadable index-only id costs one body read. Cap
+      // the total so a corrupted index cannot turn one refresh into a scan.
+      if (bodyReads >= TIMELINE_MAX_LIST_BODY_READS) {
+        partial = true
+        break
+      }
+      bodyReads += 1
+      let mission: MissionRecord | undefined
+      try {
+        mission = await withinDeadline(deps.missions.get(candidate.id), remaining())
+      } catch {
+        mission = undefined
+      }
+      if (!mission) {
+        partial = true
+        continue
+      }
+      // Same ownership re-checks as the full timeline: a stale index or a
+      // foreign record never crosses into this session's list.
+      if (mission.mainSessionID !== mainSessionID || mission.id !== candidate.id) {
+        partial = true
+        continue
+      }
+      if (
+        candidate.ref !== undefined &&
+        mission.coordinatorSessionID !== candidate.ref.coordinatorSessionID
+      ) {
+        partial = true
+        continue
+      }
+      if (
+        typeof mission.coordinatorSessionID !== "string" ||
+        mission.coordinatorSessionID.length === 0
+      ) {
+        partial = true
+        continue
+      }
+      summary = summaryFromRecord(mission)
+    }
+
+    const total = cachedMissionTotal(mainSessionID, summary.id, summary.revision)
+    missions.push(total !== undefined ? { ...summary, total } : summary)
+  }
+
+  missions.sort(
+    (left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id),
+  )
+  if (listing.totalCandidates > missions.length) partial = true
+
+  return {
+    missions,
+    ...(listing.totalCandidates > missions.length ? { missionsTruncated: true } : {}),
+    ...(partial ? { partial: true } : {}),
+  }
+}
+
+/**
+ * Read one mission's full bounded timeline.
+ *
+ * Ownership is re-checked against the full record: the record must be owned by
+ * `mainSessionID`, its id must match the requested id, and its coordinator
+ * session must be present. An unknown or foreign mission returns `{}` so the
+ * RPC leaks nothing beyond "nothing here". The expensive optional reads —
+ * ledger runs, coordinator usage, protocol/model lookup and worktree git state
+ * — happen only here, for exactly this mission.
+ */
+export async function readMissionDetail(
+  deps: TimelineDeps,
+  mainSessionID: string,
+  missionID: string,
+): Promise<MissionDetailOutput> {
+  if (
+    typeof mainSessionID !== "string" ||
+    mainSessionID.length === 0 ||
+    typeof missionID !== "string" ||
+    missionID.length === 0
+  ) {
+    return {}
+  }
+  const deadlineAt =
+    deps.deadlineAt ?? Date.now() + Math.max(1, deps.deadlineMs ?? TIMELINE_BUDGET_MS)
+  const remaining = (): number => deadlineAt - Date.now()
+  const emptyRates = new Map<string, ModelRates>()
+  const ratesTask =
+    deps.rates === undefined ? undefined : Promise.resolve(deps.rates)
+  if (ratesTask) void ratesTask.catch(() => {})
+
+  let mission: MissionRecord | undefined
+  try {
+    mission = await withinDeadline(deps.missions.get(missionID), remaining())
+  } catch {
+    mission = undefined
+  }
+  if (!mission) {
+    // A missing mission is nothing; a deadline hit is honestly partial.
+    return remaining() <= 0 ? { partial: true } : {}
+  }
+  if (mission.mainSessionID !== mainSessionID || mission.id !== missionID) {
+    return {}
+  }
+  if (
+    typeof mission.coordinatorSessionID !== "string" ||
+    mission.coordinatorSessionID.length === 0
+  ) {
+    return {}
+  }
+
+  let partial = false
+  const runsRead = await readMissionRuns(
+    deps,
+    mission.coordinatorSessionID,
+    TIMELINE_RUN_LIMIT,
+    remaining,
+  )
+  if (runsRead.partial) partial = true
+
+  const worktreeState = await readWorktreeStateFor(deps, mission, remaining)
+  const coordinatorModel = await readModelWithin(
+    deps,
+    mission.coordinatorSessionID,
+    remaining,
+  )
+  if (coordinatorModel.truncated) partial = true
+
+  let rates: ReadonlyMap<string, ModelRates> = emptyRates
+  if (ratesTask !== undefined) {
+    const resolved = await withinDeadline(ratesTask, remaining())
+    if (resolved !== undefined) rates = resolved
+  }
+
+  const mainModel = await readModelWithin(deps, mainSessionID, remaining)
+  if (mainModel.truncated) partial = true
+
+  const coordinatorRead = await readCoordinatorFor(
+    deps,
+    mission.coordinatorSessionID,
+    remaining,
+  )
+  const coordinatorCost =
+    coordinatorRead.kind === "absent"
+      ? undefined
+      : coordinatorRead.kind === "deadline"
+        ? unreadCoordinator("coordinator session not read (deadline)")
+        : coordinatorRead.kind === "error"
+          ? unreadCoordinator("coordinator session unreadable")
+          : resolveCoordinatorCost(coordinatorRead.value, rates)
+
+  const timeline = buildMissionTimeline({
+    mission,
+    runs: runsRead.runs,
+    runsTruncated: runsRead.runsTruncated,
+    rates,
+    ...(coordinatorModel.model !== undefined
+      ? { coordinatorModel: coordinatorModel.model }
+      : {}),
+    ...(mainModel.model !== undefined ? { mainModel: mainModel.model } : {}),
+    ...(coordinatorCost !== undefined ? { coordinatorCost } : {}),
+    ...(worktreeState !== undefined ? { worktreeState } : {}),
+  })
+  if (timeline.partial) partial = true
+  rememberMissionTotal(mainSessionID, timeline, !runsRead.runsTruncated)
+
+  return {
+    mission: timeline,
+    ...(partial ? { partial: true } : {}),
+  }
 }
 
 /**
@@ -887,70 +1469,11 @@ export async function readMissionsTimeline(
     deps.rates === undefined ? undefined : Promise.resolve(deps.rates)
   if (ratesTask) void ratesTask.catch(() => {})
 
-  interface Candidate {
-    id: string
-    ref?: MissionRef
-  }
-  const candidates: Candidate[] = []
-  let totalCandidates = 0
-  let partial = false
-
-  if (deps.missions.listMainIndex) {
-    const index = await withinDeadline(
-      deps.missions.listMainIndex(mainSessionID),
-      remaining(),
-    )
-    if (index === undefined) return { missions: [], partial: true }
-    const seen = new Set<string>()
-    // In-memory refs are cheap and newest-first; persisted ids are append
-    // ordered (oldest first), so reversing them approximates newest-first
-    // without opening a body.
-    const refs = index.refs
-      .filter(
-        (ref) =>
-          ref &&
-          typeof ref.id === "string" &&
-          ref.id.length > 0 &&
-          ref.mainSessionID === mainSessionID &&
-          typeof ref.coordinatorSessionID === "string" &&
-          ref.coordinatorSessionID.length > 0,
-      )
-      .sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id))
-    for (const ref of refs) {
-      if (seen.has(ref.id)) continue
-      seen.add(ref.id)
-      candidates.push({ id: ref.id, ref })
-    }
-    for (let indexPosition = index.ids.length - 1; indexPosition >= 0; indexPosition -= 1) {
-      const id = index.ids[indexPosition]
-      if (typeof id !== "string" || id.length === 0 || seen.has(id)) continue
-      seen.add(id)
-      candidates.push({ id })
-    }
-    totalCandidates = candidates.length
-  } else {
-    // Legacy/test stores without the cheap listing: read the refs, then still
-    // bound body reads by the cap and the deadline.
-    let listed: MissionRef[] | undefined
-    try {
-      listed = await withinDeadline(deps.missions.listByMain(mainSessionID), remaining())
-    } catch {
-      listed = undefined
-    }
-    if (listed === undefined) return { missions: [], partial: true }
-    const seen = new Set<string>()
-    for (const ref of listed) {
-      if (!ref || typeof ref.id !== "string" || ref.id.length === 0) continue
-      if (ref.mainSessionID !== mainSessionID) continue
-      if (typeof ref.coordinatorSessionID !== "string" || ref.coordinatorSessionID.length === 0) {
-        continue
-      }
-      if (seen.has(ref.id)) continue
-      seen.add(ref.id)
-      candidates.push({ id: ref.id, ref })
-    }
-    totalCandidates = candidates.length
-  }
+  const listing = await collectMissionCandidates(deps, mainSessionID, remaining)
+  if (listing.failed) return { missions: [], partial: true }
+  const candidates = listing.candidates
+  const totalCandidates = listing.totalCandidates
+  let partial = listing.partial
 
   let budget = TIMELINE_RUN_LIMIT
   const collected: Array<{
@@ -1010,67 +1533,30 @@ export async function readMissionsTimeline(
     } else {
       const slotsLeft = Math.max(1, Math.min(candidates.length, TIMELINE_MISSION_LIMIT) - collected.length)
       const take = Math.min(budget, Math.max(1, Math.floor(budget / slotsLeft)))
-      const snapshot = await withinDeadline(
-        deps.ledger.listForStatus(mission.coordinatorSessionID, take),
-        remaining(),
+      const runsRead = await readMissionRuns(
+        deps,
+        mission.coordinatorSessionID,
+        take,
+        remaining,
       )
-      if (snapshot === undefined) {
-        // The read did not finish before the deadline: report what is known
-        // (the mission itself) and flag the timeline honestly.
-        runsTruncated = true
-        partial = true
-      } else {
-        // Defence in depth: only runs rooted at this mission's coordinator may
-        // enter its timeline, even if a faulty ledger returns a foreign one.
-        const owned = snapshot.runs.filter(
-          (entry) => entry.rootSessionID === mission.coordinatorSessionID,
-        )
-        if (owned.length !== snapshot.runs.length) {
-          runsTruncated = true
-          partial = true
-        }
-        runs = owned
-        budget -= Math.min(take, snapshot.runs.length + snapshot.unreadable)
-        if (snapshot.truncated || snapshot.unreadable > 0) {
-          runsTruncated = true
-          partial = true
-        }
-      }
+      runs = runsRead.runs
+      runsTruncated = runsRead.runsTruncated
+      if (runsRead.partial) partial = true
+      budget -= runsRead.consumed
     }
 
-    let worktreeState:
-      | { commitsAhead?: number; uncommitted?: boolean | number }
-      | undefined
     // Read-time worktree state is optional, async and capped to a small slice of
     // the remaining budget. It is only attempted for a live, valid worktree
     // mission; failure is silent and leaves the optional fields out.
-    if (
-      deps.readWorktreeState !== undefined &&
-      mission.isolation === "worktree" &&
-      isValidWorktreeRecord(mission.worktree) &&
-      mission.final === undefined &&
-      remaining() > 0
-    ) {
-      const cap = Math.min(remaining(), TIMELINE_WORKTREE_STATE_TIMEOUT_MS)
-      const read = await withinDeadline(
-        deps.readWorktreeState(mission, cap),
-        cap,
-      )
-      if (read !== undefined) worktreeState = read
-    }
+    const worktreeState = await readWorktreeStateFor(deps, mission, remaining)
 
-    let coordinatorModel: string | undefined
-    if (deps.readModel !== undefined && remaining() > 0) {
-      const read = await withinDeadline(
-        deps.readModel(mission.coordinatorSessionID),
-        Math.min(remaining(), 250),
-      )
-      if (read !== undefined) {
-        const flags: TextFlags = { truncated: false }
-        coordinatorModel = modelValue(read, flags)
-        if (flags.truncated) partial = true
-      }
-    }
+    const coordinatorModelRead = await readModelWithin(
+      deps,
+      mission.coordinatorSessionID,
+      remaining,
+    )
+    if (coordinatorModelRead.truncated) partial = true
+    const coordinatorModel = coordinatorModelRead.model
 
     collected.push({
       mission,
@@ -1094,16 +1580,10 @@ export async function readMissionsTimeline(
   }
 
   let mainModel: string | undefined
-  if (collected.length > 0 && deps.readModel !== undefined && remaining() > 0) {
-    const read = await withinDeadline(
-      deps.readModel(mainSessionID),
-      Math.min(remaining(), 250),
-    )
-    if (read !== undefined) {
-      const flags: TextFlags = { truncated: false }
-      mainModel = modelValue(read, flags)
-      if (flags.truncated) partial = true
-    }
+  if (collected.length > 0) {
+    const mainModelRead = await readModelWithin(deps, mainSessionID, remaining)
+    if (mainModelRead.truncated) partial = true
+    mainModel = mainModelRead.model
   }
 
   // Coordinator usage is read only when a reader was injected, with small

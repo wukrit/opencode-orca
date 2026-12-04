@@ -282,11 +282,19 @@ function toRef(mission: MissionRecord): MissionRef {
     coordinatorSessionID: mission.coordinatorSessionID,
     state: mission.state,
     goal: clip(mission.goal, MAX_GOAL),
+    createdAt: mission.createdAt,
     updatedAt: mission.updatedAt,
+    revision: mission.revision,
     ...(openDecisions.length > 0 ? { openDecisions } : {}),
     ...(openDecisionCount > 0 ? { openDecisionCount } : {}),
     ...(mission.final !== undefined
-      ? { final: { outcome: mission.final.outcome, summary: clip(mission.final.summary, MAX_SUMMARY) } }
+      ? {
+          final: {
+            outcome: mission.final.outcome,
+            summary: clip(mission.final.summary, MAX_SUMMARY),
+            at: mission.final.at,
+          },
+        }
       : {}),
     ...(mission.isolation !== undefined ? { isolation: mission.isolation } : {}),
     ...(mission.worktree !== undefined

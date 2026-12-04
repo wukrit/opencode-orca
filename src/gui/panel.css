@@ -2,6 +2,12 @@
  * Orca Run's mission rail. A narrow, host-themed sidebar: three rails, short
  * event labels, and a worker detail list that stays readable at 260px.
  * The stylesheet travels inside the single CJS bundle through Style.
+ *
+ * Vertical layout: the panel fills the sidebar height and never scrolls as a
+ * whole. The missions list is its own scroll container capped at 30% of the
+ * panel; the timeline is its own scroll container with a 50% minimum at
+ * comfortable heights (see src/gui/layout.ts for the exact rule). Container
+ * query units let CSS apply those rules without a resize observer.
  */
 
 .orca-run {
@@ -22,17 +28,18 @@
   --orca-run-background: var(--v2-surface-surface-base, Canvas);
 
   box-sizing: border-box;
+  container-name: orca-panel;
+  container-type: size;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
   max-width: 100%;
   height: 100%;
   min-height: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 10px 10px 14px;
+  max-height: 100%;
+  overflow: hidden;
+  padding: 0;
   color: var(--orca-text);
   font-family: var(--font-family-sans, ui-sans-serif, system-ui, sans-serif);
   font-size: var(--font-size-base, 12px);
@@ -62,13 +69,23 @@
   outline-offset: 2px;
 }
 
+/* Scroll containers that are not otherwise focusable join the tab order. */
+.orca-missions-scroll:focus-visible,
+.orca-timeline-region:focus-visible,
+.orca-worker-list:focus-visible {
+  outline: 2px solid var(--orca-focus);
+  outline-offset: -2px;
+}
+
 /* ── Header ───────────────────────────────────────────────────────── */
 
 .orca-header {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  padding: 10px 10px 0;
 }
 
 .orca-title {
@@ -92,18 +109,59 @@
 
 /* ── Mission list ─────────────────────────────────────────────────── */
 
+/*
+ * Caps: content-sized up to 30% of the panel, then shrunk by the height the
+ * fixed chrome and the timeline minimum need. The functions in layout.ts mirror
+ * these expressions exactly; at 800px this yields 30% and at 480px it is 108px
+ * (heading + two rows). Below 480px the cap and timeline floor relax.
+ */
 .orca-missions {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
-  gap: 2px;
   min-width: 0;
+  min-height: 0;
+  /* Percentage fallback with the same budget; @supports upgrades to cqh units. */
+  max-height: max(108px, min(30%, calc(100% - 50% - 145px)));
+  padding-inline: 10px;
+}
+
+/* Enforce the documented minimum only when the list actually has rows to show. */
+.orca-run[data-missions-min="true"] .orca-missions {
+  min-height: var(--orca-missions-min, 108px);
+}
+
+/*
+ * Details-open state is a toggle-event data attribute (no :has). It must not
+ * shrink the mission list; the detail head scrolls first and the details list
+ * has its own cap.
+ */
+.orca-run[data-details-open="true"][data-missions-min="true"] .orca-missions {
+  min-height: var(--orca-missions-min, 108px);
+}
+
+.orca-missions-scroll {
+  min-height: 0;
+  padding-bottom: 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  /* Focused rows must not hide under the sticky heading. */
+  scroll-padding-top: 22px;
 }
 
 .orca-section-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  padding-block: 2px;
+  /* Opaque: events and rows scroll under the heading without showing through. */
+  background: var(--orca-run-background);
 }
 
 .orca-section-title {
@@ -146,7 +204,7 @@
   grid-template-areas:
     "state cost"
     "goal goal";
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 1px 6px;
   align-items: baseline;
   width: 100%;
@@ -160,13 +218,14 @@
   font: inherit;
   text-align: start;
   cursor: pointer;
+  scroll-margin-top: 24px;
 }
 
 .orca-mission:hover {
   background: var(--orca-hover);
 }
 
-.orca-mission[aria-pressed="true"] {
+.orca-mission[data-selected="true"] {
   background: var(--orca-hover);
   box-shadow: inset 2px 0 0 var(--orca-accent);
 }
@@ -228,6 +287,7 @@
   grid-area: cost;
   min-width: 0;
   overflow: hidden;
+  text-align: end;
   color: var(--orca-muted);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
@@ -238,37 +298,105 @@
 
 /* ── Selected mission ─────────────────────────────────────────────── */
 
+/*
+ * The head is content-sized but shrinks and scrolls first; the timeline grows
+ * from a 50% basis and can never shrink below its 50% (panel-height) minimum.
+ * That is what keeps the timeline bottom inside the panel at 480px and above.
+ */
 .orca-detail {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 4px;
+  gap: 0;
   min-width: 0;
-  padding-top: 8px;
+  min-height: 0;
+  padding: 6px 10px 0;
   border-top: 0.5px solid var(--orca-border-muted);
+}
+
+/*
+ * Everything above the timeline lives here: header, goal, worktree,
+ * coordinator, worker details and hints. It shrinks and scrolls instead of
+ * pushing the timeline past the panel bottom, so the timeline keeps its 50%
+ * minimum and no non-timeline content can clip or overlap it.
+ */
+.orca-detail-head {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  min-height: 0;
+  padding-bottom: 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .orca-mission-head {
   display: flex;
+  flex: 0 0 auto;
   align-items: baseline;
   gap: 6px;
   min-width: 0;
 }
 
+/* A button so the two-line clamp has a keyboard-operable expand toggle. */
 .orca-goal {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
   margin: 0;
-  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--orca-text);
+  font: inherit;
   font-size: 11.5px;
   font-weight: var(--font-weight-medium, 530);
   line-height: 16px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-align: start;
+  cursor: pointer;
+}
+
+.orca-goal-text {
+  display: -webkit-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.orca-goal-text[data-expanded="true"] {
+  display: block;
+  max-height: 96px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+}
+
+.orca-goal-more {
+  flex: 0 0 auto;
+  color: var(--orca-muted);
+  font-size: 10.5px;
+  line-height: 16px;
 }
 
 /* One compact isolation line; the full path stays in the title and aria label. */
 .orca-worktree,
 .orca-coordinator-cost {
   display: flex;
+  flex: 0 0 auto;
   align-items: baseline;
   gap: 5px;
   min-width: 0;
@@ -325,18 +453,48 @@
   text-overflow: ellipsis;
 }
 
+.orca-detail .orca-mission-state {
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
 .orca-detail .orca-mission-cost {
+  flex: 0 1 auto;
   margin-inline-start: auto;
 }
 
-/* ── Lane headers ─────────────────────────────────────────────────── */
+/* ── Timeline region ──────────────────────────────────────────────── */
+
+/*
+ * The timeline is the last region and takes all remaining height. Its minimum
+ * is 50% of the panel at comfortable heights, relaxing only on short panels so
+ * the header and mission list stay reachable. Lane headers are sticky inside
+ * this scroll container; scrollbar-gutter keeps their x offsets aligned with
+ * the rails when a scrollbar appears.
+ */
+.orca-timeline-region {
+  position: relative;
+  flex: 1 0 50%;
+  min-width: 0;
+  min-height: 50%;
+  margin-top: 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scroll-padding-top: 76px;
+}
 
 .orca-lane-heads {
-  position: relative;
+  position: sticky;
+  top: 0;
+  z-index: 8;
   width: 100%;
   min-width: 0;
-  margin-top: 4px;
-  margin-bottom: 1px;
+  margin: 0;
+  padding-top: 2px;
+  /* Opaque: events scroll under the pinned lane headers. */
+  background: var(--orca-run-background);
 }
 
 .orca-lane-head {
@@ -443,13 +601,19 @@
   opacity: 0.55;
 }
 
+.orca-detail-status {
+  padding: 12px 4px;
+  color: var(--orca-muted);
+  font-size: 11.5px;
+}
+
 /* ── Rails and events ─────────────────────────────────────────────── */
 
 .orca-timeline {
   position: relative;
   width: 100%;
   min-width: 0;
-  margin-top: 2px;
+  margin: 0;
   overflow: hidden;
 }
 
@@ -897,8 +1061,11 @@
 
 /* ── Worker details ───────────────────────────────────────────────── */
 
+
 .orca-workers {
-  margin-top: 4px;
+  flex: 0 0 auto;
+  min-height: 0;
+  margin-top: 1px;
   border-top: 0.5px solid var(--orca-border-muted);
 }
 
@@ -906,8 +1073,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 28px;
-  padding: 5px 2px;
+  min-height: 26px;
+  padding: 4px 2px;
   border-radius: var(--radius-sm, 4px);
   color: var(--orca-muted);
   font-size: 10.5px;
@@ -946,11 +1113,21 @@
   transform: rotate(180deg);
 }
 
+/*
+ * The expanded list scrolls inside its own cap. The detail head scrolls as a
+ * whole, so the cap only bounds this inner list: 26px at 480, 90px at 800,
+ * capped at 100px. The mission list keeps heading + two rows.
+ */
 .orca-worker-list {
-  display: flex;
-  flex-direction: column;
+  flex: 0 1 auto;
+  /* Percentage fallback; @supports upgrades this to panel-height units. */
+  max-height: 20%;
   margin: 0;
   padding: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   list-style: none;
 }
 
@@ -1048,7 +1225,7 @@ button.orca-worker:hover {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 22px 4px;
+  padding: 22px 12px;
   color: var(--orca-muted);
   font-size: 12px;
 }
@@ -1061,7 +1238,7 @@ button.orca-worker:hover {
   justify-content: center;
   gap: 5px;
   min-height: 150px;
-  padding: 24px 8px;
+  padding: 24px 12px;
   color: var(--orca-muted);
   text-align: center;
 }
@@ -1082,9 +1259,15 @@ button.orca-worker:hover {
 
 .orca-error {
   display: flex;
-  align-items: center;
+  flex: 0 0 auto;
+  align-items: flex-start;
   gap: 6px;
   min-width: 0;
+  max-height: 3.45em;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  margin-inline: 10px;
   padding: 4px 2px 4px 7px;
   border-inline-start: 2px solid var(--orca-danger-fg);
   color: var(--orca-danger-fg);
@@ -1099,8 +1282,31 @@ button.orca-worker:hover {
 }
 
 .orca-hint {
-  margin: 2px 0 0;
+  flex: 0 0 auto;
+  display: -webkit-box;
+  max-height: 2.9em;
+  margin: 1px 0 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   color: var(--orca-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* A failed refresh keeps the last timeline and shows the error inline. */
+.orca-detail-error {
+  flex: 0 0 auto;
+  display: -webkit-box;
+  max-height: 2.9em;
+  margin: 1px 0 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  color: var(--orca-danger-fg);
   font-size: 10.5px;
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -1116,6 +1322,82 @@ button.orca-worker:hover {
   clip: rect(0 0 0 0);
   white-space: nowrap;
   border: 0;
+}
+
+/*
+ * Small heights. At 480px the comfortable rule holds exactly. Below it the
+ * mission cap shrinks first, then the timeline minimum relaxes (40% / 140px /
+ * 112px) so the title, list and header stay reachable. These expressions mirror
+ * layout.ts; the extra padding at the 384px tier keeps the chrome budget true.
+ */
+@supports (height: 1cqh) {
+  .orca-missions {
+    max-height: var(--orca-missions-max);
+  }
+
+  .orca-timeline-region {
+    min-height: var(--orca-timeline-min);
+  }
+
+  .orca-worker-list {
+    max-height: var(--orca-details-max);
+  }
+}
+
+@container orca-panel (max-height: 479px) {
+  .orca-missions {
+    max-height: max(108px, min(30cqh, calc(100cqh - max(150px, 40cqh) - 145px)));
+  }
+
+  .orca-timeline-region {
+    min-height: max(150px, 40cqh);
+  }
+
+}
+
+@container orca-panel (max-height: 383px) {
+  .orca-run {
+    gap: 6px;
+  }
+
+  .orca-header {
+    padding-top: 6px;
+  }
+
+  .orca-detail {
+    padding-top: 4px;
+  }
+
+  .orca-goal-text:not([data-expanded="true"]) {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+
+  .orca-missions {
+    --orca-missions-min: 80px;
+    max-height: max(80px, min(30cqh, calc(100cqh - 140px - 156px)));
+  }
+
+  .orca-timeline-region {
+    min-height: 140px;
+  }
+
+}
+
+@container orca-panel (max-height: 329px) {
+  .orca-missions {
+    --orca-missions-min: 40px;
+    max-height: max(40px, min(30cqh, calc(100cqh - 112px - 135px)));
+  }
+
+  .orca-timeline-region {
+    min-height: 112px;
+  }
+}
+
+/* Last resort below 330px (panel height, not viewport): regions stay reachable. */
+.orca-run[data-short-panel="true"] {
+  overflow-y: auto;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,6 +1,23 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { AGENT_ROLES } from "../src/gui/timeline-model.ts"
+// Bun resolves `node` conditions to Solid's server build, where stores do not
+// preserve object identity. The panel runs in the browser, so the tests use the
+// same browser build Vite bundles.
+const { createRoot } = (await import("solid-js/dist/solid.js" as string)) as typeof import("solid-js")
+const { createStore, reconcile } = (await import("solid-js/store/dist/store.js" as string)) as typeof import("solid-js/store")
+import {
+  AGENT_ROLES,
+  buildTimeline,
+  pickMissionSummary,
+  type TimelineEvent,
+  type TimelineWorkerBar,
+} from "../src/gui/timeline-model.ts"
+import {
+  missionsCapPx,
+  missionsMinPx,
+  timelineMinPx,
+  workerDetailsCapPx,
+} from "../src/gui/layout.ts"
 import {
   formatCoordinatorCost,
   formatCostValue,
@@ -15,7 +32,12 @@ import {
   summarizeCost,
   truncateMiddle,
 } from "../src/gui/format.ts"
-import type { TimelineCoordinator, TimelineTotal } from "../src/gui/contract.ts"
+import type {
+  MissionSummary as Summary,
+  MissionTimeline,
+  TimelineCoordinator,
+  TimelineTotal,
+} from "../src/gui/contract.ts"
 
 const t = (key: string, params: Record<string, string | number | boolean> = {}) => {
   const messages: Record<string, string> = {
@@ -267,5 +289,151 @@ describe("agent role copy", () => {
     for (const role of AGENT_ROLES) {
       expect(source).toContain(`"role.${role}"`)
     }
+  })
+})
+
+describe("summary selection", () => {
+  test("picks the explicit summary, then the newest active one", () => {
+    const rows = [
+      { id: "done", goal: "d", state: "done" as const, createdAt: 3, updatedAt: 3, revision: "r3" },
+      { id: "running", goal: "r", state: "running" as const, createdAt: 2, updatedAt: 2, revision: "r2" },
+      { id: "failed", goal: "f", state: "failed" as const, createdAt: 1, updatedAt: 1, revision: "r1" },
+    ]
+    expect(pickMissionSummary(rows, "failed")?.id).toBe("failed")
+    expect(pickMissionSummary(rows)?.id).toBe("running")
+    expect(pickMissionSummary(rows, "missing")?.id).toBe("running")
+    expect(pickMissionSummary([])).toBeUndefined()
+  })
+})
+
+describe("layout rules", () => {
+  test("the missions cap is at most 30% and the timeline at least 50% at 480+", () => {
+    for (const height of [480, 600, 800, 1300]) {
+      expect(missionsCapPx(height)).toBeLessThanOrEqual(height * 0.3 + 0.001)
+      expect(timelineMinPx(height)).toBeGreaterThanOrEqual(height * 0.5 - 0.001)
+      expect(missionsCapPx(height)).toBeGreaterThanOrEqual(missionsMinPx(height))
+    }
+    expect(missionsCapPx(480)).toBeGreaterThanOrEqual(96)
+    expect(timelineMinPx(480)).toBe(240)
+    expect(missionsCapPx(800)).toBeLessThanOrEqual(240)
+    expect(missionsCapPx(1300)).toBe(390)
+  })
+
+  test("short panels relax the timeline and keep heading plus two rows", () => {
+    expect(timelineMinPx(360)).toBe(140)
+    expect(missionsCapPx(360)).toBeGreaterThanOrEqual(80)
+    // At the 330 floor the timeline still has a 112px minimum.
+    expect(timelineMinPx(300)).toBe(112)
+  })
+
+  test("the expanded worker details stay within 22..100px", () => {
+    for (const height of [360, 480, 800, 1300, 2000]) {
+      const cap = workerDetailsCapPx(height)
+      expect(cap).toBeGreaterThanOrEqual(22)
+      expect(cap).toBeLessThanOrEqual(100)
+    }
+    expect(workerDetailsCapPx(480)).toBeGreaterThanOrEqual(22)
+    expect(workerDetailsCapPx(800)).toBe(90)
+    expect(workerDetailsCapPx(925)).toBe(100)
+    expect(workerDetailsCapPx(1300)).toBe(100)
+  })
+})
+
+describe("reconcile identity", () => {
+  function identityMission(): MissionTimeline {
+    const at = 1_700_000_000_000
+    return {
+      id: "mis_identity",
+      goal: "Keep DOM nodes for unchanged rows",
+      state: "running",
+      coordinatorSessionID: "ses_coord_identity",
+      createdAt: at,
+      updatedAt: at,
+      decisions: [],
+      notices: [],
+      totals: totals(),
+      total: total(),
+      runs: Array.from({ length: 4 }, (_, runIndex) => ({
+        id: `run_${runIndex}`,
+        createdAt: at + runIndex * 60_000,
+        orders: Array.from({ length: 4 }, (_, index) => ({
+          id: `O${runIndex}-${index}`,
+          goal: `worker ${runIndex}-${index}`,
+          agent: "orca-builder",
+          stage: "verified" as const,
+          createdAt: at + runIndex * 60_000,
+          startedAt: at + runIndex * 60_000,
+          returnedAt: at + runIndex * 60_000 + 30_000,
+          usage: { input: 1_000, output: 200, reasoning: 20, cacheRead: 4_000, cacheWrite: 100 },
+        })),
+      })),
+    }
+  }
+
+  test("unchanged mission rows keep their object identity after a list refresh", () => {
+    createRoot((dispose) => {
+      const first = [
+        { id: "a", goal: "one", state: "done" as const, createdAt: 1, updatedAt: 1, revision: "r1" },
+        { id: "b", goal: "two", state: "running" as const, createdAt: 2, updatedAt: 2, revision: "r2" },
+      ]
+      const [rows, setRows] = createStore(first)
+      const kept = [rows[0], rows[1]]
+      // A refresh sends fresh objects for both, but only b changed.
+      setRows(
+        reconcile(
+          [
+            { ...first[0]! },
+            { ...first[1]!, goal: "two updated", updatedAt: 3 },
+          ],
+          { key: "id" },
+        ),
+      )
+      expect(rows[0]).toBe(kept[0])
+      expect(rows[1]).toBe(kept[1])
+      expect(rows[1]!.goal).toBe("two updated")
+      dispose()
+    })
+  })
+
+  test("unchanged timeline events and bars keep their object identity", () => {
+    createRoot((dispose) => {
+      const mission = identityMission()
+      const before = buildTimeline(mission)
+      const [events, setEvents] = createStore<TimelineEvent[]>([])
+      const [bars, setBars] = createStore<TimelineWorkerBar[]>([])
+      setEvents(reconcile(before.events, { key: "id" }))
+      setBars(reconcile(before.bars, { key: "id" }))
+      const keptEvents = events.map((event) => event)
+      const keptBars = bars.map((bar) => bar)
+
+      // One order's usage changes; the timeline model is rebuilt, but events
+      // and the other bars are unchanged.
+      const changed: MissionTimeline = {
+        ...mission,
+        updatedAt: mission.updatedAt + 1_000,
+        runs: mission.runs.map((entry, runIndex) => ({
+          ...entry,
+          orders: entry.orders.map((order, index) =>
+            runIndex === 1 && index === 2
+              ? { ...order, usage: { input: 99_000, output: 2_000, reasoning: 20, cacheRead: 4_000, cacheWrite: 100 } }
+              : order,
+          ),
+        })),
+      }
+      const after = buildTimeline(changed)
+      setEvents(reconcile(after.events, { key: "id" }))
+      setBars(reconcile(after.bars, { key: "id" }))
+
+      for (let index = 0; index < keptEvents.length; index += 1) {
+        expect(events[index]).toBe(keptEvents[index])
+      }
+      for (let index = 0; index < keptBars.length; index += 1) {
+        // reconcile patches the changed bar in place; every bar keeps identity.
+        expect(bars[index]).toBe(keptBars[index])
+      }
+      const changedBar = bars.find((bar) => bar.runID === "run_1" && bar.orderID === "O1-2")
+      expect(changedBar?.usage?.input).toBe(99_000)
+      dispose()
+    })
   })
 })

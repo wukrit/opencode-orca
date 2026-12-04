@@ -7,6 +7,9 @@
  */
 
 export type {
+  MissionDetailOutput,
+  MissionListOutput,
+  MissionSummary,
   MissionTimeline,
   MissionsOutput,
   TimelineCoordinator,

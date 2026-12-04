@@ -1,4 +1,4 @@
-import type { MissionTimeline, TimelineOrder, TimelineRun, TimelineUsage } from "./contract.ts"
+import type { MissionSummary, MissionTimeline, TimelineOrder, TimelineRun, TimelineUsage } from "./contract.ts"
 import { shortModel } from "./format.ts"
 
 /** The three rails: the human's main session, the coordinator, and its workers. */
@@ -28,6 +28,8 @@ export interface TimelineEvent {
   y: number
   /** A decision, a stall/failure notice, or the final wake the main session up. */
   wakeup: boolean
+  /** For a returned event: the packed worker sub-column its bar occupies. */
+  nodeColumn?: number
   runID?: string
   orderID?: string
   decisionID?: string
@@ -75,6 +77,8 @@ export interface TimelineWorkerBar {
  * a worker bar overlaps the gap; `waiting` means no recorded activity at all.
  */
 export interface TimelineWait {
+  /** Stable key for keyed rendering: the gap's endpoints identify it. */
+  id: string
   startAt: number
   endAt: number
   startY: number
@@ -796,6 +800,18 @@ export function buildTimeline(
     maxColumns,
   )
 
+  // Returned events sit on the sub-column of their own bar; record it on the
+  // event so rendering does not have to walk the whole model on every update.
+  const columnByOrder = new Map<string, number>()
+  orderIntervals.forEach((interval, index) => {
+    columnByOrder.set(interval.order.id, packed.columns[index] ?? 0)
+  })
+  for (const event of placedEvents) {
+    if (event.kind === "returned" && event.orderID !== undefined) {
+      event.nodeColumn = columnByOrder.get(event.orderID) ?? 0
+    }
+  }
+
   const bars: TimelineWorkerBar[] = orderIntervals.map((interval, index) => {
     const startY = scale.toY(interval.startAt)
     const rawEnd = returnY.get(interval.order.id) ?? scale.toY(interval.endAt)
@@ -879,6 +895,7 @@ export function buildTimeline(
       }
     }
     waits.push({
+      id: `wait:${previous.at}:${event.at}:${workerRunning ? "workers" : "idle"}`,
       startAt: previous.at,
       endAt: event.at,
       startY,
@@ -915,8 +932,24 @@ export function buildTimeline(
 }
 
 /** Active missions are preferred over a newer finished one for the default selection. */
-export function isActiveMission(mission: MissionTimeline): boolean {
+export function isActiveMission(mission: Pick<MissionTimeline, "state">): boolean {
   return mission.state === "running" || mission.state === "needs-decision" || mission.state === "stalled"
+}
+
+/**
+ * Keep an explicit selection while it still exists, then the newest active
+ * mission, else the newest mission in served order. Summaries carry the same
+ * id/state pair as the detail, so selection works before the detail is read.
+ */
+export function pickMissionSummary(
+  missions: readonly MissionSummary[],
+  selectedID?: string,
+): MissionSummary | undefined {
+  if (selectedID) {
+    const selected = missions.find((mission) => mission.id === selectedID)
+    if (selected) return selected
+  }
+  return missions.find(isActiveMission) ?? missions[0]
 }
 
 /**
