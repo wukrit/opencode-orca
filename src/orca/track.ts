@@ -798,6 +798,22 @@ function reportUnchangedWithoutContext(order: Order, session: any): boolean {
   return idle <= order.returnedAt
 }
 
+/**
+ * True when a verify verdict recorded after the report returned is still
+ * current: the child has not gone idle again since, so no newer report can
+ * exist. Reapplying the last assistant message would clear `order.verify` (a
+ * non-verified stage drops it) and re-announce an already reviewed order after
+ * a restart, losing its verdict.
+ */
+function hasCurrentVerdict(order: Order, session: any): boolean {
+  const verdictAt = order.verify?.at
+  if (verdictAt === undefined) return false
+  if (order.returnedAt === undefined) return false
+  if (verdictAt < order.returnedAt) return false
+  const idle = timestamp(session?.time?.idle)
+  return idle === undefined || idle <= order.returnedAt
+}
+
 export interface ReconcileOptions {
   /** Aborts startup reconciliation when its plugin generation is torn down. */
   signal?: AbortSignal
@@ -1023,6 +1039,7 @@ async function reconcileOnce(
             order,
             (live) => {
               if (reportAlreadyApplied(live, patch, session)) return undefined
+              if (hasCurrentVerdict(live, session)) return undefined
               return {
                 stage: patch.stage,
                 patch: {

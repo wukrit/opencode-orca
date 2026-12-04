@@ -9,6 +9,7 @@ import { runDoctor } from "./orca/doctor.ts"
 import { StorageLedger } from "./orca/ledger.ts"
 import { MissionStore, registerMissions } from "./orca/mission.ts"
 import type { MissionRecord } from "./orca/mission.ts"
+import { backfillMissionSummaryFacts } from "./orca/mission/summary-facts.ts"
 import { registerDispatch } from "./orca/dispatch.ts"
 import { registerFanout } from "./orca/fanout.ts"
 import { registerStatus } from "./orca/status.ts"
@@ -44,6 +45,9 @@ export default Plugin.define({
     let phase: SetupPhase = "agents"
     let registeredAgents = 0
     const startedAt = Date.now()
+    // A bounded, abortable startup pass that backfills collapsed-mission facts
+    // for a few finished missions that predate them. Aborted on unload.
+    const backfill = new AbortController()
     // Every host handle owned by this setup, including the mission tools,
     // idle hook and RPC registration. Both unload and a partial setup failure
     // release them.
@@ -343,6 +347,16 @@ export default Plugin.define({
               fresh: !missions.isCoordinatorSession(run.rootSessionID),
             })
             if (ref) {
+              // A newly created run is a new worker count for the collapsed
+              // summary. Idempotent per run id and failure-quiet; the record's
+              // revision and update time are deliberately untouched.
+              if (run.revision === 0) {
+                try {
+                  await missions.noteRunForSummary(ref.id, run)
+                } catch {
+                  // Facts are an optimisation; never fail the ledger mutation.
+                }
+              }
               forgetMissionTotal(ref.id)
               emitMissionChanged(ref.mainSessionID, ref.id)
             }
@@ -362,7 +376,31 @@ export default Plugin.define({
         data: { agents: registeredAgents, skills: 1, tools: 8 },
       })
 
+      // Lazy backfill: only finished missions without persisted facts, newest
+      // first, a small constant per start. No polling and no timers; each
+      // detail read computes and persists on the record, and any failure is
+      // quiet because the next detail read retries it.
+      void (async () => {
+        try {
+          await backfillMissionSummaryFacts(
+            {
+              listAll: (signal) => missions.listAll(signal),
+              readDetail: (mission) =>
+                readMissionDetail(
+                  timelineDetailDeps(Date.now() + TIMELINE_BUDGET_MS),
+                  mission.mainSessionID,
+                  mission.id,
+                ),
+            },
+            backfill.signal,
+          )
+        } catch {
+          // A failed startup scan leaves the facts unknown; a detail read retries.
+        }
+      })()
+
       return async () => {
+        backfill.abort()
         try {
           await missionRuntime?.stop()
           stopTracking()

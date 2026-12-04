@@ -15,6 +15,8 @@
  */
 
 import type { MissionRecord, MissionRef, MissionState } from "./mission.ts"
+import type { MissionSummaryFacts } from "./mission/types.ts"
+import { buildMissionSummaryFacts, runVerdict } from "./mission/summary-facts.ts"
 import { isValidWorktreeRecord } from "./mission/worktree.ts"
 import type { StatusLedgerStore } from "./ledger.ts"
 import {
@@ -32,7 +34,7 @@ import type { CoordinatorCost } from "./final-usage.ts"
 import { resolveCoordinatorCost } from "./final-usage.ts"
 import type { ModelRates } from "./pricing.ts"
 import { resolveCost } from "./pricing.ts"
-import { isReportOnlyOrder, isReviewedOrder } from "./report-only.ts"
+import { isReportOnlyOrder } from "./report-only.ts"
 import type { Order, Run, Stage, TokenBreakdown, VerificationVerdict } from "./types.ts"
 import type { SessionUsage } from "./usage.ts"
 
@@ -81,6 +83,8 @@ export interface TimelineTotals {
   costEstimated: number
   /** Known orders whose estimate came from another provider's list price. */
   costListPrice: number
+  /** Known orders whose estimate used a price from the saved catalog snapshot. */
+  costSavedCatalog?: number
 }
 
 export type TimelineStage = Stage
@@ -134,6 +138,8 @@ export interface TimelineCoordinator {
   costSource?: "host" | "estimated"
   /** `list-price` when the estimate borrowed another provider's catalog price. */
   costBasis?: "list-price"
+  /** The estimate used a price from the saved catalog snapshot. */
+  savedCatalog?: boolean
   /** Short reason the cost is unknown; omitted when the figure is known. */
   costReason?: string
 }
@@ -148,6 +154,8 @@ export interface TimelineTotal {
   includesCoordinator: boolean
   estimated: boolean
   listPrice: boolean
+  /** An estimate used a price from the saved catalog snapshot. */
+  savedCatalog?: boolean
   partial: boolean
 }
 
@@ -248,6 +256,17 @@ export interface MissionSummary {
   workerCount?: number
   /** A detail read saw a `reviewed` run verdict. Omitted when unknown. */
   reviewed?: boolean
+  /** Exact count of runs rooted at the coordinator, from a complete read. */
+  runCount?: number
+  /** Counts of stored run verdicts, from a complete read. Omitted when unknown. */
+  verdicts?: {
+    verified: number
+    reviewed: number
+    unverified: number
+    failed: number
+  }
+  /** Summed worker token usage; omitted when no complete read computed it. */
+  usage?: TimelineUsage
   /** Mission cost total when it is known without opening the full timeline (e.g. from a bounded server cache); omitted = unknown. */
   total?: TimelineTotal
 }
@@ -274,6 +293,11 @@ export interface TimelineMissionStore {
    * no mission body opened. When present the reader bounds its own body reads.
    */
   listMainIndex?(mainSessionID: string): Promise<{ ids: string[]; refs: MissionRef[] }>
+  /**
+   * Optional write used only to persist collapsed-mission facts a detail read
+   * already computed. Failure must be tolerable; the reader never depends on it.
+   */
+  recordSummaryFacts?(id: string, facts: MissionSummaryFacts): Promise<unknown>
 }
 
 export interface TimelineDeps {
@@ -484,6 +508,9 @@ function addOrderTotals(
     totals.cost = (totals.cost ?? 0) + resolved.cost
     if (resolved.source === "estimated") totals.costEstimated += 1
     if (resolved.basis === "list-price") totals.costListPrice += 1
+    if (resolved.savedCatalog === true) {
+      totals.costSavedCatalog = (totals.costSavedCatalog ?? 0) + 1
+    }
   }
 }
 
@@ -539,54 +566,10 @@ function orderView(
  * A report-only run whose orders are all reviewed derives `reviewed` (reusing
  * the shared report-only helpers). A fan-out run is read-only and never shows a
  * proof verdict: only the non-proof `reviewed` outcome is passed through.
+ *
+ * Implemented in `mission/summary-facts.ts` so the persisted summary facts and
+ * the detail timeline can never disagree about a run's verdict.
  */
-function runVerdict(run: Run): VerificationVerdict | undefined {
-  const stored =
-    typeof run.verdict === "string" && VERDICTS.has(run.verdict)
-      ? (run.verdict as VerificationVerdict)
-      : undefined
-  if (run.fanout === true) {
-    if (stored === "reviewed") return "reviewed"
-    return isReviewedReportRun(run) ? "reviewed" : undefined
-  }
-  if (stored !== undefined) return stored
-  if (isReviewedReportRun(run)) return "reviewed"
-
-  const verifies = run.orders
-    .map((order) => order.verify)
-    .filter((verify): verify is NonNullable<Order["verify"]> => verify !== undefined)
-  if (verifies.length === 0) return undefined
-  if (verifies.some((verify) => verify.verdict === "failed")) return "failed"
-  // Mirror verify.ts `combinedVerdict`: a reviewed report-only order complements
-  // verified write proof instead of spoiling the legacy run.
-  const unattributedCount = verifies.reduce(
-    (count, verify) => count + (verify.unattributed ?? []).length,
-    0,
-  )
-  const hasFileScopedVerification = run.orders.some(
-    (order) => order.files.length > 0 && order.verify?.verdict === "verified",
-  )
-  const allOrdersSettled = run.orders.every(
-    (order) =>
-      order.verify?.verdict === "verified" ||
-      (isReportOnlyOrder(order) && order.verify?.verdict === "reviewed"),
-  )
-  const verified =
-    hasFileScopedVerification &&
-    verifies.some((verify) => verify.verdict === "verified") &&
-    allOrdersSettled &&
-    unattributedCount === 0
-  return verified ? "verified" : "unverified"
-}
-
-/** A run made only of reviewed, report-only orders: the shared `reviewed` case. */
-function isReviewedReportRun(run: Run): boolean {
-  return (
-    run.orders.length > 0 &&
-    run.orders.every(isReportOnlyOrder) &&
-    run.orders.every(isReviewedOrder)
-  )
-}
 
 function runVerifiedAt(run: Run): number | undefined {
   const stored = finiteNumber(run.verifiedAt)
@@ -633,6 +616,9 @@ function mergeTotals(target: TimelineTotals, source: TimelineTotals): void {
   target.costUnknown += source.costUnknown
   target.costEstimated += source.costEstimated
   target.costListPrice += source.costListPrice
+  if (source.costSavedCatalog !== undefined) {
+    target.costSavedCatalog = (target.costSavedCatalog ?? 0) + source.costSavedCatalog
+  }
   if (source.usage !== undefined) {
     const sum = target.usage ?? {
       input: 0,
@@ -775,6 +761,7 @@ function coordinatorView(cost: CoordinatorCost, flags: TextFlags): TimelineCoord
     ...(cost.cost !== null ? { cost: cost.cost } : {}),
     ...(cost.costSource !== null ? { costSource: cost.costSource } : {}),
     ...(cost.costBasis !== null ? { costBasis: cost.costBasis } : {}),
+    ...(cost.costSavedCatalog === true ? { savedCatalog: true } : {}),
     ...(reason.length > 0
       ? { costReason: reason }
       : cost.costReason !== null
@@ -807,6 +794,10 @@ function missionTotal(
     listPrice:
       totals.costListPrice > 0 ||
       (includesCoordinator && coordinator.costBasis === "list-price"),
+    ...((totals.costSavedCatalog ?? 0) > 0 ||
+    (includesCoordinator && coordinator.savedCatalog === true)
+      ? { savedCatalog: true }
+      : {}),
     partial: !includesCoordinator || totals.costUnknown > 0 || !workerRunsComplete,
   }
 }
@@ -1244,6 +1235,43 @@ function readCoordinatorFor(
   )
 }
 
+/**
+ * Project persisted summary facts onto a list row. Only additive, bounded
+ * fields cross here; absent keys stay absent so unknown is never zero.
+ */
+function factsToSummary(facts: MissionSummaryFacts | undefined): Partial<MissionSummary> {
+  if (facts === undefined) return {}
+  return {
+    ...(facts.workerCount !== undefined ? { workerCount: facts.workerCount } : {}),
+    ...(facts.runCount !== undefined ? { runCount: facts.runCount } : {}),
+    ...(facts.reviewed === true ? { reviewed: true as const } : {}),
+    ...(facts.verdicts !== undefined ? { verdicts: { ...facts.verdicts } } : {}),
+    ...(facts.usage !== undefined
+      ? {
+          usage: {
+            input: facts.usage.input,
+            output: facts.usage.output,
+            reasoning: facts.usage.reasoning,
+            cacheRead: facts.usage.cacheRead,
+            cacheWrite: facts.usage.cacheWrite,
+          },
+        }
+      : {}),
+    ...(facts.total !== undefined
+      ? {
+          total: {
+            ...(facts.total.cost !== undefined ? { cost: facts.total.cost } : {}),
+            includesCoordinator: facts.total.includesCoordinator,
+            estimated: facts.total.estimated,
+            listPrice: facts.total.listPrice,
+            ...(facts.total.savedCatalog === true ? { savedCatalog: true as const } : {}),
+            partial: facts.total.partial,
+          },
+        }
+      : {}),
+  }
+}
+
 function finalFromRef(ref: MissionRef): MissionSummary["final"] | undefined {
   const final = ref.final
   if (!final) return undefined
@@ -1283,6 +1311,7 @@ function summaryFromRef(ref: MissionRef): MissionSummary | undefined {
     ...(openDecisions !== undefined && openDecisions >= 0
       ? { openDecisions: Math.floor(openDecisions) }
       : {}),
+    ...factsToSummary(ref.summaryFacts),
   }
 }
 
@@ -1305,6 +1334,7 @@ function summaryFromRecord(mission: MissionRecord): MissionSummary {
       : {}),
     ...(final !== undefined ? { final } : {}),
     ...(open > 0 ? { openDecisions: open } : {}),
+    ...factsToSummary(mission.summaryFacts),
   }
 }
 
@@ -1514,6 +1544,27 @@ export async function readMissionDetail(
   if (timeline.partial) partial = true
   rememberMissionTotal(mainSessionID, timeline, !runsRead.runsTruncated)
   rememberMissionFacts(mainSessionID, timeline, !runsRead.runsTruncated)
+  // Persist the same facts on the record so a later process can render the
+  // collapsed segment without a ledger read. This is best-effort: a storage
+  // failure must never change the detail read's result.
+  if (deps.missions.recordSummaryFacts !== undefined) {
+    try {
+      await deps.missions.recordSummaryFacts(
+        mission.id,
+        buildMissionSummaryFacts({
+          runs: runsRead.runs,
+          coordinatorSessionID: mission.coordinatorSessionID,
+          rates,
+          ...(coordinatorRead.kind === "value" && coordinatorRead.value !== undefined
+            ? { coordinatorUsage: coordinatorRead.value }
+            : {}),
+          complete: !runsRead.runsTruncated,
+        }),
+      )
+    } catch {
+      // Facts are an optimisation; the detail response still stands.
+    }
+  }
 
   return {
     mission: timeline,

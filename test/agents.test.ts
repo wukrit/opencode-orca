@@ -757,6 +757,8 @@ describe("routing and delegation doctrine", () => {
     expect(normalized).toContain("even when it covers several files")
     expect(normalized).toContain("Independent read-only research or review may fan out wider")
     expect(coordinator).toContain("tools.orca.fanout({ orders }) for read-only research/review may go wider")
+    expect(coordinator).toContain("late children are normal worker reports")
+    expect(coordinator).toContain("re-collect")
   })
 
   test("independent pieces split only within the write-wave and maxOrders caps", async () => {

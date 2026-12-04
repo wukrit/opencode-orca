@@ -44,6 +44,8 @@ export interface UsageTotals {
   costEstimated: boolean
   /** At least one summed figure used a list price borrowed from another provider. */
   costListPrice: boolean
+  /** At least one summed figure used a price carried over from the saved catalog. */
+  costSavedCatalog: boolean
 }
 
 function isCount(value: unknown): value is number {
@@ -95,6 +97,7 @@ export function aggregateUsage(
     costUnknown: 0,
     costEstimated: false,
     costListPrice: false,
+    costSavedCatalog: false,
   }
 
   for (const order of orders) {
@@ -118,6 +121,7 @@ export function aggregateUsage(
       totals.costKnown += 1
       if (resolved.source === "estimated") totals.costEstimated = true
       if (resolved.basis === "list-price") totals.costListPrice = true
+      if (resolved.savedCatalog === true) totals.costSavedCatalog = true
     }
   }
 
@@ -145,11 +149,21 @@ function workersLabel(count: number): string {
 /**
  * A worker cost segment. A list-priced figure says so explicitly, exactly like
  * the coordinator line; a plain estimate keeps the existing `(estimated)` form.
+ * A saved-snapshot figure is always labelled as saved.
  */
-function costText(cost: number, estimated: boolean, listPrice: boolean): string {
+function costText(
+  cost: number,
+  estimated: boolean,
+  listPrice: boolean,
+  savedCatalog = false,
+): string {
   if (!estimated) return `cost ${formatUSD(cost)}`
-  if (listPrice) {
-    return `cost ${formatUSD(cost)} ${costLabel({ source: "estimated", basis: "list-price" })}`
+  if (listPrice || savedCatalog) {
+    return `cost ${formatUSD(cost)} ${costLabel({
+      source: "estimated",
+      ...(listPrice ? { basis: "list-price" as const } : {}),
+      ...(savedCatalog ? { savedCatalog: true } : {}),
+    })}`
   }
   return `cost ${formatUSD(cost)} (${costLabel({ source: "estimated" })})`
 }
@@ -176,12 +190,14 @@ export function formatWorkerUsage(totals: UsageTotals): string {
   }
 
   if (totals.costUnknown === 0) {
-    parts.push(costText(totals.cost, totals.costEstimated, totals.costListPrice))
+    parts.push(
+      costText(totals.cost, totals.costEstimated, totals.costListPrice, totals.costSavedCatalog),
+    )
   } else if (totals.costKnown === 0) {
     parts.push("cost unknown")
   } else {
     parts.push(
-      `${costText(totals.cost, totals.costEstimated, totals.costListPrice)} partial`,
+      `${costText(totals.cost, totals.costEstimated, totals.costListPrice, totals.costSavedCatalog)} partial`,
     )
   }
 
@@ -198,6 +214,8 @@ export interface CoordinatorCost {
   cost: number | null
   costSource: "host" | "estimated" | null
   costBasis: "list-price" | null
+  /** True when the estimate used a price carried over from the saved catalog. */
+  costSavedCatalog?: boolean
   ratesFrom: string | null
   costReason: string | null
 }
@@ -246,6 +264,7 @@ export function resolveCoordinatorCost(
     cost: resolved.cost,
     costSource: resolved.source,
     costBasis: resolved.basis ?? null,
+    ...(resolved.savedCatalog === true ? { costSavedCatalog: true } : {}),
     ratesFrom: resolved.ratesFrom ?? null,
     costReason: resolved.cost === null ? (resolved.reason ?? "cost unavailable") : null,
   }
@@ -277,10 +296,16 @@ export function formatCoordinatorUsage(
 
   if (resolved.cost !== null) {
     if (resolved.costSource === "estimated") {
-      if (resolved.costBasis === "list-price") {
-        parts.push(`cost ${formatUSD(resolved.cost)} ${costLabel({ source: "estimated", basis: "list-price" })}`)
+      const saved = resolved.costSavedCatalog === true
+      const label = costLabel({
+        source: "estimated",
+        ...(resolved.costBasis === "list-price" ? { basis: "list-price" as const } : {}),
+        ...(saved ? { savedCatalog: true } : {}),
+      })
+      if (resolved.costBasis === "list-price" || saved) {
+        parts.push(`cost ${formatUSD(resolved.cost)} ${label}`)
       } else {
-        parts.push(`cost ${formatUSD(resolved.cost)} (${costLabel({ source: "estimated" })})`)
+        parts.push(`cost ${formatUSD(resolved.cost)} (${label})`)
       }
     } else {
       parts.push(`cost ${formatUSD(resolved.cost)}`)
@@ -375,18 +400,32 @@ function withinDeadline<T>(task: Promise<T>, ms: number): Promise<T | undefined>
 }
 
 /**
- * Build the two-line usage block for a final delivery. Worker aggregation, the
- * catalog read and the optional coordinator read all start together and share
- * one hard deadline, so a hung or slow ledger can never hold the final's claim.
- * Each read also has its own cap. A ledger timeout or rejection is reported as
- * `Usage: unknown`, never zeros or `no workers`. Returning `undefined` (for
- * example on an aborted delivery) means the caller sends the final without usage.
+ * The structured result of one final-usage computation. `line` is exactly the
+ * block {@link buildFinalUsage} returns; the other fields let the caller persist
+ * the same figures without reading the ledger or the coordinator session again.
  */
-export async function buildFinalUsage(
+export interface FinalUsageDetails {
+  /** The two-line usage block; absent when the delivery was aborted. */
+  line?: string
+  /** Runs returned by the one ledger read, when it completed in time. */
+  runs?: Run[]
+  /** The same worker aggregate the line rendered, when runs were read. */
+  workers?: UsageTotals
+  /** The coordinator cost the line used, when the session read resolved. */
+  coordinator?: CoordinatorCost
+}
+
+/**
+ * One final's whole usage computation with its structured result. Everything
+ * starts together and shares one hard deadline; the returned `line` is
+ * identical to calling {@link buildFinalUsage}, and `runs`/`workers`/`coordinator`
+ * describe the exact figures that line was built from.
+ */
+export async function buildFinalUsageDetails(
   options: FinalUsageOptions,
-): Promise<string | undefined> {
+): Promise<FinalUsageDetails> {
   const { ctx, ledger, coordinatorSessionID, signal } = options
-  if (signal?.aborted) return undefined
+  if (signal?.aborted) return {}
 
   const deadlineAt = Date.now() + (options.budgetMs ?? FINAL_USAGE_BUDGET_MS)
   const remaining = (): number => Math.max(0, deadlineAt - Date.now())
@@ -405,26 +444,50 @@ export async function buildFinalUsage(
     : Promise.resolve(undefined)
 
   const [rates, coordinatorUsage, runs] = await Promise.all([
-    loadRates(ctx, perReadMs).catch(() => new Map<string, ModelRates>()),
+    loadRates(ctx, perReadMs, { persistSnapshot: true }).catch(
+      () => new Map<string, ModelRates>(),
+    ),
     readCoordinatorUsage(ctx, coordinatorSessionID, perReadMs).catch(
       () => undefined,
     ),
     workerRead,
   ])
 
-  if (signal?.aborted) return undefined
+  if (signal?.aborted) return {}
 
-  const workerLine =
+  const workerOrders =
     runs === undefined
-      ? "Usage: unknown"
-      : formatWorkerUsage(
-          aggregateUsage(
-            runs
-              .filter((run) => run.rootSessionID === coordinatorSessionID)
-              .flatMap((run) => run.orders),
-            rates,
-          ),
-        )
+      ? undefined
+      : runs
+          .filter((run) => run.rootSessionID === coordinatorSessionID)
+          .flatMap((run) => run.orders)
+  const workers =
+    workerOrders === undefined ? undefined : aggregateUsage(workerOrders, rates)
+  const coordinator =
+    coordinatorUsage === undefined
+      ? undefined
+      : resolveCoordinatorCost(coordinatorUsage, rates)
+  const workerLine =
+    workers === undefined ? "Usage: unknown" : formatWorkerUsage(workers)
 
-  return `${workerLine}\n${formatCoordinatorUsage(coordinatorUsage, rates)}`
+  return {
+    line: `${workerLine}\n${formatCoordinatorUsage(coordinatorUsage, rates)}`,
+    ...(runs !== undefined ? { runs } : {}),
+    ...(workers !== undefined ? { workers } : {}),
+    ...(coordinator !== undefined ? { coordinator } : {}),
+  }
+}
+
+/**
+ * Build the two-line usage block for a final delivery. Worker aggregation, the
+ * catalog read and the optional coordinator read all start together and share
+ * one hard deadline, so a hung or slow ledger can never hold the final's claim.
+ * Each read also has its own cap. A ledger timeout or rejection is reported as
+ * `Usage: unknown`, never zeros or `no workers`. Returning `undefined` (for
+ * example on an aborted delivery) means the caller sends the final without usage.
+ */
+export async function buildFinalUsage(
+  options: FinalUsageOptions,
+): Promise<string | undefined> {
+  return (await buildFinalUsageDetails(options)).line
 }

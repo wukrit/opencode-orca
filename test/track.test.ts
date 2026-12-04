@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { OrcaContext } from "../src/orca/context.ts"
+import { scanReturnedOrders } from "../src/orca/mission/lifecycle.ts"
 import {
   applySubagentReport,
   backgroundResultState,
@@ -2281,5 +2282,78 @@ describe("startup reconciliation lifecycle", () => {
     expect(store.updateCalls).toBe(0)
     expect(running.stage).toBe("running")
     expect(running.note).toBeUndefined()
+  })
+})
+
+describe("restart reconciliation preserves a current verdict", () => {
+  function reviewedOrder(): Order {
+    const child = order("W1", "ses_reviewed")
+    child.stage = "returned"
+    // `persistVerdicts` replaces the note with the verify reasons, so the
+    // stored note no longer matches the child's last assistant message.
+    child.note = "report-only"
+    child.returnedAt = 100
+    child.verify = {
+      verdict: "reviewed",
+      reasons: ["report-only"],
+      checks: [],
+      attributed: [],
+      unattributed: [],
+      at: 200,
+    }
+    return child
+  }
+
+  test("a verdict newer than the report survives reconciliation and is not re-announced", async () => {
+    const child = reviewedOrder()
+    const target = run([child])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+    // No idle watermark: the cheap "unchanged" check cannot prove the stored
+    // report is current, so reconciliation reads the context and would
+    // otherwise reapply the same message, clearing the verdict.
+    const ctx = reconcileContext(
+      { ses_reviewed: { outcome: "succeeded" } },
+      {
+        ses_reviewed: [
+          { type: "assistant", content: [{ type: "text", text: "Implemented the fix." }] },
+        ],
+      },
+    )
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    const stored = target.orders[0]!
+    expect(stored.verify?.at).toBe(200)
+    expect(stored.verify?.verdict).toBe("reviewed")
+    expect(stored.returnedAt).toBe(100)
+    // What startup liveness scans: nothing returned-but-unhandled to name.
+    const runs = await store.listOpen()
+    expect(scanReturnedOrders(runs, "ses_root").orders).toEqual([])
+  })
+
+  test("a newer child run still supersedes the verdict", async () => {
+    const child = reviewedOrder()
+    const target = run([child])
+    const store = new FakeStore([target])
+    store.openRuns = [target]
+    const ctx = reconcileContext(
+      { ses_reviewed: { outcome: "succeeded", time: { busy: 150, idle: 160 } } },
+      {
+        ses_reviewed: [
+          { type: "assistant", content: [{ type: "text", text: "Reworked after review." }] },
+        ],
+      },
+    )
+
+    await reconcileRuns(ctx, store as unknown as LedgerStore)
+
+    const stored = target.orders[0]!
+    expect(stored.verify).toBeUndefined()
+    expect(stored.note).toBe("Reworked after review.")
+    const runs = await store.listOpen()
+    expect(scanReturnedOrders(runs, "ses_root").orders.map((entry) => entry.orderID)).toEqual([
+      "W1",
+    ])
   })
 })

@@ -337,6 +337,71 @@ describe("mission list refresh budgets", () => {
     expect(fixture.store.gets).toBe(0)
   })
 
+  test("persisted facts are listed with no ledger body read", async () => {
+    clearMissionTotalCache()
+    const fixture = builtFixture()
+    const factsRefs = fixture.refs.map((entry) => ({
+      ...entry,
+      summaryFacts: {
+        at: 123,
+        workerCount: 4,
+        runCount: 2,
+        reviewed: true,
+        verdicts: { verified: 1, reviewed: 1, unverified: 0, failed: 0 },
+        usage: {
+          workers: 4,
+          knownBreakdowns: 4,
+          unknownBreakdowns: 0,
+          input: 100,
+          output: 20,
+          reasoning: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          costKnown: 0,
+          costUnknown: 0,
+          costEstimated: false,
+          costListPrice: false,
+          costSavedCatalog: false,
+        },
+        total: {
+          cost: 1.5,
+          includesCoordinator: true,
+          estimated: false,
+          listPrice: false,
+          partial: false,
+        },
+      },
+    }))
+    let ledgerReads = 0
+    let bodyReads = 0
+    const store = {
+      async listMainIndex() {
+        return { ids: factsRefs.map((entry) => entry.id), refs: [...factsRefs] }
+      },
+      async listByMain() {
+        return []
+      },
+      async get() {
+        bodyReads += 1
+        throw new Error("persisted facts must not need a body read")
+      },
+    }
+    const ledger = {
+      async listForStatus(): Promise<StatusLedgerSnapshot> {
+        ledgerReads += 1
+        throw new Error("the list path must not read the ledger")
+      },
+    }
+    const list = await readMissionList({ missions: store, ledger }, MAIN)
+    expect(ledgerReads).toBe(0)
+    expect(bodyReads).toBe(0)
+    const enriched = list.missions.find((mission) => mission.id === "mis_000")
+    expect(enriched?.workerCount).toBe(4)
+    expect(enriched?.runCount).toBe(2)
+    expect(enriched?.reviewed).toBe(true)
+    expect(enriched?.total?.cost).toBe(1.5)
+  })
+
   test("a cold index opens at most TIMELINE_MISSION_LIMIT bodies and nothing else", async () => {
     clearMissionTotalCache()
     const fixture = builtFixture()

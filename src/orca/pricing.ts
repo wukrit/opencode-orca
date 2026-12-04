@@ -16,6 +16,7 @@
  */
 
 import type { OrcaContext } from "./context.ts"
+import type { StorageLike } from "./types.ts"
 
 /**
  * Rates in USD per million tokens, exactly as the host catalog reports them.
@@ -35,6 +36,12 @@ export interface ModelRates {
    * report `cost: []`). Absent for a model's own catalog price.
    */
   listPriceFrom?: string
+  /**
+   * True when these rates were carried over from the persisted last-good
+   * catalog snapshot because the live catalog no longer has them. An estimate
+   * built from them says so, so a saved price is never passed off as current.
+   */
+  savedCatalog?: boolean
 }
 
 /**
@@ -65,6 +72,8 @@ export interface ResolvedCost {
   basis?: "list-price"
   /** The catalog key the borrowed rates came from, when `basis` is list-price. */
   ratesFrom?: string
+  /** True when the estimate used rates carried over from the saved snapshot. */
+  savedCatalog?: boolean
   /** Why the figure is unknown; set only when `cost` is null. */
   reason?: string
 }
@@ -72,10 +81,19 @@ export interface ResolvedCost {
 /**
  * The human label that belongs after a dollar figure (or before the reason).
  * One formatter keeps the final line, status and any other surface in step.
+ * A saved-snapshot estimate is always marked as such; the existing labels for
+ * a live own price and a live borrowed list price are unchanged.
  */
-export function costLabel(resolved: Pick<ResolvedCost, "source" | "basis">): string {
+export function costLabel(
+  resolved: Pick<ResolvedCost, "source" | "basis"> & { savedCatalog?: boolean },
+): string {
   if (resolved.source !== "estimated") return ""
-  return resolved.basis === "list-price" ? "estimated (list price)" : "estimated"
+  if (resolved.basis === "list-price") {
+    return resolved.savedCatalog === true
+      ? "estimated (list price, saved catalog)"
+      : "estimated (list price)"
+  }
+  return resolved.savedCatalog === true ? "estimated (saved catalog)" : "estimated"
 }
 
 /** One catalog read may take this long before it is abandoned. */
@@ -86,6 +104,19 @@ export const RATES_TTL_MS = 10 * 60_000
 
 /** A failed read is remembered briefly so it cannot become a polling loop. */
 export const RATES_FAILURE_TTL_MS = 30_000
+
+/**
+ * A read that succeeded but yielded no usable price is also a negative result:
+ * it is retried on this short interval, never pinned for the full catalog TTL,
+ * so a catalog that gains prices is picked up quickly.
+ */
+export const RATES_NEGATIVE_TTL_MS = RATES_FAILURE_TTL_MS
+
+/** Plugin storage key holding the last-good catalog rates this plugin saw. */
+export const CATALOG_SNAPSHOT_KEY = "orca/pricing/catalog-snapshot/v1"
+
+/** Hard bound on the snapshot so one unusual catalog cannot bloat storage. */
+export const CATALOG_SNAPSHOT_MAX_MODELS = 500
 
 interface CatalogCacheEntry {
   rates: ReadonlyMap<string, ModelRates>
@@ -285,7 +316,10 @@ function modelID(value: Record<string, unknown>): string | undefined {
 const VENDOR_WORDS: ReadonlySet<string> = new Set([
   "amazon",
   "anthropic",
+  "aws",
+  "azure",
   "bedrock",
+  "bytedance",
   "claude",
   "cohere",
   "deepseek",
@@ -294,9 +328,11 @@ const VENDOR_WORDS: ReadonlySet<string> = new Set([
   "microsoft",
   "mistral",
   "moonshot",
+  "moonshotai",
   "openai",
   "qwen",
   "xai",
+  "zhipu",
 ])
 
 /** Parenthesised catalog region tags that do not distinguish a model. */
@@ -310,52 +346,88 @@ const REGION_PREFIX_RE = new RegExp(
 /** A dotted vendor prefix (`anthropic.`, `openai.`, ...). */
 const VENDOR_DOT_PREFIX_RE = new RegExp(`^(?:${[...VENDOR_WORDS].join("|")})\\.`)
 
-/** A slash vendor prefix (`anthropic/`, `openai/`, ...). */
-const VENDOR_SLASH_PREFIX_RE = new RegExp(`^(?:${[...VENDOR_WORDS].join("|")})/`)
+/** Any leading provider path segment (`moonshotai/`, `aws-bedrock/`, ...). */
+const PROVIDER_SLASH_PREFIX_RE = /^[a-z0-9][a-z0-9._-]*\//
 
-/** A trailing `-vN` or `-vN:M` version suffix. */
-const VERSION_SUFFIX_RE = /-v\d+(?::\d+)?$/
+/** A trailing `-vN`, `-vN:M` or `-vN.M` version suffix. */
+const VERSION_SUFFIX_RE = /-v\d+(?:[.:]\d+)*$/
 
-/**
- * Normalise a model id for cross-provider matching: lowercase, strip a leading
- * region segment, strip a vendor prefix, and strip a trailing version suffix.
- * Applied to both the unpriced model and every priced candidate, so the same
- * model listed as `global.anthropic.claude-haiku-4-5-20251001-v1:0` and
- * `claude-haiku-4-5-20251001` compares equal.
- */
-export function normalizeModelID(value: string): string {
-  let id = value.trim().toLowerCase()
-  id = id.replace(REGION_PREFIX_RE, "")
-  id = id.replace(VENDOR_DOT_PREFIX_RE, "")
-  id = id.replace(VENDOR_SLASH_PREFIX_RE, "")
-  id = id.replace(VERSION_SUFFIX_RE, "")
-  return id
+/** An 8-digit build date such as `20251001`, not a model-version number. */
+const DATE_SUFFIX_RE = /^\d{8}$/
+
+/** A date-style version suffix split into `YYYY-MM-DD` tokens. */
+function hasDateTriplet(list: readonly string[]): boolean {
+  const length = list.length
+  return (
+    length >= 3 &&
+    /^\d{4}$/.test(list[length - 3]!) &&
+    /^\d{2}$/.test(list[length - 2]!) &&
+    /^\d{2}$/.test(list[length - 1]!)
+  )
 }
 
-/**
- * Normalise a display name: lowercase, drop parenthesised region tags, and
- * collapse whitespace. "Claude Fable 5.2 (Global)" becomes "claude fable 5.2".
- */
-export function normalizeModelName(value: string): string {
+/** Split a model string into lowercase alphanumeric tokens. */
+function canonicalTokens(value: string): string[] {
   return value
     .toLowerCase()
     .replace(REGION_TAG_RE, " ")
-    .replace(/\s+/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
     .trim()
+    .split(" ")
+    .filter(Boolean)
+}
+
+/** Tokens of an id, with region/provider/version decoration removed. */
+function idTokens(value: string): string[] {
+  let id = value.trim().toLowerCase()
+  id = id.replace(REGION_PREFIX_RE, "")
+  id = id.replace(VENDOR_DOT_PREFIX_RE, "")
+  id = id.replace(PROVIDER_SLASH_PREFIX_RE, "")
+  id = id.replace(VERSION_SUFFIX_RE, "")
+  // `@default` and similar provider tags do not distinguish a model.
+  id = id.replace(/@[a-z0-9._-]+$/, "")
+  return canonicalTokens(id)
+}
+
+/** Collapse tokens to the stable identity used for cross-provider matching. */
+function canonicalKey(tokens: readonly string[]): string {
+  let list = tokens.slice()
+  if (list.length > 1 && DATE_SUFFIX_RE.test(list[list.length - 1]!)) list.pop()
+  if (hasDateTriplet(list)) list = list.slice(0, list.length - 3)
+  let start = 0
+  while (start < list.length - 1 && VENDOR_WORDS.has(list[start]!)) start += 1
+  return list.slice(start).join(" ")
 }
 
 /**
- * Every key under which a normalised name may match. A leading vendor word is
- * optional, so "fable 5.2" also matches "claude fable 5.2" but a name's own
- * distinguishing words are never dropped.
+ * Normalise a model id for cross-provider matching: lowercase, strip region and
+ * provider prefixes and version/date decoration, then collapse punctuation and
+ * vendor words into a stable token key. `global.anthropic.claude-haiku-4-5-20251001-v1:0`
+ * and `Haiku 4.5` both become `haiku 4 5`, while `Fable 5` and `Fable 5.2`
+ * stay distinct.
  */
-function nameKeys(normalized: string): string[] {
-  const keys = [normalized]
-  const space = normalized.indexOf(" ")
-  if (space > 0) {
-    const first = normalized.slice(0, space)
-    if (VENDOR_WORDS.has(first)) keys.push(normalized.slice(space + 1))
+export function normalizeModelID(value: string): string {
+  return canonicalKey(idTokens(value))
+}
+
+/**
+ * Normalise a display name to the same stable identity as {@link normalizeModelID}:
+ * lowercase, drop parenthesised region tags, strip a leading vendor word, and
+ * compare id-style punctuation as separators. "Claude Fable 5.2 (Global)"
+ * becomes "fable 5 2".
+ */
+export function normalizeModelName(value: string): string {
+  return canonicalKey(canonicalTokens(value))
+}
+
+/** Every stable identity a catalog model answers to: its id, then its name. */
+function modelKeys(id: string, name?: string): string[] {
+  const keys: string[] = []
+  const add = (key: string): void => {
+    if (key !== "" && !keys.includes(key)) keys.push(key)
   }
+  add(canonicalKey(idTokens(id)))
+  if (name !== undefined) add(canonicalKey(canonicalTokens(name)))
   return keys
 }
 
@@ -374,8 +446,7 @@ interface CatalogModel {
 /** One own-priced model available as a list-price source. */
 interface PricedModel {
   key: string
-  idKey: string
-  nameKeys: string[]
+  keys: string[]
   rates: ModelRates
 }
 
@@ -425,8 +496,7 @@ export function ratesFromCatalog(listOutput: unknown): Map<string, ModelRates> {
     rates.set(model.key, model.rates)
     priced.push({
       key: model.key,
-      idKey: normalizeModelID(model.id),
-      nameKeys: model.name !== undefined ? nameKeys(normalizeModelName(model.name)) : [],
+      keys: modelKeys(model.id, model.name),
       rates: model.rates,
     })
   }
@@ -438,24 +508,19 @@ export function ratesFromCatalog(listOutput: unknown): Map<string, ModelRates> {
       baseInput(left.rates) - baseInput(right.rates) || left.key.localeCompare(right.key),
   )
 
-  const byID = new Map<string, PricedModel>()
-  const byName = new Map<string, PricedModel>()
+  const byKey = new Map<string, PricedModel>()
   for (const candidate of priced) {
-    if (!byID.has(candidate.idKey)) byID.set(candidate.idKey, candidate)
-    for (const nameKey of candidate.nameKeys) {
-      if (!byName.has(nameKey)) byName.set(nameKey, candidate)
+    for (const key of candidate.keys) {
+      if (!byKey.has(key)) byKey.set(key, candidate)
     }
   }
 
   for (const model of models.values()) {
     if (rates.has(model.key)) continue
-    const idMatch = byID.get(normalizeModelID(model.id))
-    let candidate = idMatch
-    if (!candidate && model.name !== undefined) {
-      for (const nameKey of nameKeys(normalizeModelName(model.name))) {
-        candidate = byName.get(nameKey)
-        if (candidate) break
-      }
+    let candidate: PricedModel | undefined
+    for (const key of modelKeys(model.id, model.name)) {
+      candidate = byKey.get(key)
+      if (candidate) break
     }
     if (!candidate) continue
     rates.set(model.key, { ...candidate.rates, listPriceFrom: candidate.key })
@@ -464,17 +529,158 @@ export function ratesFromCatalog(listOutput: unknown): Map<string, ModelRates> {
   return rates
 }
 
+/** The persisted last-good catalog: indexed rates, not raw catalog entries. */
+interface CatalogSnapshot {
+  version: 1
+  savedAt: number
+  models: Array<{ key: string; rates: ModelRates }>
+}
+
+/** The plugin storage surface pricing uses, when the host provides one. */
+function storageOf(ctx: OrcaContext): StorageLike | undefined {
+  try {
+    const storage = (ctx as { storage?: StorageLike }).storage
+    if (
+      storage &&
+      typeof storage.get === "function" &&
+      typeof storage.set === "function"
+    ) {
+      return storage
+    }
+  } catch {
+    // A missing or throwing storage simply means no snapshot is available.
+  }
+  return undefined
+}
+
+/**
+ * Accept only well-formed finite, non-negative rates. `savedCatalog` is never
+ * copied from stored data; it is applied when the snapshot is read.
+ */
+function storedRates(value: unknown): ModelRates | undefined {
+  if (!isObject(value)) return undefined
+  const rates: ModelRates = {}
+  if (isRate(value.input)) rates.input = value.input
+  if (isRate(value.output)) rates.output = value.output
+  if (isRate(value.cacheRead)) rates.cacheRead = value.cacheRead
+  if (isRate(value.cacheWrite)) rates.cacheWrite = value.cacheWrite
+  if (
+    typeof value.listPriceFrom === "string" &&
+    value.listPriceFrom.trim() !== "" &&
+    value.listPriceFrom.length <= 512
+  ) {
+    rates.listPriceFrom = value.listPriceFrom.trim()
+  }
+  return Object.keys(rates).length > 0 ? rates : undefined
+}
+
+/** A bounded, JSON-safe snapshot of the rates seen so far. */
+function snapshotOf(
+  rates: ReadonlyMap<string, ModelRates>,
+  savedAt: number,
+): CatalogSnapshot {
+  const models: CatalogSnapshot["models"] = []
+  for (const [key, value] of rates) {
+    if (models.length >= CATALOG_SNAPSHOT_MAX_MODELS) break
+    if (key.trim() === "" || key.length > 512) continue
+    const clean = storedRates(value)
+    if (!clean) continue
+    models.push({ key, rates: clean })
+  }
+  return { version: 1, savedAt, models }
+}
+
+/** Tolerant parse: anything missing, corrupt or oversized yields what is valid. */
+function snapshotRates(value: unknown): Map<string, ModelRates> {
+  const result = new Map<string, ModelRates>()
+  if (!isObject(value) || value.version !== 1 || !Array.isArray(value.models)) {
+    return result
+  }
+  const limit = Math.min(value.models.length, CATALOG_SNAPSHOT_MAX_MODELS * 2)
+  for (let index = 0; index < limit; index += 1) {
+    if (result.size >= CATALOG_SNAPSHOT_MAX_MODELS) break
+    const item = value.models[index]
+    if (!isObject(item)) continue
+    if (
+      typeof item.key !== "string" ||
+      item.key.trim() === "" ||
+      item.key.length > 512
+    ) {
+      continue
+    }
+    const rates = storedRates(item.rates)
+    if (!rates) continue
+    result.set(item.key, { ...rates, savedCatalog: true })
+  }
+  return result
+}
+
+/** Read the saved snapshot within the shared budget; never throws. */
+async function readSnapshot(
+  storage: StorageLike,
+  budget: Budget,
+): Promise<Map<string, ModelRates>> {
+  let pending: Promise<unknown>
+  try {
+    pending = Promise.resolve(storage.get(CATALOG_SNAPSHOT_KEY))
+  } catch {
+    return new Map()
+  }
+  pending.catch(() => undefined)
+  const value = await within(pending, budget)
+  return value === undefined ? new Map() : snapshotRates(value)
+}
+
+/** Persist the merged catalog within the shared budget; never throws. */
+async function writeSnapshot(
+  storage: StorageLike,
+  rates: ReadonlyMap<string, ModelRates>,
+  savedAt: number,
+  budget: Budget,
+): Promise<void> {
+  const snapshot = snapshotOf(rates, savedAt)
+  if (snapshot.models.length === 0) return
+  let pending: Promise<void>
+  try {
+    pending = Promise.resolve(storage.set(CATALOG_SNAPSHOT_KEY, snapshot))
+  } catch {
+    return
+  }
+  pending.catch(() => undefined)
+  await within(pending, budget)
+}
+
+/**
+ * Options for {@link loadRates}. Persisting is opt-in so read-only surfaces
+ * such as `orca_status` and the timeline never write plugin storage; the final
+ * usage path opts in so the last good catalog survives a host restart.
+ */
+export interface LoadRatesOptions {
+  persistSnapshot?: boolean
+}
+
 /**
  * Read the host model catalog once, within `budgetMs`, and index its rates.
  *
- * A successful read is cached per context for {@link RATES_TTL_MS}; a failed,
- * unavailable or timed-out read is cached for {@link RATES_FAILURE_TTL_MS} as an
- * empty map. This never throws: pricing is optional evidence, and a status
- * response must not wait on the catalog.
+ * A successful read with prices is cached per context for {@link RATES_TTL_MS}
+ * and, when `options.persistSnapshot` is set, merged into the persisted
+ * last-good snapshot. A read that fails, times out, or succeeds without any
+ * usable price is a negative result: it is cached only for the short
+ * {@link RATES_NEGATIVE_TTL_MS} and answered from the snapshot when one exists,
+ * so a catalog change that restores prices is picked up quickly instead of
+ * being pinned for the full TTL.
+ *
+ * The snapshot lives in plugin storage ({@link CATALOG_SNAPSHOT_KEY}), is
+ * bounded to {@link CATALOG_SNAPSHOT_MAX_MODELS}, and is tolerated when
+ * missing, malformed or oversized. Rates carried over from it are marked
+ * `savedCatalog` so the estimate that uses them is labelled as saved. This
+ * never throws: pricing is optional evidence, and a status response must not
+ * wait on the catalog.
  */
 export async function loadRates(
   ctx: OrcaContext,
   budgetMs = RATES_TIMEOUT_MS,
+  options: LoadRatesOptions = {},
 ): Promise<ReadonlyMap<string, ModelRates>> {
   const empty = new Map<string, ModelRates>()
   if (
@@ -495,35 +701,57 @@ export async function loadRates(
     list = undefined
   }
 
-  if (typeof list !== "function") {
-    catalogCache.set(ctx, { rates: empty, expiresAt: now + RATES_FAILURE_TTL_MS })
-    return empty
-  }
-
+  const storage = storageOf(ctx)
   const budget = createBudget(budgetMs)
   try {
-    const read = (
-      list as (input: unknown, options?: unknown) => Promise<unknown>
-    ).call(ctx.model, undefined, { signal: budget.signal })
+    // Only a context that can actually read a catalog consults the snapshot:
+    // a tool-only or authority-only harness must not gain storage reads, and a
+    // host without `model.list` has no live catalog to reconcile against.
+    const snapshotRead: Promise<Map<string, ModelRates>> =
+      storage && typeof list === "function"
+        ? readSnapshot(storage, budget)
+        : Promise.resolve(new Map<string, ModelRates>())
 
     let output: unknown
-    try {
-      output = await within(read, budget)
-    } catch {
-      output = undefined
+    if (typeof list === "function") {
+      let read: Promise<unknown> | undefined
+      try {
+        read = (
+          list as (input: unknown, options?: unknown) => Promise<unknown>
+        ).call(ctx.model, undefined, { signal: budget.signal })
+        output = await within(read, budget)
+      } catch {
+        output = undefined
+      }
+      if (output === undefined) {
+        // A timed-out read may reject later; observe it so it cannot surface as
+        // an unhandled rejection.
+        void read?.catch(() => undefined)
+      }
     }
 
-    if (output === undefined) {
-      // A timed-out read may reject later; observe it so it cannot surface as an
-      // unhandled rejection.
-      void read.catch(() => undefined)
-      catalogCache.set(ctx, { rates: empty, expiresAt: now + RATES_FAILURE_TTL_MS })
-      return empty
+    const snapshot = await snapshotRead
+    const live = output === undefined ? new Map<string, ModelRates>() : ratesFromCatalog(output)
+
+    if (live.size > 0) {
+      // Snapshot entries fill models the live catalog no longer prices; live
+      // prices always win for the same key, so a stale saved rate never masks
+      // a current one.
+      const merged = new Map(snapshot)
+      for (const [key, value] of live) merged.set(key, value)
+      catalogCache.set(ctx, { rates: merged, expiresAt: now + RATES_TTL_MS })
+      if (storage && options.persistSnapshot === true) {
+        await writeSnapshot(storage, merged, now, budget)
+      }
+      return merged
     }
 
-    const rates = ratesFromCatalog(output)
-    catalogCache.set(ctx, { rates, expiresAt: now + RATES_TTL_MS })
-    return rates
+    const fallback = snapshot.size > 0 ? snapshot : empty
+    catalogCache.set(ctx, {
+      rates: fallback,
+      expiresAt: now + (fallback.size > 0 ? RATES_NEGATIVE_TTL_MS : RATES_FAILURE_TTL_MS),
+    })
+    return fallback
   } catch {
     catalogCache.set(ctx, { rates: empty, expiresAt: now + RATES_FAILURE_TTL_MS })
     return empty
@@ -642,6 +870,7 @@ export function resolveCost(
   return {
     cost: estimated,
     source: "estimated",
+    ...(modelRates.savedCatalog === true ? { savedCatalog: true } : {}),
     ...(modelRates.listPriceFrom !== undefined
       ? { basis: "list-price" as const, ratesFrom: modelRates.listPriceFrom }
       : {}),

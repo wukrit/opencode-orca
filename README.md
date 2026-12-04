@@ -273,6 +273,15 @@ notice. A failed coordinator execution sends a failed notice instead. On either 
 main session tells the human; `orca_resume({ missionID, note })` works on a stalled **or**
 running mission, but a done or failed mission cannot be resumed.
 
+At startup the same check looks at the ledger first. If the coordinator is idle and any
+worker report is still `returned` with no recorded verification or collection after it
+returned, the one nudge names each such report (run, order, agent and child session, bounded
+to eight) and tells the coordinator to continue from the ledger. A fan-out report counts as
+handled once it was collected or already named in a prompt, so the host's background-result
+message can be acted on without a second announcement. That is still one nudge: the next
+quiet idle stalls the mission exactly as above. A collect that timed out is not complete:
+late children report as normal worker reports, so collect the same fan-out run again.
+
 ### Status
 
 Only when the human asks, the main session reads Code Mode:
@@ -389,7 +398,9 @@ run; pass the run id from `orca_dispatch` whenever more than one run exists. A r
 child ids immediately;
 `collect` reads the tracked reports, optionally waiting up to 120 s (default 0). It accepts
 only `id`, `goal`, `agent`, and `prompt`, uses a plugin-trusted read-only agent, and has no
-`files`, `acceptance`, or `model` override. Fan-out runs are neutral for a final.
+`files`, `acceptance`, or `model` override. Fan-out runs are neutral for a final. A collect
+that times out is not complete: it says so in its result, and late children report as normal
+worker reports that must be collected again.
 
 ### Agent roster
 

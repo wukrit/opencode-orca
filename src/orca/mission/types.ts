@@ -22,6 +22,8 @@ export const MAX_OPTIONS_IN_REF = 5
 /** Most revival timestamps kept on a mission record. */
 export const MAX_RESUMES = 20
 export const COORDINATOR_AGENT_ID = "orca-coordinator"
+/** Most run ids kept for idempotent incremental summary-fact updates. */
+export const MAX_SUMMARY_FACT_RUN_IDS = 64
 
 export type MissionState = "running" | "needs-decision" | "done" | "failed" | "stalled"
 
@@ -104,6 +106,81 @@ export interface MissionNotices {
   failed?: MissionNotice
 }
 
+/** Run-verdict histogram, from stored run verdicts only. */
+export interface MissionVerdictCounts {
+  verified: number
+  reviewed: number
+  unverified: number
+  failed: number
+}
+
+/**
+ * Summed worker usage and cost, matching the final-usage aggregate. Only
+ * complete breakdowns are summed; `unknownBreakdowns` keeps unknown distinct
+ * from zero.
+ */
+export interface MissionUsageFacts {
+  workers: number
+  knownBreakdowns: number
+  unknownBreakdowns: number
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  /** Omitted when no worker cost resolved; never a fabricated zero. */
+  cost?: number
+  costKnown: number
+  costUnknown: number
+  costEstimated: boolean
+  costListPrice: boolean
+  costSavedCatalog: boolean
+}
+
+/** The coordinator's own cost as resolved at final time. */
+export interface MissionCoordinatorCostFacts {
+  cost?: number
+  costSource?: "host" | "estimated"
+  costBasis?: "list-price"
+  savedCatalog?: boolean
+}
+
+/** Worker plus coordinator cost, in the same shape as the summary `total`. */
+export interface MissionTotalFacts {
+  cost?: number
+  includesCoordinator: boolean
+  estimated: boolean
+  listPrice: boolean
+  savedCatalog?: boolean
+  partial: boolean
+}
+
+/**
+ * The collapsed-segment facts every finished mission needs: counts, verdicts
+ * and usage/cost totals computed once from a complete ledger read. Persisted
+ * on the mission record so `missionList` can show them after a restart without
+ * reading the ledger. Every field is optional and means unknown when absent.
+ */
+export interface MissionSummaryFacts {
+  /** When these facts were last computed or incremented. */
+  at: number
+  /** Worker orders counted across runs; present only after a complete read. */
+  workerCount?: number
+  /** Runs rooted at the coordinator; present only after a complete read. */
+  runCount?: number
+  /** A run verdict of `reviewed` was seen. */
+  reviewed?: boolean
+  verdicts?: MissionVerdictCounts
+  usage?: MissionUsageFacts
+  coordinator?: MissionCoordinatorCostFacts
+  /** Omitted when the combined total is partial (a figure is unknown). */
+  total?: MissionTotalFacts
+  /** Recent run ids already folded into the counts, for idempotent updates. */
+  countedRunIDs?: string[]
+  /** Newest run creation time folded into the counts. */
+  countedThroughAt?: number
+}
+
 export interface MissionRecord {
   id: string
   mainSessionID: string
@@ -123,6 +200,16 @@ export interface MissionRecord {
    * nudged so the next quiet idle can retry instead of stalling.
    */
   nudgeDelivery?: "pending" | "sent"
+  /**
+   * Process instance and store generation that hold an in-flight `pending`
+   * nudge, as `instance:generation`. Additive and optional: a legacy record
+   * omits it and its claim is treated as a crash remnant. Persisting the owner
+   * keeps a second OpenCode process from releasing a nudge that is still being
+   * sent here.
+   */
+  nudgeDeliveryOwner?: string
+  /** When the in-flight nudge claim was made; bounds a claim orphaned by a dead process. */
+  nudgeAttemptAt?: number
   createdAt: number
   updatedAt: number
   revision: number
@@ -132,6 +219,11 @@ export interface MissionRecord {
   isolation?: MissionIsolation
   /** Present only for a worktree-isolated mission. */
   worktree?: MissionWorktree
+  /**
+   * Collapsed-segment facts computed from a complete ledger read. Additive and
+   * optional: legacy records omit it and are treated as unknown.
+   */
+  summaryFacts?: MissionSummaryFacts
 }
 
 export interface MissionRef {
@@ -157,6 +249,8 @@ export interface MissionRef {
   /** Additive routing projections; absent on legacy records. */
   isolation?: MissionIsolation
   worktree?: Pick<MissionWorktree, "directory" | "branch" | "baseDirectory" | "baseBranch">
+  /** Persisted collapsed-segment facts; absent means unknown. */
+  summaryFacts?: MissionSummaryFacts
 }
 
 /**

@@ -12,6 +12,10 @@ import type {
   MissionRecord,
   MissionRef,
   MissionState,
+  MissionSummaryFacts,
+  MissionTotalFacts,
+  MissionUsageFacts,
+  MissionVerdictCounts,
   MissionWorktree,
 } from "./types.ts"
 import {
@@ -27,12 +31,14 @@ import {
   MAX_QUESTION,
   MAX_RESUMES,
   MAX_SUMMARY,
+  MAX_SUMMARY_FACT_RUN_IDS,
   PROCESS_TOKEN_KEY,
   RECORD_PREFIX,
   SCAN_LIMIT,
   STATES,
 } from "./types.ts"
 import type { StorageLike } from "../types.ts"
+import type { Run } from "../types.ts"
 import {
   clip,
   isRecord,
@@ -45,6 +51,8 @@ import {
 interface SharedStoreState {
   /** Shared by every store instance participating in one plugin process. */
   generation: string
+  /** When this process's shared state was created; earlier nudges predate it. */
+  createdAt: number
   queues: Map<string, Promise<unknown>>
   /** coordinator session -> mission id, primed at startup, on lookup and on create. */
   coordinators: Map<string, string>
@@ -65,6 +73,20 @@ interface SharedStoreState {
  * state. The token is written once, by the first create, never by a read path.
  */
 const sharedByToken = new Map<string, SharedStoreState>()
+/**
+ * Identifies this JavaScript process. Persisted nudge claims carry it so a
+ * different process never mistakes a live in-flight nudge for a crash remnant.
+ * Injection is only for tests that model a second process.
+ */
+const PROCESS_INSTANCE = `proc_${randomUUID()}`
+
+export interface MissionStoreOptions {
+  /**
+   * Process identity used in persisted nudge claims. Defaults to this
+   * process's id; tests simulating two processes pass distinct values.
+   */
+  processInstance?: string
+}
 /** Serializes the first create across wrappers so exactly one token wins. */
 let tokenClaimQueue: Promise<void> = Promise.resolve()
 /** Serializes token adoption so two fresh wrappers cannot pick different states. */
@@ -73,12 +95,32 @@ let tokenResolveQueue: Promise<void> = Promise.resolve()
 function createSharedState(): SharedStoreState {
   return {
     generation: randomUUID(),
+    createdAt: Date.now(),
     queues: new Map(),
     coordinators: new Map(),
     coordinatorMisses: new Map(),
     missions: new Map(),
   }
 }
+
+/** `instance:generation`, split at the first colon (instance ids never contain one). */
+export function nudgeClaimOwner(instance: string, generation: string): string {
+  return `${instance}:${generation}`
+}
+
+export interface ParsedNudgeClaimOwner {
+  instance: string
+  generation: string
+}
+
+/** Parse a persisted nudge owner; malformed or legacy values are `undefined`. */
+export function parseNudgeClaimOwner(value: unknown): ParsedNudgeClaimOwner | undefined {
+  if (typeof value !== "string") return undefined
+  const index = value.indexOf(":")
+  if (index <= 0 || index === value.length - 1) return undefined
+  return { instance: value.slice(0, index), generation: value.slice(index + 1) }
+}
+
 function readMission(value: unknown): MissionRecord | undefined {
   if (!isRecord(value)) return undefined
   if (typeof value.id !== "string" || !value.id.startsWith("mis_")) return undefined
@@ -179,6 +221,7 @@ function readMission(value: unknown): MissionRecord | undefined {
   }
 
   const worktree = readWorktree(value.worktree)
+  const summaryFacts = readSummaryFacts(value.summaryFacts)
 
   return {
     id: value.id,
@@ -197,6 +240,12 @@ function readMission(value: unknown): MissionRecord | undefined {
       : typeof value.nudgedAt === "number"
         ? { nudgeDelivery: "sent" as const }
         : {}),
+    ...(typeof value.nudgeDeliveryOwner === "string"
+      ? { nudgeDeliveryOwner: value.nudgeDeliveryOwner }
+      : {}),
+    ...(typeof value.nudgeAttemptAt === "number" && Number.isFinite(value.nudgeAttemptAt)
+      ? { nudgeAttemptAt: value.nudgeAttemptAt }
+      : {}),
     createdAt: typeof value.createdAt === "number" ? value.createdAt : 0,
     updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : 0,
     revision: typeof value.revision === "number" ? value.revision : 0,
@@ -212,12 +261,12 @@ function readMission(value: unknown): MissionRecord | undefined {
       ? { isolation: value.isolation }
       : {}),
     ...(worktree !== undefined ? { worktree } : {}),
+    ...(summaryFacts !== undefined ? { summaryFacts } : {}),
   }
 }
 
 /** Parse an optional worktree record, tolerating absent/malformed legacy data. */
-function readWorktree(value: unknown): MissionWorktree | undefined {
-  if (!isRecord(value)) return undefined
+function readWorktree(value: unknown): MissionWorktree | undefined {  if (!isRecord(value)) return undefined
   if (
     typeof value.directory !== "string" ||
     !isAbsolute(value.directory) ||
@@ -247,9 +296,177 @@ function readWorktree(value: unknown): MissionWorktree | undefined {
   }
 }
 
+function readCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function readBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined
+}
+
+function readVerdictCounts(value: unknown): MissionVerdictCounts | undefined {
+  if (!isRecord(value)) return undefined
+  const verified = readCount(value.verified)
+  const reviewed = readCount(value.reviewed)
+  const unverified = readCount(value.unverified)
+  const failed = readCount(value.failed)
+  if (
+    verified === undefined ||
+    reviewed === undefined ||
+    unverified === undefined ||
+    failed === undefined
+  ) {
+    return undefined
+  }
+  return { verified, reviewed, unverified, failed }
+}
+
+function readUsageFacts(value: unknown): MissionUsageFacts | undefined {
+  if (!isRecord(value)) return undefined
+  const workers = readCount(value.workers)
+  const knownBreakdowns = readCount(value.knownBreakdowns)
+  const unknownBreakdowns = readCount(value.unknownBreakdowns)
+  const input = readCount(value.input)
+  const output = readCount(value.output)
+  const reasoning = readCount(value.reasoning)
+  const cacheRead = readCount(value.cacheRead)
+  const cacheWrite = readCount(value.cacheWrite)
+  const costKnown = readCount(value.costKnown)
+  const costUnknown = readCount(value.costUnknown)
+  const costEstimated = readBoolean(value.costEstimated)
+  const costListPrice = readBoolean(value.costListPrice)
+  const costSavedCatalog = readBoolean(value.costSavedCatalog)
+  if (
+    workers === undefined ||
+    knownBreakdowns === undefined ||
+    unknownBreakdowns === undefined ||
+    input === undefined ||
+    output === undefined ||
+    reasoning === undefined ||
+    cacheRead === undefined ||
+    cacheWrite === undefined ||
+    costKnown === undefined ||
+    costUnknown === undefined ||
+    costEstimated === undefined ||
+    costListPrice === undefined ||
+    costSavedCatalog === undefined
+  ) {
+    return undefined
+  }
+  const cost = readCount(value.cost)
+  return {
+    workers,
+    knownBreakdowns,
+    unknownBreakdowns,
+    input,
+    output,
+    reasoning,
+    cacheRead,
+    cacheWrite,
+    ...(cost !== undefined ? { cost } : {}),
+    costKnown,
+    costUnknown,
+    costEstimated,
+    costListPrice,
+    costSavedCatalog,
+  }
+}
+
+function readCoordinatorFacts(value: unknown): MissionSummaryFacts["coordinator"] | undefined {
+  if (!isRecord(value)) return undefined
+  const cost = readCount(value.cost)
+  const costSource =
+    value.costSource === "host" || value.costSource === "estimated" ? value.costSource : undefined
+  const costBasis = value.costBasis === "list-price" ? "list-price" : undefined
+  const savedCatalog = readBoolean(value.savedCatalog)
+  if (
+    cost === undefined &&
+    costSource === undefined &&
+    costBasis === undefined &&
+    savedCatalog === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(cost !== undefined ? { cost } : {}),
+    ...(costSource !== undefined ? { costSource } : {}),
+    ...(costBasis !== undefined ? { costBasis } : {}),
+    ...(savedCatalog !== undefined ? { savedCatalog } : {}),
+  }
+}
+
+function readTotalFacts(value: unknown): MissionTotalFacts | undefined {
+  if (!isRecord(value)) return undefined
+  const includesCoordinator = readBoolean(value.includesCoordinator)
+  const estimated = readBoolean(value.estimated)
+  const listPrice = readBoolean(value.listPrice)
+  const partial = readBoolean(value.partial)
+  if (
+    includesCoordinator === undefined ||
+    estimated === undefined ||
+    listPrice === undefined ||
+    partial === undefined
+  ) {
+    return undefined
+  }
+  // A present-but-malformed cost would turn a known total into a misleading
+  // "cost unknown, not partial"; drop the whole total instead.
+  if (value.cost !== undefined && readCount(value.cost) === undefined) return undefined
+  const cost = readCount(value.cost)
+  const savedCatalog = readBoolean(value.savedCatalog)
+  return {
+    ...(cost !== undefined ? { cost } : {}),
+    includesCoordinator,
+    estimated,
+    listPrice,
+    ...(savedCatalog !== undefined ? { savedCatalog } : {}),
+    partial,
+  }
+}
+
+/**
+ * Parse persisted summary facts. Malformed values are ignored field by field
+ * (treated as unknown), never trusted or zero-filled; a facts object without a
+ * valid timestamp is discarded as a whole.
+ */
+function readSummaryFacts(value: unknown): MissionSummaryFacts | undefined {
+  if (!isRecord(value)) return undefined
+  const at = readCount(value.at)
+  if (at === undefined) return undefined
+  const reviewed = readBoolean(value.reviewed)
+  const verdicts = readVerdictCounts(value.verdicts)
+  const usage = readUsageFacts(value.usage)
+  const coordinator = readCoordinatorFacts(value.coordinator)
+  const total = readTotalFacts(value.total)
+  const countedRunIDs = Array.isArray(value.countedRunIDs)
+    ? value.countedRunIDs
+        .filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+        .slice(-MAX_SUMMARY_FACT_RUN_IDS)
+    : undefined
+  const workerCount = readCount(value.workerCount)
+  const runCount = readCount(value.runCount)
+  const countedThroughAt = readCount(value.countedThroughAt)
+  return {
+    at,
+    ...(workerCount !== undefined ? { workerCount } : {}),
+    ...(runCount !== undefined ? { runCount } : {}),
+    ...(reviewed !== undefined ? { reviewed } : {}),
+    ...(verdicts !== undefined ? { verdicts } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+    ...(coordinator !== undefined ? { coordinator } : {}),
+    ...(total !== undefined ? { total } : {}),
+    ...(countedRunIDs !== undefined && countedRunIDs.length > 0 ? { countedRunIDs } : {}),
+    ...(countedThroughAt !== undefined ? { countedThroughAt } : {}),
+  }
+}
+
+/** Small, stable-shape facts objects; JSON equality is exact and cheap here. */
+function factsEqual(left: MissionSummaryFacts | undefined, right: MissionSummaryFacts): boolean {
+  return left !== undefined && JSON.stringify(left) === JSON.stringify(right)
+}
+
 /** Scan values may be JSON-serialized strings in some hosts; parse like `read`. */
-function readScannedMission(value: unknown): MissionRecord | undefined {
-  if (typeof value === "string") {
+function readScannedMission(value: unknown): MissionRecord | undefined {  if (typeof value === "string") {
     try {
       return readMission(JSON.parse(value))
     } catch {
@@ -310,6 +527,9 @@ function toRef(mission: MissionRecord): MissionRef {
               : {}),
           },
         }
+      : {}),
+    ...(mission.summaryFacts !== undefined
+      ? { summaryFacts: structuredClone(mission.summaryFacts) }
       : {}),
   }
 }
@@ -381,14 +601,21 @@ function readIDs(value: unknown): string[] {
 export class MissionStoreCore {
   private readonly storage: StorageLike
   private readonly onChange?: (mission: MissionRecord) => void
+  /** This JavaScript process, as persisted in nudge claims. */
+  readonly processInstance: string
   protected shared: SharedStoreState
   private sharedResolved = false
   private sharedResolving?: Promise<void>
   private tokenClaimed = false
 
-  constructor(storage: StorageLike, onChange?: (mission: MissionRecord) => void) {
+  constructor(
+    storage: StorageLike,
+    onChange?: (mission: MissionRecord) => void,
+    options?: MissionStoreOptions,
+  ) {
     this.storage = storage
     this.onChange = onChange
+    this.processInstance = options?.processInstance ?? PROCESS_INSTANCE
     // Provisional state: adopted by the process token on first use, so two
     // wrappers over one backing store converge on the same queues/generation.
     this.shared = createSharedState()
@@ -396,6 +623,11 @@ export class MissionStoreCore {
 
   protected get generation(): string {
     return this.shared.generation
+  }
+
+  /** When this process's shared state was created. */
+  get storeCreatedAt(): number {
+    return this.shared.createdAt
   }
 
   /**
@@ -776,6 +1008,61 @@ export class MissionStoreCore {
       await this.persistRecord(id, mission)
       return mission
     })
+  }
+
+  /**
+   * Persist collapsed-segment facts without changing the record's meaning:
+   * `updatedAt` and `revision` are deliberately untouched, so a backfill can
+   * never reorder the list or invalidate a revision-keyed cache. No change
+   * notification is emitted for the same reason; the facts ride along on the
+   * next list/detail read. An identical write is skipped.
+   */
+  async recordSummaryFacts(id: string, facts: MissionSummaryFacts): Promise<boolean> {
+    return this.enqueue(id, async () => {
+      const mission = await this.get(id)
+      if (!mission) return false
+      if (factsEqual(mission.summaryFacts, facts)) return false
+      mission.summaryFacts = structuredClone(facts)
+      await this.persistFacts(id, mission)
+      return true
+    })
+  }
+
+  /**
+   * Fold one newly created run into a mission's persisted counts. Idempotent
+   * per run id and cheaper than a ledger reread; a record without persisted
+   * counts is left alone (unknown stays unknown until a complete read).
+   */
+  async noteRunForSummary(id: string, run: Run): Promise<boolean> {
+    return this.enqueue(id, async () => {
+      const mission = await this.get(id)
+      const facts = mission?.summaryFacts
+      if (!mission || !facts) return false
+      if (run.rootSessionID !== mission.coordinatorSessionID) return false
+      if (facts.runCount === undefined && facts.workerCount === undefined) return false
+      if (facts.countedThroughAt !== undefined && run.createdAt < facts.countedThroughAt) {
+        return false
+      }
+      const counted = facts.countedRunIDs ?? []
+      if (counted.includes(run.id)) return false
+      const next: MissionSummaryFacts = { ...facts }
+      if (next.runCount !== undefined) next.runCount += 1
+      if (next.workerCount !== undefined) {
+        next.workerCount += Array.isArray(run.orders) ? run.orders.length : 0
+      }
+      next.countedRunIDs = [...counted, run.id].slice(-MAX_SUMMARY_FACT_RUN_IDS)
+      next.countedThroughAt = Math.max(facts.countedThroughAt ?? 0, run.createdAt)
+      next.at = Date.now()
+      mission.summaryFacts = next
+      await this.persistFacts(id, mission)
+      return true
+    })
+  }
+
+  /** Quiet fact write: durable and visible to refs, but no revision/announce. */
+  private async persistFacts(id: string, mission: MissionRecord): Promise<void> {
+    await this.storage.set(recordKey(id), mission)
+    this.remember(mission)
   }
   /**
    * Repair missing derived indexes for a record found by scanning. Startup only:

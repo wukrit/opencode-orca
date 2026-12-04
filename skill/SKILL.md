@@ -142,9 +142,17 @@ ids; it does not wait for the children to finish. In the same script, collect th
 with `tools.orca.fanout({ collect: runID, waitMs? })`, which reads the orders already tracked
 under that run and optionally waits up to `waitMs` for them (default 0, hard maximum 120 s).
 A child that misses the deadline stays tracked as a normal run and reports through the usual
-channel. Fan-out runs have no acceptance checks, so they neither count toward nor block a
-`verified` final; `orca_verify` reports them as unverified and runs no checks. Fan-out never
-replaces `orca_dispatch` for anything that writes; writes still go through `orca_dispatch`.
+channel. A late child still reports as a normal worker report, so collect the same run
+again (or read its report) before treating the wave as complete; a timed-out collect is not
+a finished wave. Fan-out runs have no acceptance checks, so they neither count toward nor
+block a `verified` final; `orca_verify` reports them as unverified and runs no checks.
+Fan-out never replaces `orca_dispatch` for anything that writes; writes still go through
+`orca_dispatch`.
+
+After a restart, the coordinator check names returned reports that have no recorded
+verification or collection and were not already announced. Continue from the ledger: collect
+each named fan-out run and verify each named write run before continuing; do not assume a
+report seen before the restart was handled.
 
 Report-only orders follow the rules in [Verification](#verification).
 

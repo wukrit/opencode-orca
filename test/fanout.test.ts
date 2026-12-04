@@ -16,6 +16,8 @@ import {
   validateFanoutInput,
 } from "../src/orca/fanout.ts"
 import { StorageLedger } from "../src/orca/ledger.ts"
+import { fanoutCollectedKey } from "../src/orca/mission/delivery.ts"
+import { isReturnedUnhandled, scanReturnedOrders } from "../src/orca/mission/lifecycle.ts"
 import { trackSessions } from "../src/orca/track.ts"
 import { registerVerify } from "../src/orca/verify.ts"
 import type { Order, Run, Stage, StorageLike } from "../src/orca/types.ts"
@@ -417,6 +419,7 @@ describe("orca_fanout authority", () => {
 
     expect(output.mode).toBe("start")
     expect(output.runID).toMatch(/^run_/)
+    expect(output.hint).toContain("Collect this run again")
     expect(output.orders).toEqual([
       expect.objectContaining({
         id: "R1",
@@ -691,6 +694,21 @@ describe("orca_fanout report collection", () => {
     expect(early.orders[1]).toMatchObject({ id: "B", status: "running", timedOut: true })
     expect(early.timedOut).toBe(true)
     expect(early.aborted).toBe(false)
+    expect(early.hint).toContain("Collect this run again")
+
+    // The collect records what it read, so a later restart can tell this
+    // returned report from one that was never collected.
+    let collected = await harness.ledger.get(started.runID)
+    expect(
+      Object.keys(collected?.notified ?? {}).some((key) =>
+        key.startsWith("orca.fanout.collect:A:"),
+      ),
+    ).toBe(true)
+    expect(
+      Object.keys(collected?.notified ?? {}).some((key) =>
+        key.startsWith("orca.fanout.collect:B:"),
+      ),
+    ).toBe(false)
 
     // The late child is still a normal tracked order, so a later read sees it.
     await harness.ledger.setStage(started.runID, "B", "returned", {
@@ -710,10 +728,17 @@ describe("orca_fanout report collection", () => {
       timedOut: false,
     })
     expect(late.timedOut).toBe(false)
+    expect(late.hint).toBeUndefined()
 
     const stored = await harness.ledger.get(started.runID)
     expect(stored?.orders.map((entry) => entry.stage)).toEqual(["returned", "returned"])
     expect(stored?.fanout).toBe(true)
+    collected = stored
+    expect(
+      Object.keys(collected?.notified ?? {}).some((key) =>
+        key.startsWith("orca.fanout.collect:B:"),
+      ),
+    ).toBe(true)
   })
 
   test("collect reads the real tracker note and footer status", async () => {
@@ -1015,5 +1040,52 @@ describe("orca_fanout output bounds", () => {
     )
     expect(JSON.stringify(output).length).toBeLessThanOrEqual(FANOUT_MAX_OUTPUT_CHARS)
     expect(output.orders).toHaveLength(FANOUT_HARD_MAX_ORDERS)
+  })
+})
+
+describe("fan-out collect and startup recovery share one marker", () => {
+  test("collecting a returned fan-out order makes startup recovery treat it as handled", async () => {
+    const { harness, tool } = await setup()
+    harness.setSpawn((args) => ({
+      metadata: { sessionID: args.prompt.includes("B") ? "ses_child_b" : "ses_child_a" },
+    }))
+    const started = await run(tool, harness, {
+      orders: [
+        { id: "A", goal: "review A", agent: "orca-reviewer", prompt: "Review A" },
+        { id: "B", goal: "research B", agent: "orca-researcher", prompt: "Research B" },
+      ],
+    })
+    await harness.ledger.setStage(started.runID, "A", "returned", {
+      report: { status: "done", summary: "Reviewed.", files: [], checks: [], followups: [] },
+    })
+    const root = "ses_coord"
+
+    // Before the collect the returned report is unhandled for startup recovery.
+    let runs = await harness.ledger.list(root)
+    expect(scanReturnedOrders(runs, root).orders.map((order) => order.orderID)).toEqual(["A"])
+
+    await run(tool, harness, { collect: started.runID, waitMs: 1 })
+
+    // After the collect, the exact key the tool wrote is the key recovery reads.
+    const stored = await harness.ledger.get(started.runID)
+    const returned = stored?.orders.find((order) => order.id === "A")
+    expect(returned?.returnedAt).toBeDefined()
+    expect(stored?.notified?.[fanoutCollectedKey("A", returned?.returnedAt)]).toBe(true)
+
+    runs = await harness.ledger.list(root)
+    expect(scanReturnedOrders(runs, root).orders).toEqual([])
+    const storedRun = runs.find((entry) => entry.id === started.runID)!
+    expect(
+      isReturnedUnhandled(storedRun, storedRun.orders.find((order) => order.id === "A")!),
+    ).toBe(false)
+
+    // A re-run of the same order returns at a new time, so it is unhandled again.
+    const later = (returned?.returnedAt ?? 0) + 1_000
+    await harness.ledger.setStage(started.runID, "A", "returned", {
+      report: { status: "done", summary: "Re-ran.", files: [], checks: [], followups: [] },
+      returnedAt: later,
+    })
+    runs = await harness.ledger.list(root)
+    expect(scanReturnedOrders(runs, root).orders.map((order) => order.orderID)).toEqual(["A"])
   })
 })

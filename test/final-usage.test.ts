@@ -406,3 +406,116 @@ describe("buildFinalUsage", () => {
     expect(gets).toBe(1)
   })
 })
+
+describe("host-reported costs and saved catalog labels", () => {
+  const borrowed = new Map<string, ModelRates>([
+    [
+      "claude-agent/fable",
+      {
+        input: 8,
+        output: 40,
+        cacheRead: 0.2,
+        cacheWrite: 10,
+        listPriceFrom: "amazon-bedrock/global.anthropic.claude-fable-5-2",
+      },
+    ],
+  ])
+
+  test("a host-reported non-zero cost is never relabelled as an estimate", () => {
+    const orders = [
+      order({
+        sessionModel: "claude-agent/fable#medium",
+        usage: { ...zero, input: 1_000_000, output: 500_000 },
+        cost: 0.37,
+      }),
+    ]
+    expect(line(orders, borrowed)).toBe(
+      "Usage (1 worker): input 1M · output 500k · cost $0.37",
+    )
+  })
+
+  test("an inference-net host cost is a plain host figure with no label", () => {
+    const hostRates = new Map<string, ModelRates>([
+      ["inference-net/claude-fable-5", { input: 10, output: 50, cacheRead: 1, cacheWrite: 0 }],
+    ])
+    const session = {
+      model: "inference-net/claude-fable-5",
+      usage: { ...zero, input: 1_000, output: 100 },
+      cost: 0.42,
+    }
+    expect(formatCoordinatorUsage(session, hostRates)).toBe(
+      "Coordinator: input 1k · output 100 · cost $0.42",
+    )
+    const resolved = resolveCoordinatorCost(session, hostRates)
+    expect(resolved.costSource).toBe("host")
+    expect(resolved.costBasis).toBeNull()
+    expect(resolved.costSavedCatalog).toBeUndefined()
+  })
+
+  test("a subscription host zero with spend is unknown, never $0.00, without a price", () => {
+    const session = {
+      model: "claude-agent/fable",
+      usage: { ...zero, input: 1 },
+      cost: 0,
+    }
+    expect(formatCoordinatorUsage(session, new Map())).toBe(
+      "Coordinator: input 1 · output 0 · cost unknown (host catalog unavailable)",
+    )
+    const orders = [
+      order({ sessionModel: "claude-agent/fable", usage: { ...zero, input: 1 }, cost: 0 }),
+    ]
+    expect(line(orders, new Map())).toBe(
+      "Usage (1 worker): input 1 · output 0 · cost unknown",
+    )
+    expect(line(orders, new Map())).not.toContain("$0.00")
+  })
+
+  test("labels a saved-snapshot list price on the worker and coordinator lines", () => {
+    const saved = new Map<string, ModelRates>([
+      [
+        "claude-agent/fable",
+        {
+          input: 8,
+          output: 40,
+          cacheRead: 0.2,
+          cacheWrite: 0,
+          listPriceFrom: "amazon-bedrock/global.anthropic.claude-fable-5-2",
+          savedCatalog: true,
+        },
+      ],
+    ])
+    const orders = [
+      order({
+        sessionModel: "claude-agent/fable#medium",
+        usage: { ...zero, input: 1_000_000, output: 500_000 },
+        cost: 0,
+      }),
+    ]
+    expect(line(orders, saved)).toBe(
+      "Usage (1 worker): input 1M · output 500k · cost $28.00 estimated (list price, saved catalog)",
+    )
+    const session = {
+      model: "claude-agent/fable",
+      usage: { ...zero, input: 1_000_000 },
+      cost: 0,
+    }
+    expect(formatCoordinatorUsage(session, saved)).toBe(
+      "Coordinator: input 1M · output 0 · cost $8.00 estimated (list price, saved catalog)",
+    )
+    expect(resolveCoordinatorCost(session, saved).costSavedCatalog).toBe(true)
+  })
+
+  test("labels a saved own-provider price as a saved catalog estimate", () => {
+    const saved = new Map<string, ModelRates>([
+      ["opencode-go/deepseek-v4.1-flash", { ...rates.get("opencode-go/deepseek-v4.1-flash")!, savedCatalog: true }],
+    ])
+    const session = {
+      model: "opencode-go/deepseek-v4.1-flash",
+      usage: { ...zero, input: 1_000_000 },
+      cost: 0,
+    }
+    expect(formatCoordinatorUsage(session, saved)).toBe(
+      "Coordinator: input 1M · output 0 · cost $1.00 estimated (saved catalog)",
+    )
+  })
+})

@@ -2029,7 +2029,14 @@ describe("mission detail read-only", () => {
       created.id,
     )
     expect(output.mission?.id).toBe(created.id)
-    expect(writes).toEqual([])
+    // The only write is the collapsed-mission facts on this record; the
+    // record's revision and update time are deliberately untouched so a
+    // backfill cannot reorder the list or invalidate revision-keyed caches.
+    expect(writes).toEqual([`orca/mission/rec/${created.id}`])
+    const after = await missions.get(created.id)
+    expect(after?.revision).toBe(created.revision)
+    expect(after?.updatedAt).toBe(created.updatedAt)
+    expect(after?.summaryFacts).toBeDefined()
   })
 })
 

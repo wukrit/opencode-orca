@@ -1,11 +1,18 @@
 import { describe, expect, setSystemTime, test } from "bun:test"
 import type { OrcaContext } from "../src/orca/context.ts"
 import {
+  CATALOG_SNAPSHOT_KEY,
+  CATALOG_SNAPSHOT_MAX_MODELS,
   costLabel,
   estimateCost,
   formatUSD,
   loadRates,
+  normalizeModelID,
+  normalizeModelName,
   RATES_FAILURE_TTL_MS,
+  RATES_NEGATIVE_TTL_MS,
+  RATES_TTL_MS,
+  RATES_TIMEOUT_MS,
   ratesFromCatalog,
   resolveCost,
 } from "../src/orca/pricing.ts"
@@ -36,6 +43,37 @@ const catalogModel = (cost: unknown) => ({
 
 function fakeContext(list: unknown): OrcaContext {
   return { model: { list } } as unknown as OrcaContext
+}
+
+interface MemoryStorage {
+  data: Map<string, unknown>
+  storage: {
+    get(key: string): Promise<unknown>
+    set(key: string, value: unknown): Promise<void>
+    remove(key: string): Promise<void>
+  }
+}
+
+/** A minimal in-memory plugin storage, optionally seeded with a snapshot. */
+function memoryStorage(seed?: unknown): MemoryStorage {
+  const data = new Map<string, unknown>()
+  if (seed !== undefined) data.set(CATALOG_SNAPSHOT_KEY, seed)
+  return {
+    data,
+    storage: {
+      get: async (key) => data.get(key),
+      set: async (key, value) => {
+        data.set(key, value)
+      },
+      remove: async (key) => {
+        data.delete(key)
+      },
+    },
+  }
+}
+
+function fakeContextWithStorage(list: unknown, storage: MemoryStorage): OrcaContext {
+  return { model: { list }, storage: storage.storage } as unknown as OrcaContext
 }
 
 interface FixtureModel {
@@ -803,5 +841,299 @@ describe("formatUSD", () => {
     expect(formatUSD(12.3)).toBe("$12.30")
     expect(formatUSD(0.004)).toBe("<$0.01")
     expect(formatUSD(Number.NaN)).toBe("$0.00")
+  })
+})
+
+describe("normalised model identity", () => {
+  test("matches across provider prefixes, case, date and version decoration", () => {
+    const parsed = ratesFromCatalog([
+      {
+        providerID: "claude-agent",
+        id: "CLAUDE-HAIKU-4-5-20251001",
+        name: "Haiku 4.5",
+        cost: [],
+      },
+      {
+        providerID: "amazon-bedrock",
+        id: "global.anthropic.claude-haiku-4-5-v1:0",
+        name: "Claude Haiku 4.5 (Global)",
+        cost: [{ input: 0.8, output: 4, cache: { read: 0.08, write: 1 } }],
+      },
+    ])
+    expect(parsed.get("claude-agent/CLAUDE-HAIKU-4-5-20251001")?.listPriceFrom).toBe(
+      "amazon-bedrock/global.anthropic.claude-haiku-4-5-v1:0",
+    )
+  })
+
+  test("treats an id and its display name as the same identity", () => {
+    const parsed = ratesFromCatalog([
+      { providerID: "claude-agent", id: "fable", name: "Fable 5.2", cost: [] },
+      {
+        providerID: "amazon-bedrock",
+        id: "azure.anthropic.claude-fable-5-2@default",
+        name: "Claude Fable 5.2 (Global)",
+        cost: [{ input: 8, output: 40, cache: { read: 0.2, write: 10 } }],
+      },
+    ])
+    expect(parsed.get("claude-agent/fable")?.listPriceFrom).toBe(
+      "amazon-bedrock/azure.anthropic.claude-fable-5-2@default",
+    )
+  })
+
+  test("normalises ids and names to one stable key", () => {
+    expect(normalizeModelID("global.anthropic.claude-haiku-4-5-20251001-v1:0")).toBe(
+      "haiku 4 5",
+    )
+    expect(normalizeModelName("Claude Haiku 4.5 (Global)")).toBe("haiku 4 5")
+    expect(normalizeModelID("moonshotai/kimi-k3.1-pro")).toBe("kimi k3 1 pro")
+    expect(normalizeModelName("Kimi K3.1 Pro")).toBe("kimi k3 1 pro")
+    expect(normalizeModelID("openai/gpt-4o-2024-08-06")).toBe("gpt 4o")
+    expect(normalizeModelID("azure.anthropic.claude-fable-5-2@default")).toBe(
+      "fable 5 2",
+    )
+  })
+
+  test("never matches different versions, tiers or families", () => {
+    const parsed = ratesFromCatalog([
+      { providerID: "claude-agent", id: "fable", name: "Fable 5.2", cost: [] },
+      {
+        providerID: "inference-net",
+        id: "claude-fable-5",
+        name: "claude-fable-5",
+        cost: [{ input: 10, output: 50 }],
+      },
+      { providerID: "p", id: "gpt-6.2-astra", name: "GPT-6.2 Astra", cost: [] },
+      {
+        providerID: "q",
+        id: "gpt-6.2-astra-ultrafast",
+        name: "GPT-6.2 Astra Ultrafast",
+        cost: [{ input: 20, output: 100 }],
+      },
+      { providerID: "claude-agent", id: "opus", name: "Opus 5.5", cost: [] },
+      {
+        providerID: "r",
+        id: "claude-opus-4-6",
+        name: "Claude Opus 4.6",
+        cost: [{ input: 15, output: 75 }],
+      },
+      { providerID: "p", id: "deepseek-v4.1-flash", cost: [] },
+      {
+        providerID: "q",
+        id: "deepseek-v4.1-flash-1017",
+        name: "DeepSeek V4.1 Flash 1017",
+        cost: [{ input: 0.08, output: 0.635 }],
+      },
+    ])
+    expect(parsed.has("claude-agent/fable")).toBe(false)
+    expect(parsed.has("p/gpt-6.2-astra")).toBe(false)
+    expect(parsed.has("claude-agent/opus")).toBe(false)
+    expect(parsed.has("p/deepseek-v4.1-flash")).toBe(false)
+  })
+})
+
+describe("loadRates saved catalog snapshot", () => {
+  const budgetCatalog = [
+    { providerID: "claude-agent", id: "fable", name: "Fable 5.2", cost: [] },
+    {
+      providerID: "amazon-bedrock",
+      id: "global.anthropic.claude-fable-5-2",
+      name: "Claude Fable 5.2 (Global)",
+      cost: [{ input: 8, output: 40, cache: { read: 0.2, write: 10 } }],
+    },
+  ]
+
+  test("a read-only load reads the snapshot but never writes one", async () => {
+    const storage = memoryStorage()
+    const ctx = fakeContextWithStorage(async () => ({ data: budgetCatalog }), storage)
+    const parsed = await loadRates(ctx)
+    expect(parsed.has("claude-agent/fable")).toBe(true)
+    expect(storage.data.has(CATALOG_SNAPSHOT_KEY)).toBe(false)
+  })
+
+  test("persists a snapshot, falls back to it, and labels the estimate saved", async () => {
+    const storage = memoryStorage()
+    let live: unknown[] = budgetCatalog
+    const ctx = fakeContextWithStorage(async () => ({ data: live }), storage)
+    const start = Date.now()
+    try {
+      const first = await loadRates(ctx, RATES_TIMEOUT_MS, { persistSnapshot: true })
+      expect(first.get("claude-agent/fable")?.listPriceFrom).toBe(
+        "amazon-bedrock/global.anthropic.claude-fable-5-2",
+      )
+      expect(storage.data.get(CATALOG_SNAPSHOT_KEY)).toBeTruthy()
+
+      // After a restart the live catalog loses the priced copy but keeps the
+      // unpriced subscription model.
+      live = [{ providerID: "claude-agent", id: "fable", name: "Fable 5.2", cost: [] }]
+      setSystemTime(new Date(start + RATES_TTL_MS + 1))
+      const second = await loadRates(ctx)
+      const borrowed = second.get("claude-agent/fable")
+      expect(borrowed?.savedCatalog).toBe(true)
+      expect(borrowed?.listPriceFrom).toBe(
+        "amazon-bedrock/global.anthropic.claude-fable-5-2",
+      )
+
+      const resolved = resolveCost(
+        {
+          cost: 0,
+          sessionModel: "claude-agent/fable#medium",
+          usage: usage({ input: 1_000_000, output: 500_000 }),
+        },
+        second,
+      )
+      expect(resolved.cost).toBeCloseTo(28, 10)
+      expect(resolved.basis).toBe("list-price")
+      expect(resolved.savedCatalog).toBe(true)
+      expect(costLabel(resolved)).toBe("estimated (list price, saved catalog)")
+    } finally {
+      setSystemTime()
+    }
+  })
+
+  test("a live price always wins over a saved one", async () => {
+    const storage = memoryStorage()
+    let live: unknown[] = budgetCatalog
+    const ctx = fakeContextWithStorage(async () => ({ data: live }), storage)
+    const start = Date.now()
+    try {
+      await loadRates(ctx, RATES_TIMEOUT_MS, { persistSnapshot: true })
+      live = [
+        {
+          providerID: "claude-agent",
+          id: "fable",
+          name: "Fable 5.2",
+          cost: [{ input: 1, output: 2, cache: { read: 0.1, write: 0 } }],
+        },
+      ]
+      setSystemTime(new Date(start + RATES_TTL_MS + 1))
+      const parsed = await loadRates(ctx)
+      expect(parsed.get("claude-agent/fable")).toEqual({
+        input: 1,
+        output: 2,
+        cacheRead: 0.1,
+        cacheWrite: 0,
+      })
+      expect(parsed.get("claude-agent/fable")?.savedCatalog).toBeUndefined()
+    } finally {
+      setSystemTime()
+    }
+  })
+
+  test("labels an own-price snapshot estimate as a saved catalog price", async () => {
+    const storage = memoryStorage()
+    let live: unknown[] = [
+      {
+        providerID: "opencode-go",
+        id: "deepseek-v4.1-flash",
+        cost: [{ input: 0.15, output: 0.6 }],
+      },
+    ]
+    const ctx = fakeContextWithStorage(async () => ({ data: live }), storage)
+    const start = Date.now()
+    try {
+      await loadRates(ctx, RATES_TIMEOUT_MS, { persistSnapshot: true })
+      live = []
+      setSystemTime(new Date(start + RATES_TTL_MS + 1))
+      const parsed = await loadRates(ctx)
+      const resolved = resolveCost(
+        {
+          cost: 0,
+          sessionModel: "opencode-go/deepseek-v4.1-flash",
+          usage: usage({ input: 1_000_000 }),
+        },
+        parsed,
+      )
+      expect(resolved.cost).toBeCloseTo(0.15, 10)
+      expect(resolved.savedCatalog).toBe(true)
+      expect(resolved.basis).toBeUndefined()
+      expect(costLabel(resolved)).toBe("estimated (saved catalog)")
+    } finally {
+      setSystemTime()
+    }
+  })
+
+  test("retries a price-less catalog after the short negative TTL", async () => {
+    let live: unknown[] = [
+      { providerID: "claude-agent", id: "fable", name: "Fable 5.2", cost: [] },
+    ]
+    const ctx = fakeContext(async () => ({ data: live }))
+    const start = Date.now()
+    try {
+      expect((await loadRates(ctx)).size).toBe(0)
+      live = budgetCatalog
+      // Well before the full catalog TTL: the negative result must have expired.
+      expect(RATES_NEGATIVE_TTL_MS).toBeLessThan(RATES_TTL_MS)
+      setSystemTime(new Date(start + RATES_NEGATIVE_TTL_MS + 1))
+      const refreshed = await loadRates(ctx)
+      expect(refreshed.get("claude-agent/fable")?.listPriceFrom).toBe(
+        "amazon-bedrock/global.anthropic.claude-fable-5-2",
+      )
+    } finally {
+      setSystemTime()
+    }
+  })
+
+  test("tolerates corrupt, missing and throwing snapshots", async () => {
+    const corrupt = memoryStorage({
+      version: 1,
+      savedAt: 1,
+      models: [
+        null,
+        { key: "", rates: { input: 1 } },
+        { key: "p/bad", rates: { input: -1, output: Number.NaN } },
+        { key: "p/good", rates: { input: 1, output: 2, savedCatalog: true } },
+      ],
+    })
+    const withCorrupt = fakeContextWithStorage(async () => ({ data: [] }), corrupt)
+    const parsed = await loadRates(withCorrupt)
+    expect([...parsed.keys()]).toEqual(["p/good"])
+    expect(parsed.get("p/good")).toEqual({ input: 1, output: 2, savedCatalog: true })
+
+    const missing = fakeContextWithStorage(async () => ({ data: [] }), memoryStorage())
+    expect((await loadRates(missing)).size).toBe(0)
+
+    const throwing = {
+      get: async () => {
+        throw new Error("storage down")
+      },
+      set: async () => undefined,
+      remove: async () => undefined,
+    }
+    const withThrowing = {
+      model: { list: async () => ({ data: [] }) },
+      storage: throwing,
+    } as unknown as OrcaContext
+    expect((await loadRates(withThrowing)).size).toBe(0)
+  })
+
+  test("bounds the persisted snapshot", async () => {
+    const storage = memoryStorage()
+    const live = Array.from({ length: CATALOG_SNAPSHOT_MAX_MODELS + 25 }, (_, index) => ({
+      providerID: "p",
+      id: `model-${index}`,
+      cost: [{ input: 1, output: 2 }],
+    }))
+    const ctx = fakeContextWithStorage(async () => ({ data: live }), storage)
+    await loadRates(ctx, RATES_TIMEOUT_MS, { persistSnapshot: true })
+    const saved = storage.data.get(CATALOG_SNAPSHOT_KEY) as {
+      models: Array<{ rates: ModelRates }>
+    }
+    expect(saved.models.length).toBe(CATALOG_SNAPSHOT_MAX_MODELS)
+    expect(saved.models[0]?.rates.savedCatalog).toBeUndefined()
+  })
+
+  test("stays unknown with a reason when neither live prices nor a snapshot exist", async () => {
+    const ctx = fakeContextWithStorage(async () => ({ data: [] }), memoryStorage())
+    const parsed = await loadRates(ctx)
+    const resolved = resolveCost(
+      { cost: 0, sessionModel: "claude-agent/fable", usage: usage({ input: 1 }) },
+      parsed,
+    )
+    expect(resolved).toEqual({
+      cost: null,
+      source: null,
+      reason: "host catalog unavailable",
+    })
+    expect(resolved.cost).not.toBe(0)
   })
 })

@@ -17,7 +17,10 @@
  * call gets the child id at spawn and must not assume it has the child's final
  * report yet. The start call therefore returns immediately, and
  * `tools.orca.fanout({ collect: runID })` reads the reports already written to
- * the ledger, optionally waiting a bounded time for unfinished children.
+ * the ledger, optionally waiting a bounded time for unfinished children. A
+ * collect also records a small per-order marker (in the existing `notified`
+ * map) so a later restart can tell a collected report from one that returned
+ * and was never collected. It writes no stage or report content.
  */
 
 import { Effect } from "effect"
@@ -26,6 +29,7 @@ import type { MissionLookup } from "./authority.ts"
 import { controlAuthorityError, resolveCaller } from "./authority.ts"
 import type { OrcaContext, OrcaRegistration } from "./context.ts"
 import { DEFAULT_MAX_ORDERS, runWave, validateDispatch } from "./dispatch.ts"
+import { fanoutCollectedKey } from "./mission/delivery.ts"
 import { reportStatusFromNote } from "./track.ts"
 import type {
   DispatchOrderInput,
@@ -108,7 +112,18 @@ export interface FanoutOutput {
   aborted: boolean
   /** True when the output budget clipped one or more summaries. */
   truncated: boolean
+  /**
+   * What to do about late children. They report later as normal worker
+   * reports, so a collect that timed out must be repeated instead of assumed
+   * complete.
+   */
+  hint?: string
 }
+
+const FANOUT_LATE_HINT =
+  "Unfinished children report later as normal worker reports. Collect this run again (tools.orca.fanout({ collect: runID })) before treating the wave as complete."
+const FANOUT_START_HINT =
+  "Children report later as normal worker reports. Collect this run again to read them; a collect that times out is not complete."
 
 const TERMINAL_STAGES: ReadonlySet<Stage> = new Set([
   "returned",
@@ -323,13 +338,17 @@ export function buildFanoutOutput(
     }
   })
 
+  const timedOut = reports.some((report) => report.timedOut)
   let output: FanoutOutput = {
     runID,
     mode,
     orders: reports,
-    timedOut: reports.some((report) => report.timedOut),
+    timedOut,
     aborted,
     truncated,
+    ...((mode === "start" || timedOut)
+      ? { hint: mode === "start" ? FANOUT_START_HINT : FANOUT_LATE_HINT }
+      : {}),
   }
   if (JSON.stringify(output).length > FANOUT_MAX_OUTPUT_CHARS) {
     truncated = true
@@ -510,6 +529,7 @@ const fanoutOutputSchema = {
     timedOut: { type: "boolean" },
     aborted: { type: "boolean" },
     truncated: { type: "boolean" },
+    hint: { type: "string" },
   },
   required: ["runID", "mode", "orders", "timedOut", "aborted", "truncated"],
   additionalProperties: false,
@@ -658,6 +678,20 @@ export async function registerFanout(
           stage: order.stage,
           ...(order.childSessionID ? { childSessionID: order.childSessionID } : {}),
         }))
+        // Remember what this collect actually read. The marker is best-effort:
+        // a storage failure must not fail an otherwise successful read, and
+        // the next restart simply treats the report as uncollected again.
+        await Promise.allSettled(
+          run.orders
+            .filter((order) => order.stage === "returned")
+            .slice(0, FANOUT_HARD_MAX_ORDERS)
+            .map((order) =>
+              store.markNotified(
+                runID,
+                fanoutCollectedKey(order.id, order.returnedAt),
+              ),
+            ),
+        )
         return {
           output: buildFanoutOutput(
             runID,

@@ -262,6 +262,7 @@ const timelineTotalsSchema = {
     costUnknown: { type: "number" },
     costEstimated: { type: "number" },
     costListPrice: { type: "number" },
+    costSavedCatalog: { type: "number" },
   },
   required: [
     "usageKnown",
@@ -388,6 +389,7 @@ const timelineCoordinatorSchema = {
     },
     costSource: { type: "string", enum: ["host", "estimated"] },
     costBasis: { type: "string", enum: ["list-price"] },
+    savedCatalog: { type: "boolean" },
     costReason: { type: "string" },
   },
   additionalProperties: false,
@@ -400,6 +402,7 @@ const timelineTotalSchema = {
     includesCoordinator: { type: "boolean" },
     estimated: { type: "boolean" },
     listPrice: { type: "boolean" },
+    savedCatalog: { type: "boolean" },
     partial: { type: "boolean" },
   },
   required: ["includesCoordinator", "estimated", "listPrice", "partial"],
@@ -468,6 +471,18 @@ export const missionsOutputSchema = {
   additionalProperties: false,
 } as const
 
+const missionVerdictCountsSchema = {
+  type: "object",
+  properties: {
+    verified: { type: "number" },
+    reviewed: { type: "number" },
+    unverified: { type: "number" },
+    failed: { type: "number" },
+  },
+  required: ["verified", "reviewed", "unverified", "failed"],
+  additionalProperties: false,
+} as const
+
 /** One summary row: no runs, orders or usage. Optional keys mean unknown. */
 export const missionSummarySchema = {
   type: "object",
@@ -492,6 +507,21 @@ export const missionSummarySchema = {
     reviewed: {
       type: "boolean",
       description: "A detail read saw a reviewed run verdict. Omitted when unknown.",
+    },
+    runCount: {
+      type: "number",
+      description:
+        "Exact count of ledger runs rooted at the mission coordinator, from a complete read. Omitted when unknown.",
+    },
+    verdicts: {
+      ...missionVerdictCountsSchema,
+      description:
+        "Counts of stored run verdicts, from a complete read. Omitted when unknown.",
+    },
+    usage: {
+      ...timelineUsageSchema,
+      description:
+        "Summed worker token usage across complete breakdowns. Omitted when unknown.",
     },
     total: timelineTotalSchema,
   },

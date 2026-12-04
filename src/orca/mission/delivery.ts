@@ -1,5 +1,6 @@
 import type { OrcaContext } from "../context.ts"
-import { buildFinalUsage } from "../final-usage.ts"
+import { buildFinalUsageDetails } from "../final-usage.ts"
+import type { FinalUsageDetails } from "../final-usage.ts"
 import type { LedgerStore } from "../types.ts"
 import type { MissionStore } from "./store-mutations.ts"
 import type {
@@ -8,6 +9,7 @@ import type {
   MissionNotice,
   MissionRecord,
 } from "./types.ts"
+import { buildMissionSummaryFactsFromUsage } from "./summary-facts.ts"
 import {
   MAX_EVIDENCE,
   MAX_EVIDENCE_ITEM,
@@ -121,6 +123,102 @@ export function answerMessage(mission: MissionRecord, decision: MissionDecision)
 
 export const NUDGE_MESSAGE =
   "[orca] Coordinator check: no own background work is running, no decision is open, and no final report has been escalated. Continue the mission, or call orca_escalate with a decision or final report."
+
+/** A returned order the coordinator has not verified or collected since it returned. */
+export interface ReturnedOrderSummary {
+  runID: string
+  orderID: string
+  agent: string
+  childSessionID?: string
+  returnedAt?: number
+  /** True when the order belongs to a read-only fan-out run. */
+  fanout?: true
+}
+
+/**
+ * Ledger marker written by a fan-out collect. It carries the return time so a
+ * later report on the same order (a re-run) is unhandled again. Kept in the
+ * existing bounded `notified` map: this is bookkeeping, not a new run field.
+ */
+export function fanoutCollectedKey(orderID: string, returnedAt?: number): string {
+  return `orca.fanout.collect:${orderID}:${returnedAt ?? 0}`
+}
+
+/**
+ * Ledger marker written after a nudge or startup prompt actually named a
+ * returned fan-out report. The host can deliver child reports as background
+ * messages, so a coordinator may act on a fan-out without ever calling collect;
+ * once announced, the same (order, return time) is never announced again.
+ */
+export function fanoutAnnouncedKey(orderID: string, returnedAt?: number): string {
+  return `orca.fanout.announced:${orderID}:${returnedAt ?? 0}`
+}
+
+function returnedOrderLine(order: ReturnedOrderSummary): string {
+  return [
+    `run ${order.runID}`,
+    `order ${order.orderID}`,
+    `agent ${order.agent}`,
+    `child ${order.childSessionID ?? "none"}`,
+  ].join(" / ")
+}
+
+function returnedOrderLines(
+  orders: readonly ReturnedOrderSummary[],
+  truncated: boolean,
+): string[] {
+  return [
+    ...orders.map((order) => `- ${returnedOrderLine(order)}`),
+    ...(truncated ? ["- The list is truncated; more returned reports may be waiting."] : []),
+  ]
+}
+
+/**
+ * One startup prompt for reports that returned while the coordinator was idle
+ * or between processes. Naming them is the point: a bare "nothing is running"
+ * check cannot tell a handled report from one that still needs a collect or a
+ * verify after a restart.
+ */
+export function returnedReportsMessage(
+  mission: MissionRecord,
+  orders: readonly ReturnedOrderSummary[],
+  truncated = false,
+): string {
+  const count = orders.length
+  return clip(
+    [
+      `[orca] Coordinator check: ${count} worker report${count === 1 ? "" : "s"} returned and ${count === 1 ? "has" : "have"} no recorded verification or collection.`,
+      `Mission: ${mission.id} — ${clip(mission.goal, MAX_GOAL)}`,
+      "Returned reports:",
+      ...returnedOrderLines(orders, truncated),
+      "Action: continue from the ledger. Read each report with orca_status (or tools.orca.fanout({ collect: runID }) for a fan-out), then verify or collect it, and continue the mission or call orca_escalate with a decision or final report.",
+    ].join("\n"),
+    MAX_MESSAGE,
+  )
+}
+
+/**
+ * The idle nudge. With returned reports it names them; without any it keeps the
+ * original wording so a quiet mission is not given busywork.
+ */
+export function nudgeMessage(
+  mission: MissionRecord,
+  orders: readonly ReturnedOrderSummary[] = [],
+  truncated = false,
+): string {
+  if (orders.length === 0) return NUDGE_MESSAGE
+  const count = orders.length
+  return clip(
+    [
+      `[orca] Coordinator check: no own background work is running, no decision is open, and no final report has been escalated. ${count} worker report${count === 1 ? "" : "s"} returned and ${count === 1 ? "has" : "have"} no recorded verification or collection.`,
+      `Mission: ${mission.id} — ${clip(mission.goal, MAX_GOAL)}`,
+      "Returned reports:",
+      ...returnedOrderLines(orders, truncated),
+      "Action: continue from the ledger: read each report with orca_status (or tools.orca.fanout({ collect: runID })), verify or collect it, and continue the mission or call orca_escalate with a decision or final report.",
+    ].join("\n"),
+    MAX_MESSAGE,
+  )
+}
 
 export async function deliver(
   ctx: OrcaContext,
@@ -241,16 +339,38 @@ export async function sendFinal(
     // Usage is optional evidence: a ledger, catalog or coordinator read failure
     // yields the final without it (or with an explicit `unknown`) and never
     // changes the claim/release semantics around the send.
+    //
+    // One computation supplies both the delivered line and the persisted
+    // summary facts: the ledger and coordinator session are each read once.
     let usageLine: string | undefined
+    let usage: FinalUsageDetails | undefined
     try {
-      usageLine = await buildFinalUsage({
+      usage = await buildFinalUsageDetails({
         ctx,
         ...(ledger !== undefined ? { ledger } : {}),
         coordinatorSessionID: latest.coordinatorSessionID,
         ...(signal !== undefined ? { signal } : {}),
       })
+      usageLine = usage.line
     } catch {
+      usage = undefined
       usageLine = undefined
+    }
+    if (usage?.runs !== undefined && usage.workers !== undefined) {
+      try {
+        await store.recordSummaryFacts(
+          missionIDValue,
+          buildMissionSummaryFactsFromUsage({
+            runs: usage.runs,
+            coordinatorSessionID: latest.coordinatorSessionID,
+            usage: usage.workers,
+            ...(usage.coordinator !== undefined ? { coordinator: usage.coordinator } : {}),
+            complete: true,
+          }),
+        )
+      } catch {
+        // Persisted facts are an optimisation; the final still delivers.
+      }
     }
     // Worktree evidence is computed at final time, read-only. A failure to read
     // it still delivers the final with an honest unknown instead of blocking it.

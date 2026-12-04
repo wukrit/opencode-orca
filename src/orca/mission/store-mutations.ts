@@ -2,6 +2,8 @@ import {
   MissionStoreCore,
   claimAnswerDelivery,
   claimDelivery,
+  nudgeClaimOwner,
+  parseNudgeClaimOwner,
   settleAnswerDelivery,
   settleDelivery,
 } from "./store.ts"
@@ -15,17 +17,64 @@ import { MAX_RESUMES } from "./types.ts"
 import { decisionID } from "./util.ts"
 
 /**
+ * How long a `pending` nudge claim owned by another process instance may
+ * survive before this process treats it as a crash remnant. This is not a
+ * timer: it is only compared when a startup pass reads the record. A live
+ * process resolves its claim (send or release) in one host call, so anything
+ * this old cannot still be in flight.
+ */
+export const NUDGE_CLAIM_STALE_MS = 60_000
+
+/**
  * Mutations and delivery state transitions for a mission record. Split from the
  * core store so the persisted record model and the lifecycle transitions stay
  * readable; the public class is still a single `MissionStore`.
  */
 export class MissionStore extends MissionStoreCore implements MissionLookup {
+  /** The claim this process instance holds while a nudge is in flight. */
+  private get nudgeOwner(): string {
+    return nudgeClaimOwner(this.processInstance, this.generation)
+  }
+
+  /**
+   * True when the record's `pending` nudge is provably ours or another live
+   * process's. The claim is persisted on the record, so this answer is the same
+   * in a second OpenCode process sharing the storage.
+   */
+  private nudgeClaimIsLive(mission: MissionRecord): boolean {
+    const owner = parseNudgeClaimOwner(mission.nudgeDeliveryOwner)
+    if (owner === undefined) return false
+    if (owner.instance !== this.processInstance) {
+      // Another process: live unless its attempt is old enough to be a crash.
+      return (
+        mission.nudgeAttemptAt !== undefined &&
+        Date.now() - mission.nudgeAttemptAt < NUDGE_CLAIM_STALE_MS
+      )
+    }
+    // Same process: only this shared state's generation can still be sending.
+    return owner.generation === this.generation
+  }
+
+  /** Drop a `pending` nudge claim, leaving a delivered one (`nudgedAt`) alone. */
+  private clearPendingNudge(mission: MissionRecord): void {
+    mission.nudgeDelivery = undefined
+    mission.nudgeDeliveryOwner = undefined
+    mission.nudgeAttemptAt = undefined
+  }
+
+  /** Claim the nudge on this record. Persisted by the caller. */
+  private claimNudge(mission: MissionRecord): void {
+    mission.nudgeDelivery = "pending"
+    mission.nudgeDeliveryOwner = this.nudgeOwner
+    mission.nudgeAttemptAt = Date.now()
+  }
+
   /** Any accepted escalation or answer clears a pending nudge and revives a stall. */
   private progress(mission: MissionRecord): boolean {
     let changed = false
     if (mission.nudgedAt !== undefined || mission.nudgeDelivery !== undefined) {
       mission.nudgedAt = undefined
-      mission.nudgeDelivery = undefined
+      this.clearPendingNudge(mission)
       changed = true
     }
     if (mission.state === "stalled") {
@@ -273,6 +322,8 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
       mission.state = input.outcome === "failed" ? "failed" : "done"
       mission.nudgedAt = undefined
       mission.nudgeDelivery = undefined
+      mission.nudgeDeliveryOwner = undefined
+      mission.nudgeAttemptAt = undefined
       const stalledNotice = mission.notices.stalled
       if (stalledNotice !== undefined && stalledNotice.delivery !== "delivered") {
         settleDelivery(stalledNotice, "delivered")
@@ -343,6 +394,8 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
       mission.state = "failed"
       mission.nudgedAt = undefined
       mission.nudgeDelivery = undefined
+      mission.nudgeDeliveryOwner = undefined
+      mission.nudgeAttemptAt = undefined
       mission.updatedAt = Date.now()
       mission.revision += 1
       await this.persistRecord(id, mission)
@@ -413,12 +466,19 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
       // A mission that already stalled waits for a progress transition; this
       // idle is not a second notice.
       if (mission.state === "stalled") return { mission, action: "silent" }
-      // A nudge prompt already in flight: do not stall or double-send it.
-      if (mission.nudgeDelivery === "pending") return { mission, action: "silent" }
+      // A nudge prompt already in flight: do not stall or double-send it. A
+      // pending claim whose owner is gone (a crashed process) was never sent,
+      // so it falls through to a fresh nudge below instead of stalling.
+      if (mission.nudgeDelivery === "pending") {
+        if (this.nudgeClaimIsLive(mission)) return { mission, action: "silent" }
+        this.clearPendingNudge(mission)
+      }
       if (mission.nudgedAt !== undefined) {
         mission.notices.stalled = { at: Date.now(), delivery: "pending" }
         mission.state = "stalled"
         mission.nudgeDelivery = undefined
+        mission.nudgeDeliveryOwner = undefined
+        mission.nudgeAttemptAt = undefined
         mission.updatedAt = Date.now()
         mission.revision += 1
         await this.persistRecord(id, mission)
@@ -426,7 +486,7 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
       }
 
       // Claim the nudge, but treat it as sent only after the prompt resolves.
-      mission.nudgeDelivery = "pending"
+      this.claimNudge(mission)
       mission.updatedAt = Date.now()
       mission.revision += 1
       await this.persistRecord(id, mission)
@@ -437,6 +497,11 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
   /**
    * Startup liveness nudge: only the first quiet idle nudges. A mission already
    * nudged or stalled waits for a real idle transition instead of double-waking.
+   *
+   * A `pending` claim is sent at most once per quiet period: a claim a live
+   * process instance holds stays silent, so two setups (or two reconcile passes
+   * over one storage) cannot each nudge. A claim whose owner is gone is taken
+   * over here, because startup is the only retry a crashed nudge gets.
    */
   async nudgeIfQuiet(
     id: string,
@@ -451,16 +516,87 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
         mission.state === "failed" ||
         mission.state === "stalled" ||
         mission.nudgedAt !== undefined ||
-        mission.nudgeDelivery === "pending" ||
         mission.decisions.some((decision) => decision.status === "open")
       ) {
         return { mission, action: "silent" }
       }
-      mission.nudgeDelivery = "pending"
+      if (mission.nudgeDelivery === "pending" && this.nudgeClaimIsLive(mission)) {
+        return { mission, action: "silent" }
+      }
+      this.claimNudge(mission)
       mission.updatedAt = Date.now()
       mission.revision += 1
       await this.persistRecord(id, mission)
       return { mission, action: "nudge" }
+    })
+  }
+
+  /**
+   * Release a nudge claim whose owner is gone, so the next quiet idle retries
+   * it. A claim this process instance holds (or that another process instance
+   * claimed within `NUDGE_CLAIM_STALE_MS`) is an in-flight send and is kept, so
+   * a second setup or a second OpenCode process cannot release it and nudge
+   * again. A record whose nudge was already delivered (`nudgedAt`) is never
+   * treated as a crash remnant.
+   */
+  async releaseStaleNudge(id: string): Promise<void> {
+    await this.enqueue(id, async () => {
+      const mission = await this.get(id)
+      if (!mission) return
+      if (mission.nudgeDelivery !== "pending" || mission.nudgedAt !== undefined) return
+      if (this.nudgeClaimIsLive(mission)) return
+      this.clearPendingNudge(mission)
+      mission.updatedAt = Date.now()
+      mission.revision += 1
+      await this.persistRecord(id, mission)
+    })
+  }
+
+  /**
+   * Startup's "still idles" case: a nudge was delivered in an earlier quiet
+   * period, the coordinator is idle again, no work or decision explains it, and
+   * the idle event that should have stalled the mission was lost (a restart).
+   * Stall it once with one stalled notice. Never a nudge and never a second
+   * notice: the record must already be nudged, not pending, and not stalled.
+   *
+   * `nudgedBefore` is the startup cutoff (the creation time of this process's
+   * shared store state). A nudge recorded after the cutoff belongs to this
+   * process, so its prompt may still be queued and unprocessed; stalling it
+   * here would race a nudge this process just sent. Only a nudge from an
+   * earlier process can be a lost-idle startup stall.
+   */
+  async stallIfNudgedQuiet(
+    id: string,
+    nudgedBefore: number = this.storeCreatedAt,
+  ): Promise<{ mission: MissionRecord; action: "stalled" | "silent" } | undefined> {
+    return this.enqueue(id, async () => {
+      const mission = await this.get(id)
+      if (!mission) return undefined
+      if (mission.final !== undefined) return { mission, action: "silent" }
+      if (
+        mission.state === "done" ||
+        mission.state === "failed" ||
+        mission.state === "stalled"
+      ) {
+        return { mission, action: "silent" }
+      }
+      if (mission.notices.failed !== undefined) return { mission, action: "silent" }
+      if (mission.decisions.some((decision) => decision.status === "open")) {
+        return { mission, action: "silent" }
+      }
+      if (mission.nudgeDelivery === "pending") return { mission, action: "silent" }
+      if (mission.nudgedAt === undefined || mission.nudgedAt >= nudgedBefore) {
+        return { mission, action: "silent" }
+      }
+      mission.notices.stalled = { at: Date.now(), delivery: "pending" }
+      mission.state = "stalled"
+      mission.nudgeDelivery = undefined
+      mission.nudgeDeliveryOwner = undefined
+      mission.nudgeAttemptAt = undefined
+      mission.updatedAt = Date.now()
+      mission.revision += 1
+      await this.persistRecord(id, mission)
+      return { mission, action: "stalled" }
     })
   }
 
@@ -472,6 +608,8 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
       }
       mission.nudgedAt = Date.now()
       mission.nudgeDelivery = "sent"
+      mission.nudgeDeliveryOwner = undefined
+      mission.nudgeAttemptAt = undefined
     })
   }
 
@@ -515,12 +653,20 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
     return this.recordProgress(id)
   }
 
-  /** Release a nudge whose send failed, so the mission is not one idle from stalled. */
+  /**
+   * Release a nudge whose send failed, so the mission is not one idle from
+   * stalled. A crash remnant is `pending` with no delivered time regardless of
+   * the record's state; only a delivered nudge is limited to a running mission.
+   */
   async releaseNudge(id: string): Promise<void> {
     await this.update(id, (mission) => {
+      if (mission.nudgeDelivery === "pending" && mission.nudgedAt === undefined) {
+        this.clearPendingNudge(mission)
+        return
+      }
       if (mission.state === "running") {
         mission.nudgedAt = undefined
-        mission.nudgeDelivery = undefined
+        this.clearPendingNudge(mission)
       }
     })
   }
@@ -540,6 +686,14 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
         const mission = await this.get(id)
         if (!mission || !this.hasSendingClaim(mission, generation)) continue
         await this.update(id, (next) => {
+          const nudgeOwner = parseNudgeClaimOwner(next.nudgeDeliveryOwner)
+          if (
+            next.nudgeDelivery === "pending" &&
+            nudgeOwner?.generation === generation &&
+            nudgeOwner.instance === this.processInstance
+          ) {
+            this.clearPendingNudge(next)
+          }
           for (const decision of next.decisions) {
             if (decision.delivery === "sending" && decision.deliveryOwner === generation) {
               settleDelivery(decision, "pending")
@@ -577,6 +731,14 @@ export class MissionStore extends MissionStoreCore implements MissionLookup {
 
   /** True when this generation owns an in-flight delivery on the record. */
   private hasSendingClaim(mission: MissionRecord, generation: string): boolean {
+    const nudgeOwner = parseNudgeClaimOwner(mission.nudgeDeliveryOwner)
+    if (
+      mission.nudgeDelivery === "pending" &&
+      nudgeOwner?.generation === generation &&
+      nudgeOwner.instance === this.processInstance
+    ) {
+      return true
+    }
     const held = (fields: {
       delivery?: string
       deliveryOwner?: string

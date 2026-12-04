@@ -1,7 +1,18 @@
 import { describe, expect, test } from "bun:test"
 import { disposeRegistrations } from "../src/orca/context.ts"
 import { configureDiagnostics, exportDiagnostics } from "../src/orca/diagnostics.ts"
+import { StorageLedger } from "../src/orca/ledger.ts"
 import { MissionStore, registerMissions } from "../src/orca/mission.ts"
+import {
+  fanoutAnnouncedKey,
+  fanoutCollectedKey,
+} from "../src/orca/mission/delivery.ts"
+import {
+  hasOwnBackgroundWork,
+  isReturnedUnhandled,
+  scanReturnedOrders,
+} from "../src/orca/mission/lifecycle.ts"
+import { NUDGE_CLAIM_STALE_MS } from "../src/orca/mission/store-mutations.ts"
 import { currentTreeFingerprint } from "../src/orca/verify.ts"
 
 function sleep(ms = 0): Promise<void> {
@@ -170,6 +181,15 @@ function createHarness(): Harness {
       if (sessionGetImpl) return sessionGetImpl(input)
       const found = sessions.get(input.sessionID)
       return found ?? { id: input.sessionID }
+    },
+    // Direct children of a session, as the host exposes them to startup
+    // liveness. A bounded page; entries carry their own busy/idle watermark.
+    list: async (input: { parentID?: string; limit?: number }) => {
+      const limit = typeof input?.limit === "number" ? input.limit : 50
+      const data = [...sessions.values()]
+        .filter((entry) => entry.parentID === input?.parentID)
+        .slice(0, limit)
+      return { data, cursor: {} }
     },
     create: async (input: any) => {
       created += 1
@@ -2827,6 +2847,393 @@ describe("mission review follow-ups", () => {
     }
   })
 
+  test("restart with returned reviewer reports prompts once, then the next idle stalls once", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_restart_reviewers",
+      goal: "Restart with reviews waiting",
+    })
+    harness.sessions.set("ses_restart_reviewers", {
+      id: "ses_restart_reviewers",
+      time: { idle: Date.now(), busy: 1 },
+    })
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_restart_review",
+          rootSessionID: root,
+          fanout: true,
+          orders: [
+            {
+              id: "W1",
+              agent: "orca-reviewer",
+              stage: "returned",
+              childSessionID: "ses_reviewer_a",
+              returnedAt: 1_000,
+            },
+            {
+              id: "W2",
+              agent: "orca-reviewer",
+              stage: "returned",
+              childSessionID: "ses_reviewer_b",
+              returnedAt: 2_000,
+            },
+          ],
+        },
+      ],
+    }
+    restartProcess(harness)
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      await waitFor(
+        () => coordinatorPrompts(harness, "ses_restart_reviewers").length === 1,
+        "one startup prompt",
+      )
+      const startup = coordinatorPrompts(harness, "ses_restart_reviewers")
+      expect(startup).toHaveLength(1)
+      expect(startup[0]!.text).toStartWith("[orca] Coordinator check")
+      expect(startup[0]!.text).toContain("run_restart_review")
+      expect(startup[0]!.text).toContain("W1")
+      expect(startup[0]!.text).toContain("W2")
+      expect(startup[0]!.text).toContain("orca-reviewer")
+      expect(startup[0]!.text).toContain("ses_reviewer_a")
+      expect(startup[0]!.text).toContain("ses_reviewer_b")
+      expect((await runtime.missions.get(mission.id))?.state).toBe("running")
+
+      // The coordinator reads the prompt but does nothing. The next idle is
+      // the second quiet idle, so it stalls exactly once.
+      await idle(harness, "ses_restart_reviewers")
+      let current = await runtime.missions.get(mission.id)
+      expect(current?.state).toBe("stalled")
+      expect(mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled"))).toHaveLength(1)
+      await idle(harness, "ses_restart_reviewers")
+      expect(mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled"))).toHaveLength(1)
+
+      await runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+      // Another restart must not replay the startup prompt or the stall notice.
+      restartProcess(harness)
+      const restarted = await setup(harness, undefined, { ledger })
+      try {
+        await sleep(30)
+        expect(coordinatorPrompts(harness, "ses_restart_reviewers")).toHaveLength(1)
+        expect(
+          mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+        ).toHaveLength(1)
+        current = await restarted.missions.get(mission.id)
+        expect(current?.state).toBe("stalled")
+      } finally {
+        await restarted.stop()
+        await disposeRegistrations(restarted.registrations)
+      }
+    } finally {
+      // The first runtime may already be stopped in the success path.
+      await runtime.stop().catch(() => {})
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("an idle nudge names returned reports the coordinator has not handled", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_idle_reports",
+          rootSessionID: root,
+          fanout: false,
+          orders: [
+            {
+              id: "W1",
+              agent: "orca-builder",
+              stage: "returned",
+              childSessionID: "ses_builder_a",
+              returnedAt: 1_000,
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+
+      await idle(harness, coord)
+      const nudges = nudgePrompts(harness, coord)
+      expect(nudges).toHaveLength(1)
+      expect(nudges[0]!.text).toContain("run_idle_reports")
+      expect(nudges[0]!.text).toContain("order W1")
+      expect(nudges[0]!.text).toContain("orca-builder")
+      expect(nudges[0]!.text).toContain("ses_builder_a")
+      expect(mainPrompts(harness)).toHaveLength(0)
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("an idle nudge still arrives with the generic text when the ledger scan fails", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async () => {
+        throw new Error("ledger offline")
+      },
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+
+      await idle(harness, coord)
+      const nudges = nudgePrompts(harness, coord)
+      expect(nudges).toHaveLength(1)
+      expect(nudges[0]!.text).toStartWith(
+        "[orca] Coordinator check: no own background work is running",
+      )
+      expect(nudges[0]!.text).not.toContain("Returned reports:")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("startup liveness skips a coordinator whose own child is still running", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_own_background",
+      goal: "Own child running at startup",
+    })
+    harness.sessions.set("ses_own_background", {
+      id: "ses_own_background",
+      time: { idle: 100, busy: 1 },
+    })
+    harness.sessions.set("ses_own_child", {
+      id: "ses_own_child",
+      parentID: "ses_own_background",
+      time: { idle: 1, busy: 50 },
+    })
+    const ledger = { list: async () => [] }
+
+    const first = await setup(harness, undefined, { ledger })
+    try {
+      await sleep(30)
+      expect(nudgePrompts(harness, "ses_own_background")).toHaveLength(0)
+      const current = await first.missions.get(mission.id)
+      expect(current?.state).toBe("running")
+      expect(current?.nudgedAt).toBeUndefined()
+    } finally {
+      first.stop()
+      await disposeRegistrations(first.registrations)
+    }
+
+    // The child finishes; the next startup may nudge again.
+    harness.sessions.set("ses_own_child", {
+      id: "ses_own_child",
+      parentID: "ses_own_background",
+      time: { idle: 80, busy: 50 },
+    })
+    restartProcess(harness)
+    const second = await setup(harness, undefined, { ledger })
+    try {
+      await waitFor(
+        () => nudgePrompts(harness, "ses_own_background").length === 1,
+        "nudge after own work finished",
+      )
+      expect(nudgePrompts(harness, "ses_own_background")).toHaveLength(1)
+    } finally {
+      second.stop()
+      await disposeRegistrations(second.registrations)
+    }
+
+    // A host without a session list is unknown, so the previous behaviour
+    // (nudge) is kept rather than silently never nudging.
+    const unknown = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_unknown_host",
+      goal: "Unknown host keeps the old behaviour",
+    })
+    harness.sessions.set("ses_unknown_host", {
+      id: "ses_unknown_host",
+      time: { idle: 100, busy: 1 },
+    })
+    delete harness.ctx.session.list
+    restartProcess(harness)
+    const third = await setup(harness, undefined, { ledger })
+    try {
+      await waitFor(
+        () => nudgePrompts(harness, "ses_unknown_host").length === 1,
+        "nudge on an unknown host",
+      )
+      expect(nudgePrompts(harness, "ses_unknown_host")).toHaveLength(1)
+      expect((await third.missions.get(unknown.id))?.state).toBe("running")
+    } finally {
+      third.stop()
+      await disposeRegistrations(third.registrations)
+    }
+  })
+
+  test("two concurrent startup passes over one storage send exactly one prompt", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_two_setups",
+      goal: "Two setups, one prompt",
+    })
+    harness.sessions.set("ses_two_setups", {
+      id: "ses_two_setups",
+      time: { idle: 100, busy: 1 },
+    })
+    // Keep the prompt in flight long enough for the second pass to interleave.
+    harness.setPromptImpl(async () => {
+      await sleep(20)
+      return { id: "inbox" }
+    })
+
+    const first = await setup(harness)
+    const second = await setup(harness)
+    try {
+      await waitFor(
+        () => nudgePrompts(harness, "ses_two_setups").length >= 1,
+        "one startup prompt",
+      )
+      await sleep(40)
+      expect(nudgePrompts(harness, "ses_two_setups")).toHaveLength(1)
+      // The in-flight claim is never mistaken for a lost idle and stalled.
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(0)
+      const current = await first.missions.get(mission.id)
+      expect(current?.nudgedAt).toBeDefined()
+      expect(current?.nudgeDelivery).toBe("sent")
+      expect(current?.state).toBe("running")
+    } finally {
+      first.stop()
+      second.stop()
+      await disposeRegistrations(first.registrations)
+      await disposeRegistrations(second.registrations)
+    }
+  })
+
+  test("a nudged coordinator found idle at startup stalls once and notifies once", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_nudged_idle",
+      goal: "Nudge delivered, then the idle was lost",
+    })
+    await store.update(mission.id, (record) => {
+      record.nudgedAt = Date.now() - 60_000
+      record.nudgeDelivery = "sent"
+    })
+    harness.sessions.set("ses_nudged_idle", {
+      id: "ses_nudged_idle",
+      time: { idle: 100, busy: 1 },
+    })
+    const ledger = { list: async () => [] }
+
+    restartProcess(harness)
+    const first = await setup(harness, undefined, { ledger })
+    try {
+      await waitFor(
+        () => mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")).length === 1,
+        "stall notice",
+      )
+      await sleep(20)
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(1)
+      expect(nudgePrompts(harness, "ses_nudged_idle")).toHaveLength(0)
+      const current = await first.missions.get(mission.id)
+      expect(current?.state).toBe("stalled")
+      expect(current?.notices.stalled?.delivery).toBe("delivered")
+    } finally {
+      first.stop()
+      await disposeRegistrations(first.registrations)
+    }
+
+    // Further restarts and idles are quiet.
+    restartProcess(harness)
+    const second = await setup(harness, undefined, { ledger })
+    try {
+      await sleep(30)
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(1)
+      await idle(harness, "ses_nudged_idle")
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(1)
+      expect((await second.missions.get(mission.id))?.state).toBe("stalled")
+    } finally {
+      second.stop()
+      await disposeRegistrations(second.registrations)
+    }
+
+    // A nudged mission whose coordinator is busy is not stalled.
+    const busy = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_nudged_busy",
+      goal: "Nudged but still working",
+    })
+    await store.update(busy.id, (record) => {
+      record.nudgedAt = Date.now()
+      record.nudgeDelivery = "sent"
+    })
+    harness.sessions.set("ses_nudged_busy", {
+      id: "ses_nudged_busy",
+      time: { idle: 1, busy: 100 },
+    })
+    restartProcess(harness)
+    const third = await setup(harness, undefined, { ledger })
+    try {
+      await sleep(30)
+      expect((await third.missions.get(busy.id))?.state).toBe("running")
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(1)
+    } finally {
+      third.stop()
+      await disposeRegistrations(third.registrations)
+    }
+  })
+
+  test("a returned report with a newer verify is handled and not named", async () => {
+    const { scanReturnedOrders } = await import("../src/orca/mission/lifecycle.ts")
+    const scan = scanReturnedOrders(
+      [
+        {
+          id: "run_verified",
+          rootSessionID: "ses_coord",
+          fanout: false,
+          orders: [
+            {
+              id: "W1",
+              agent: "orca-reviewer",
+              stage: "returned",
+              returnedAt: 100,
+              verify: { at: 200, verdict: "unverified" },
+            },
+            {
+              id: "W2",
+              agent: "orca-reviewer",
+              stage: "returned",
+              returnedAt: 300,
+              verify: { at: 200, verdict: "unverified" },
+            },
+          ],
+        },
+      ] as any,
+      "ses_coord",
+    )
+    expect(scan.orders.map((entry) => entry.orderID)).toEqual(["W2"])
+  })
+
   test("an unsent nudge after a crash is retried instead of stalling", async () => {
     const harness = createHarness()
     const store = new MissionStore(harness.ctx.storage as any)
@@ -3144,5 +3551,604 @@ describe("releaseSendingClaims", () => {
     expect(changes).toEqual([claimed.id])
     expect((await store.get(claimed.id))!.decisions[0]!.delivery).toBe("pending")
     expect((await store.get(quiet.id))!.revision).toBe(quietRevision)
+  })
+})
+
+/** A report-only fan-out order the ledger can record. */
+function reviewOrder(id: string, childSessionID: string): any {
+  return {
+    id,
+    goal: `Review ${id}`,
+    files: [],
+    acceptance: [],
+    agent: "orca-reviewer",
+    prompt: `Review ${id}`,
+    stage: "queued",
+    createdAt: 1,
+    childSessionID,
+  }
+}
+
+describe("restart recovery: nudge ownership and startup stalls", () => {
+  test("a nudge this process just sent is never a startup stall", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_sibling_nudge",
+      goal: "Sibling setup sees one nudge",
+    })
+    harness.sessions.set("ses_sibling_nudge", {
+      id: "ses_sibling_nudge",
+      time: { idle: 100, busy: 1 },
+    })
+    const first = await setup(harness, store, { ledger: { list: async () => [] } })
+    try {
+      await waitFor(
+        () => nudgePrompts(harness, "ses_sibling_nudge").length === 1,
+        "startup nudge",
+      )
+      const sent = await store.get(mission.id)
+      expect(sent?.nudgedAt).toBeDefined()
+      expect(sent?.nudgeDelivery).toBe("sent")
+
+      // A plugin reload in the same process starts a second reconcile after the
+      // prompt resolved. Its nudge postdates this process's shared state, so it
+      // is not a lost-idle stall candidate.
+      const second = await setup(harness)
+      try {
+        await sleep(30)
+        expect(nudgePrompts(harness, "ses_sibling_nudge")).toHaveLength(1)
+        expect(
+          mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+        ).toHaveLength(0)
+        expect((await second.missions.get(mission.id))?.state).toBe("running")
+      } finally {
+        second.stop()
+        await disposeRegistrations(second.registrations)
+      }
+    } finally {
+      first.stop()
+      await disposeRegistrations(first.registrations)
+    }
+  })
+
+  test("only a nudge older than this process's shared state can stall at startup", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_stall_threshold",
+      goal: "Threshold matters",
+    })
+    expect((await store.nudgeIfQuiet(mission.id))?.action).toBe("nudge")
+    await store.markNudgeSent(mission.id)
+    expect((await store.get(mission.id))?.nudgedAt).toBeGreaterThanOrEqual(store.storeCreatedAt)
+    expect((await store.stallIfNudgedQuiet(mission.id))?.action).toBe("silent")
+
+    // A nudge recorded by an earlier process predates this one and stalls once.
+    await store.update(mission.id, (record) => {
+      record.nudgedAt = store.storeCreatedAt - 60_000
+    })
+    expect((await store.stallIfNudgedQuiet(mission.id))?.action).toBe("stalled")
+    expect((await store.stallIfNudgedQuiet(mission.id))?.action).toBe("silent")
+  })
+
+  test("a busy coordinator is left alone at startup even with returned reports", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_busy_startup",
+      goal: "Busy stays busy",
+    })
+    harness.sessions.set("ses_busy_startup", {
+      id: "ses_busy_startup",
+      time: { idle: 100, busy: 200 },
+    })
+    const runtime = await setup(harness, store, { ledger: verifiedLedger(false) })
+    try {
+      await sleep(30)
+      expect(nudgePrompts(harness, "ses_busy_startup")).toHaveLength(0)
+      expect(mainPrompts(harness)).toHaveLength(0)
+      const current = await runtime.missions.get(mission.id)
+      expect(current?.state).toBe("running")
+      expect(current?.nudgedAt).toBeUndefined()
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+})
+
+describe("restart recovery: fan-out announcements", () => {
+  function returnedFanoutRun(notified?: Record<string, boolean>): any {
+    return {
+      id: "run_fanout_keys",
+      rootSessionID: "ses_coord",
+      fanout: true,
+      ...(notified !== undefined ? { notified } : {}),
+      orders: [
+        {
+          id: "W1",
+          agent: "orca-reviewer",
+          stage: "returned",
+          childSessionID: "ses_review_w1",
+          returnedAt: 1_000,
+        },
+      ],
+    }
+  }
+
+  test("the fan-out branch treats exactly the collected or announced return time as handled", () => {
+    const fresh = returnedFanoutRun()
+    expect(isReturnedUnhandled(fresh, fresh.orders[0])).toBe(true)
+    expect(scanReturnedOrders([fresh], "ses_coord").orders.map((order) => order.orderID)).toEqual([
+      "W1",
+    ])
+    expect(scanReturnedOrders([fresh], "ses_coord").orders[0]?.fanout).toBe(true)
+
+    const collected = returnedFanoutRun({ [fanoutCollectedKey("W1", 1_000)]: true })
+    expect(isReturnedUnhandled(collected, collected.orders[0])).toBe(false)
+
+    // A key for a different return time must not hide a newer report.
+    const staleKey = returnedFanoutRun({ [fanoutCollectedKey("W1", 999)]: true })
+    expect(isReturnedUnhandled(staleKey, staleKey.orders[0])).toBe(true)
+
+    const announced = returnedFanoutRun({ [fanoutAnnouncedKey("W1", 1_000)]: true })
+    expect(isReturnedUnhandled(announced, announced.orders[0])).toBe(false)
+    const announcedOtherTime = returnedFanoutRun({ [fanoutAnnouncedKey("W1", 999)]: true })
+    expect(isReturnedUnhandled(announcedOtherTime, announcedOtherTime.orders[0])).toBe(true)
+  })
+
+  test("a returned fan-out report is announced once and never named again", async () => {
+    const harness = createHarness()
+    const ledger = new StorageLedger(harness.ctx.storage as any)
+    const coord = "ses_fanout_restart"
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: coord,
+      goal: "Fan-out report waiting",
+    })
+    const run = await ledger.create({
+      rootSessionID: coord,
+      fanout: true,
+      orders: [reviewOrder("W1", "ses_review_w1")],
+    })
+    await ledger.setStage(run.id, "W1", "returned", {
+      note: "reviewed the patch",
+      returnedAt: 1_000,
+    })
+    harness.sessions.set(coord, { id: coord, time: { idle: 100, busy: 1 } })
+
+    const first = await setup(harness, store, { ledger })
+    try {
+      await waitFor(() => nudgePrompts(harness, coord).length === 1, "startup prompt")
+      const prompt = nudgePrompts(harness, coord)[0]!
+      expect(prompt.text).toContain(run.id)
+      expect(prompt.text).toContain("W1")
+      expect(prompt.text).toContain("ses_review_w1")
+      expect(prompt.text).toContain("no recorded verification or collection")
+      const announced = await ledger.get(run.id)
+      expect(announced?.notified?.[fanoutAnnouncedKey("W1", 1_000)]).toBe(true)
+    } finally {
+      await first.stop()
+      await disposeRegistrations(first.registrations)
+    }
+
+    // Another process restarts: the report was already named, so it must not be
+    // named again. The lost idle is the thing that stalls now.
+    restartProcess(harness)
+    const second = await setup(harness, undefined, { ledger })
+    try {
+      await waitFor(
+        () =>
+          mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")).length === 1,
+        "lost-idle stall",
+      )
+      expect(
+        nudgePrompts(harness, coord).filter((prompt) => prompt.text.includes("Returned reports:")),
+      ).toHaveLength(1)
+      await idle(harness, coord)
+      expect(
+        nudgePrompts(harness, coord).filter((prompt) => prompt.text.includes("Returned reports:")),
+      ).toHaveLength(1)
+      expect((await second.missions.get(mission.id))?.state).toBe("stalled")
+    } finally {
+      second.stop()
+      await disposeRegistrations(second.registrations)
+    }
+  })
+
+  test("a collected fan-out report is never named at startup", async () => {
+    const harness = createHarness()
+    const ledger = new StorageLedger(harness.ctx.storage as any)
+    const coord = "ses_fanout_collected"
+    const store = new MissionStore(harness.ctx.storage as any)
+    await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: coord,
+      goal: "Fan-out already collected",
+    })
+    const run = await ledger.create({
+      rootSessionID: coord,
+      fanout: true,
+      orders: [reviewOrder("W1", "ses_review_w1")],
+    })
+    await ledger.setStage(run.id, "W1", "returned", { note: "reviewed", returnedAt: 1_000 })
+    // The same collector marker `orca_fanout({ collect })` writes; test/fanout.test.ts
+    // checks the tool's write and this read agree.
+    await ledger.markNotified(run.id, fanoutCollectedKey("W1", 1_000))
+    harness.sessions.set(coord, { id: coord, time: { idle: 100, busy: 1 } })
+
+    const runtime = await setup(harness, store, { ledger })
+    try {
+      await waitFor(() => nudgePrompts(harness, coord).length === 1, "generic nudge")
+      const prompt = nudgePrompts(harness, coord)[0]!
+      expect(prompt.text).toStartWith("[orca] Coordinator check")
+      expect(prompt.text).not.toContain("Returned reports:")
+      expect(prompt.text).not.toContain(run.id)
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("an idle nudge does not name a report already collected", async () => {
+    const harness = createHarness()
+    const ledger = {
+      list: async (root: string) => [
+        {
+          id: "run_handled_idle",
+          rootSessionID: root,
+          fanout: true,
+          notified: { [fanoutCollectedKey("W1", 100)]: true },
+          orders: [
+            {
+              id: "W1",
+              agent: "orca-reviewer",
+              stage: "returned",
+              childSessionID: "ses_review_w1",
+              returnedAt: 100,
+            },
+          ],
+        },
+      ],
+    }
+    const runtime = await setup(harness, undefined, { ledger })
+    try {
+      const delegated = await delegate(harness, runtime)
+      const coord = delegated.output.coordinatorSessionID
+      await idle(harness, coord)
+      const nudges = nudgePrompts(harness, coord)
+      expect(nudges).toHaveLength(1)
+      expect(nudges[0]!.text).toStartWith("[orca] Coordinator check")
+      expect(nudges[0]!.text).not.toContain("Returned reports:")
+      expect(nudges[0]!.text).not.toContain("run_handled_idle")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+})
+
+describe("restart recovery: answers, claims and fallbacks", () => {
+  test("a delivered answer is not followed by a nudge or stall in the same pass", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_answer_race",
+      goal: "Answer then idle",
+    })
+    const added = await store.addDecision(mission.id, {
+      question: "Ship it?",
+      options: ["yes", "no"],
+    })
+    if (!added) throw new Error("decision missing")
+    await store.answerDecision(mission.id, added.decision.id, "yes")
+    // An earlier nudge is still on the record; the queued answer explains the
+    // idle, so this pass must not also stall or nudge.
+    await store.update(mission.id, (record) => {
+      record.nudgedAt = Date.now() - 60_000
+      record.nudgeDelivery = "sent"
+    })
+    harness.sessions.set("ses_answer_race", {
+      id: "ses_answer_race",
+      time: { idle: 100, busy: 1 },
+    })
+
+    restartProcess(harness)
+    const runtime = await setup(harness, undefined, { ledger: { list: async () => [] } })
+    try {
+      await waitFor(
+        () => coordinatorPrompts(harness, "ses_answer_race").length === 1,
+        "answer prompt",
+      )
+      await sleep(30)
+      const prompts = coordinatorPrompts(harness, "ses_answer_race")
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]!.text).toContain("Answer for decision")
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(0)
+      const current = await runtime.missions.get(mission.id)
+      expect(current?.state).toBe("running")
+      expect(current?.decisions[0]?.answerDelivery).toBe("delivered")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("an answer still owed keeps liveness quiet even when its send fails", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_answer_owed",
+      goal: "Answer delivery fails",
+    })
+    const added = await store.addDecision(mission.id, {
+      question: "Ship it?",
+      options: ["yes"],
+    })
+    if (!added) throw new Error("decision missing")
+    await store.answerDecision(mission.id, added.decision.id, "yes")
+    await store.update(mission.id, (record) => {
+      record.nudgedAt = Date.now() - 60_000
+      record.nudgeDelivery = "sent"
+    })
+    harness.sessions.set("ses_answer_owed", {
+      id: "ses_answer_owed",
+      time: { idle: 100, busy: 1 },
+    })
+    harness.setPromptImpl(async () => {
+      throw new Error("host offline")
+    })
+
+    restartProcess(harness)
+    const runtime = await setup(harness, undefined, { ledger: { list: async () => [] } })
+    try {
+      await waitFor(
+        () => coordinatorPrompts(harness, "ses_answer_owed").length === 1,
+        "answer attempt",
+      )
+      await sleep(30)
+      expect(nudgePrompts(harness, "ses_answer_owed")).toHaveLength(0)
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(0)
+      const current = await runtime.missions.get(mission.id)
+      expect(current?.state).toBe("running")
+      expect(current?.decisions[0]?.answerDelivery).toBe("pending")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("a second process never releases another process's live nudge claim", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_cross_process",
+      goal: "Two processes, one claim",
+    })
+    expect((await store.nudgeIfQuiet(mission.id))?.action).toBe("nudge")
+    const pending = await store.get(mission.id)
+    expect(pending?.nudgeDelivery).toBe("pending")
+    expect(pending?.nudgeDeliveryOwner).toContain(":")
+    expect(pending?.nudgeAttemptAt).toBeDefined()
+    harness.sessions.set("ses_cross_process", {
+      id: "ses_cross_process",
+      time: { idle: 100, busy: 1 },
+    })
+
+    // Another OpenCode process over the same storage: a fresh store generation
+    // and a distinct process instance.
+    restartProcess(harness)
+    const other = new MissionStore(crashStorage(harness) as any, undefined, {
+      processInstance: "proc_other_process",
+    })
+    const runtime = await setup(harness, other, { ledger: { list: async () => [] } })
+    try {
+      await sleep(30)
+      await other.releaseStaleNudge(mission.id)
+      const kept = await other.get(mission.id)
+      expect(kept?.nudgeDelivery).toBe("pending")
+      expect(kept?.nudgedAt).toBeUndefined()
+      expect(nudgePrompts(harness, "ses_cross_process")).toHaveLength(0)
+      expect(
+        mainPrompts(harness).filter((prompt) => prompt.text.includes("stalled")),
+      ).toHaveLength(0)
+      expect(kept?.state).toBe("running")
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+
+    // Once the orphaned claim is older than the staleness window it is retried
+    // exactly once instead of being stuck forever.
+    await other.update(mission.id, (record) => {
+      record.nudgeAttemptAt = Date.now() - NUDGE_CLAIM_STALE_MS - 1
+    })
+    restartProcess(harness)
+    const recovering = await setup(harness, undefined, { ledger: { list: async () => [] } })
+    try {
+      await waitFor(
+        () => nudgePrompts(harness, "ses_cross_process").length === 1,
+        "retried cross-process nudge",
+      )
+      const recovered = await recovering.missions.get(mission.id)
+      expect(recovered?.nudgedAt).toBeDefined()
+      expect(recovered?.nudgeDelivery).toBe("sent")
+      expect(recovered?.state).toBe("running")
+    } finally {
+      recovering.stop()
+      await disposeRegistrations(recovering.registrations)
+    }
+  })
+
+  test("an unreadable ledger at startup still nudges once and leaves a diagnostic", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_ledger_offline",
+      goal: "Ledger offline at startup",
+    })
+    harness.sessions.set("ses_ledger_offline", {
+      id: "ses_ledger_offline",
+      time: { idle: 100, busy: 1 },
+    })
+    configureDiagnostics(harness.ctx, { enabled: true, level: "debug" })
+    const runtime = await setup(harness, store, {
+      ledger: {
+        list: async () => {
+          throw new Error("ledger offline")
+        },
+      },
+    })
+    try {
+      await waitFor(
+        () => nudgePrompts(harness, "ses_ledger_offline").length === 1,
+        "generic nudge after a ledger failure",
+      )
+      const prompt = nudgePrompts(harness, "ses_ledger_offline")[0]!
+      expect(prompt.text).toStartWith("[orca] Coordinator check")
+      expect(prompt.text).not.toContain("Returned reports:")
+      expect((await runtime.missions.get(mission.id))?.nudgedAt).toBeDefined()
+      const events = exportDiagnostics(harness.ctx, { limit: 100 }).events
+      expect(
+        events.some(
+          (event) =>
+            event.event === "mission.reconcile.error" &&
+            event.errorCode === "mission_ledger_unreadable",
+        ),
+      ).toBe(true)
+    } finally {
+      runtime.stop()
+      await disposeRegistrations(runtime.registrations)
+    }
+  })
+
+  test("own-background detection ignores foreign children and pagination", async () => {
+    const foreign = {
+      session: {
+        list: async () => ({
+          data: [{ id: "ses_elsewhere", parentID: "ses_other", time: { busy: 5, idle: 1 } }],
+          cursor: {},
+        }),
+      },
+    } as any
+    expect(await hasOwnBackgroundWork(foreign, "ses_coord")).toBe(false)
+
+    const paged = {
+      session: { list: async () => ({ data: [], cursor: { next: "cursor_2" } }) },
+    } as any
+    expect(await hasOwnBackgroundWork(paged, "ses_coord")).toBeUndefined()
+
+    const running = {
+      session: {
+        list: async () => ({
+          data: [{ id: "ses_child", parentID: "ses_coord", time: { busy: 5, idle: 1 } }],
+          cursor: {},
+        }),
+      },
+    } as any
+    expect(await hasOwnBackgroundWork(running, "ses_coord")).toBe(true)
+  })
+
+  test("releasing a pending nudge works in any mission state", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_release_state",
+      goal: "Release in a non-running state",
+    })
+    expect((await store.nudgeIfQuiet(mission.id))?.action).toBe("nudge")
+    await store.update(mission.id, (record) => {
+      record.state = "needs-decision"
+    })
+    await store.releaseNudge(mission.id)
+    const current = await store.get(mission.id)
+    expect(current?.nudgeDelivery).toBeUndefined()
+    expect(current?.nudgeDeliveryOwner).toBeUndefined()
+    expect(current?.nudgedAt).toBeUndefined()
+  })
+
+  test("a final or a failure clears an in-flight nudge claim", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const finished = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_final_claim",
+      goal: "Final clears the claim",
+    })
+    const failed = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_failed_claim",
+      goal: "Failure clears the claim",
+    })
+    expect((await store.nudgeIfQuiet(finished.id))?.action).toBe("nudge")
+    expect((await store.nudgeIfQuiet(failed.id))?.action).toBe("nudge")
+    await store.escalateFinal(finished.id, { outcome: "unverified", summary: "Done." })
+    await store.markCoordinatorFailed(failed.id, "coordinator gone")
+
+    const done = await store.get(finished.id)
+    expect(done?.state).toBe("done")
+    expect(done?.nudgeDelivery).toBeUndefined()
+    expect(done?.nudgeDeliveryOwner).toBeUndefined()
+    const gone = await store.get(failed.id)
+    expect(gone?.state).toBe("failed")
+    expect(gone?.nudgeDelivery).toBeUndefined()
+    expect(gone?.nudgeDeliveryOwner).toBeUndefined()
+  })
+
+  test("an aborted startup nudge leaves a retryable state", async () => {
+    const harness = createHarness()
+    const store = new MissionStore(harness.ctx.storage as any)
+    const mission = await store.create({
+      mainSessionID: "ses_main",
+      coordinatorSessionID: "ses_aborted_nudge",
+      goal: "Abort mid-nudge",
+    })
+    harness.sessions.set("ses_aborted_nudge", {
+      id: "ses_aborted_nudge",
+      time: { idle: 100, busy: 1 },
+    })
+    harness.setPromptImpl(() => new Promise(() => {}))
+    const first = await setup(harness, store, { ledger: { list: async () => [] } })
+    await waitFor(
+      () => nudgePrompts(harness, "ses_aborted_nudge").length === 1,
+      "in-flight nudge",
+    )
+    await first.stop()
+    await disposeRegistrations(first.registrations)
+
+    const aborted = await store.get(mission.id)
+    expect(aborted?.nudgeDelivery).toBeUndefined()
+    expect(aborted?.nudgedAt).toBeUndefined()
+    expect(aborted?.state).toBe("running")
+
+    harness.setPromptImpl(async () => ({ id: "inbox" }))
+    restartProcess(harness)
+    const second = await setup(harness, undefined, { ledger: { list: async () => [] } })
+    try {
+      await waitFor(
+        () => nudgePrompts(harness, "ses_aborted_nudge").length === 2,
+        "retried nudge after abort",
+      )
+      const recovered = await second.missions.get(mission.id)
+      expect(recovered?.nudgedAt).toBeDefined()
+      expect(recovered?.nudgeDelivery).toBe("sent")
+    } finally {
+      second.stop()
+      await disposeRegistrations(second.registrations)
+    }
   })
 })

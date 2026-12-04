@@ -5,12 +5,15 @@ import { emitDiagnostic } from "../diagnostics.ts"
 import { runFinalStanding, reviewRunEvidence, writeOrders } from "../report-only.ts"
 import { pathMatchesScope } from "../scope.ts"
 import type { LedgerStore } from "../types.ts"
-import { deliver, sendAnswer, sendDecision, sendFinal, sendNotice, NUDGE_MESSAGE } from "./delivery.ts"
+import { deliver, sendAnswer, sendDecision, sendFinal, sendNotice } from "./delivery.ts"
 import {
   failMission,
   isForeignCoordinatorAgentNotFound,
+  nudgeCoordinator,
   reconcileMissions,
+  returnedOrdersFor,
 } from "./lifecycle.ts"
+import type { MissionLedger } from "./lifecycle.ts"
 import type { MissionStore } from "./store-mutations.ts"
 import type { MissionIsolation, MissionRecord, MissionWorktree } from "./types.ts"
 import {
@@ -161,7 +164,7 @@ const resumeOutput = {
 
 export interface MissionRuntimeOptions {
   /** Optional: verified finals need the run ledger as proof. */
-  ledger?: Pick<LedgerStore, "list">
+  ledger?: MissionLedger
   /** Experimental: create the coordinator as a native child of the main session. */
   coordinatorParent?: boolean
   /** Plugin default for `orca_delegate({ isolation })`; `shared` when unset. */
@@ -938,8 +941,24 @@ export async function registerMissions(
       if (!noted) return
       if (noted.action === "nudge") {
         try {
-          await deliver(ctx, missionRef.coordinatorSessionID, NUDGE_MESSAGE, controller.signal)
-          await store.markNudgeSent(missionRef.id)
+          // Name returned reports the coordinator has not verified, collected
+          // or already been told about, so a post-idle turn resumes from the
+          // ledger. A bounded, abortable read: a failed scan falls back to the
+          // generic text and never blocks the nudge. Announced fan-out reports
+          // are recorded only after the prompt resolves.
+          const returned = await returnedOrdersFor(
+            ledger,
+            missionRef.coordinatorSessionID,
+            controller.signal,
+          )
+          await nudgeCoordinator(
+            ctx,
+            store,
+            noted.mission,
+            returned ?? { orders: [], truncated: false },
+            ledger,
+            controller.signal,
+          )
         } catch (error) {
           // A failed or aborted nudge must not leave the mission one idle from
           // stalled; release the flag so a future idle can nudge again.
