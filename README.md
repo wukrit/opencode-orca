@@ -1,189 +1,455 @@
 # opencode-orca
 
-Three-layer orchestration for OpenCode: a human-facing main session, one hidden coordinator
-per mission, and native worker subagents.
+Three-layer orchestration for OpenCode: a human-facing main session, one hidden mission
+coordinator per mission, and native worker subagents.
 
-The main session is where you talk. It decides per request whether to answer, plan, do
-coherent work itself, or hand a mission to a coordinator. A mission coordinator plans and
-dispatches workers without ever talking to you. Workers report to the coordinator, not to
-the main chat, so their completions stay out of the human inbox. The main session is woken
-only by a human-only decision, a stalled or failed mission notice, or the mission's final
-report.
+Orca keeps worker noise out of the conversation you actually read. You talk to the main
+session; it answers, plans, does one coherent piece itself, or delegates a mission. A mission
+coordinator plans and dispatches workers and never talks to you. Workers report to the
+coordinator. The main session is woken only by a human-only decision, a stalled or failed
+notice, or the mission's final report.
 
-## Architecture
+## Contents
 
-- **Main session — agent `orca`.** Visible primary agent beside Build and Plan. It may read,
-  run shell checks, use the `orca` skill, ask a question, and make coherent edits itself. It
-  cannot launch subagents and cannot call `orca_dispatch`; it may call `orca_verify` only for
-  a legacy run rooted at its own session.
-  - do it yourself when the work is one coherent piece you can finish in this turn without
-    investigation; three files is only a size guard, not the criterion;
-  - otherwise delegate with `orca_delegate` when the work decomposes into independent,
-    checkable pieces, needs investigation, is long-running, or needs independent review;
-  - answer and plan-only requests stay in the main session.
+- [What Orca is](#what-orca-is)
+- [How the flow works](#how-the-flow-works)
+- [Install and update](#install-and-update)
+- [How to use it](#how-to-use-it)
+- [The tools](#the-tools)
+- [Verification rules](#verification-rules)
+- [Mission isolation](#mission-isolation)
+- [Usage and cost](#usage-and-cost)
+- [Diagnostics and doctor](#diagnostics-and-doctor)
+- [Host smokes](#host-smokes)
+- [Development](#development)
+- [References and rationale](#references-and-rationale)
+- [Known limitations and open issues](#known-limitations-and-open-issues)
+- [Acknowledgments](#acknowledgments)
+
+## What Orca is
+
+There are three layers:
+
+- **Main session — agent `orca`.** The visible primary agent you talk to. It answers and
+  plans from the conversation and its reads, does one coherent piece itself, or delegates a
+  mission. It cannot launch subagents or call `orca_dispatch`; it may call `orca_verify` only
+  for a legacy run rooted at its own session.
 - **Mission coordinator — hidden agent `orca-coordinator`.** Created by the plugin behind
   `orca_delegate`, one per mission. It has no human, no `question` tool, and no edit
-  permission. It plans, groups work by independence, and dispatches only pieces that share
-  no context and have disjoint write scopes; sequential or shared-context work stays with
-  one general worker. It resolves in-scope worker decisions, verifies every run, sends fixes
-  back, and escalates only genuinely human-owned questions. Decisions, stalled or failed
-  notices, and the final report are what reach the main session.
+  permission. It plans, splits work by independence, dispatches workers, verifies every run,
+  sends fixes back to the same child, and escalates only genuinely human-owned questions.
 - **Workers — `orca-builder`, `orca-general`, `orca-reviewer`, `orca-researcher`.** Native
-  subagent children of the coordinator. Their contract is unchanged; their parent is now
-  the coordinator. Reviewer and researcher stay read-only. A worker's only contact is its
-  parent.
-- **Inspection.** The desktop **Orca Run** panel shows one mission as a three-rail
-  timeline. `orca_status` gives a compact read of the missions and runs the current session
-  may see in Code Mode, and `orca_fanout` starts and collects read-only research/review
-  waves from a coordinator script. The `orca.state` RPC remains available for desktop
-  tooling.
+  subagent children of the coordinator. Their only contact is their parent. Reviewer and
+  researcher are read-only.
 
-There are eight Orca tools:
+## How the flow works
 
-- `orca_delegate` — main only; creates the coordinator session for one mission and returns
-  `{ missionID, coordinatorSessionID, isolation, worktree? }` immediately.
-  `isolation?: "shared" | "worktree"` selects where the mission runs; see
-  [Worktree isolation](#worktree-isolation).
-- `orca_resume` — main only; `orca_resume({ missionID, note })` prompts the coordinator and
-  revives a stalled mission.
-- `orca_dispatch` — coordinator only, bound to a live mission; each call spawns one parallel
-  wave and creates one run. A wave carries at most three to four write orders; a larger
-  independent set is split into further calls, and `maxOrders` is a hard cap that is never
-  raised or bypassed. `files` accepts exact paths, directory prefixes, and simple globs;
-  other patterns are rejected. See [Report-only orders and scope](#report-only-orders-and-scope).
-- `orca_verify` — coordinator only for mission runs, one run at a time with `runID`; the main
-  agent may use it only for a legacy run rooted at its own session. Run-scoped verification
-  against the baseline, with path attribution and acceptance checks, failing closed on
-  incomplete evidence. Report-only orders get the terminal outcome `reviewed` instead of
-  `verified`; see [Report-only orders and scope](#report-only-orders-and-scope).
-- `orca_escalate` — coordinator only; `kind: 'decision'` with at most five options, or
-  exactly one `kind: 'final'`, the tool route into the main session.
-- `orca_answer` — main only; resumes a waiting coordinator once with the human's answer.
-- `orca_status` — Code Mode read; discovered with `search('orca_status')`, then called as
-  `tools.orca.status({})` with no input. The main session sees its missions and legacy runs;
-  the coordinator sees its own runs. It never starts, resumes, or steers a worker.
-- `orca_fanout` — coordinator-only, read-only Code Mode; start a bounded researcher/reviewer
-  wave with `tools.orca.fanout({ orders })`, then read its reports with
-  `tools.orca.fanout({ collect: runID, waitMs? })`. It never accepts files, acceptance checks,
-  a model override or a writable agent. See [Fan-out](#fan-out).
+### Layers and boundaries
 
-## Fan-out
+```mermaid
+flowchart LR
+    Human["Human"]
+    Main["Main session (orca)"]
+    Coord["Mission coordinator (orca-coordinator)"]
+    Workers["Workers: builder, general, reviewer, researcher"]
+    Verify["orca_verify (coordinator's own loop)"]
 
-`orca_fanout` lets one coordinator Code Mode script start several read-only workers and
-collect their reports. It is the batched-read companion to `orca_dispatch`, not a
-replacement: anything that writes, declares files, runs acceptance checks or needs a model
-override stays on `orca_dispatch`.
+    Human <-->|"plain chat"| Main
+    Main -->|"orca_delegate, orca_answer, orca_resume"| Coord
+    Coord -->|"orca_escalate: decision or final; plugin-sent stalled/failed notice"| Main
+    Coord -->|"orca_dispatch, orca_fanout, resume the same child"| Workers
+    Workers -->|"report (footer); stops here"| Coord
+    Coord -->|"verify every run"| Verify
+    Verify -->|"verdict"| Coord
+```
+
+The human talks only to the main session. The main session reaches the coordinator through
+`orca_delegate`, `orca_answer`, and `orca_resume`. A worker report stops at the coordinator;
+only a decision, a stalled or failed notice, or the final crosses into the human's chat. The
+coordinator verifies its own runs in a loop through `orca_verify`.
+
+### One mission
+
+```mermaid
+sequenceDiagram
+    actor Human
+    participant Main as Main session (orca)
+    participant Coord as Mission coordinator
+    participant Workers as Workers
+    participant Review as Reviewer
+
+    Human->>Main: Ask for work
+    Main->>Coord: orca_delegate {goal, brief, acceptance?}
+    Coord->>Coord: Plan, then split by independence
+    Coord->>Workers: orca_dispatch wave
+    Workers-->>Coord: report (footer) — stops here
+    Coord->>Coord: orca_verify every run
+
+    opt Fix needed
+        Coord->>Workers: resume the SAME child with the fix
+    end
+
+    opt Independent review
+        Coord->>Review: report-only order or orca_fanout
+        Review-->>Coord: finding
+    end
+
+    alt Human-owned question
+        Coord->>Main: orca_escalate {kind: decision}
+        Main->>Human: restated question and numbered options
+        Human->>Main: answer
+        Main->>Coord: orca_answer {missionID, decisionID, answer}
+        Coord->>Workers: resume the SAME child session
+    end
+
+    opt Stalled or failed while running
+        Coord-->>Main: plugin-sent stalled or failed notice
+        Note over Main,Human: this notice reaches the human's chat
+    end
+
+    Coord->>Coord: orca_verify again after the last change
+    Coord->>Main: exactly one orca_escalate {kind: final}
+    Main->>Human: outcome, summary, evidence
+    Note over Main,Human: Only the decision, the stalled/failed notice, and the final reach the human's chat.
+```
+
+A mission starts with `orca_delegate` and one dispatch wave. Worker reports stop at the
+coordinator. A decision travels out once and the answer resumes the same child; a stalled or
+failed notice is a separate wake-up. The mission ends with exactly one final, which the main
+session reports to the human.
+
+### Routing in the main session
+
+```mermaid
+flowchart TD
+    Ask["Request"] --> Answer{"Answer from conversation and reads?"}
+    Answer -->|"yes"| A["Answer yourself"]
+    Answer -->|"no"| Plan{"Plan only?"}
+    Plan -->|"yes"| P["Plan yourself; do not delegate"]
+    Plan -->|"no"| Clarity{"Ask unclear?"}
+    Clarity -->|"yes"| Scope["Agree the scope once"]
+    Scope --> Answer
+    Clarity -->|"no"| Small{"One coherent piece finishable this turn without investigation? (concrete one-read test)"}
+    Small -->|"yes"| Do["Do it yourself; run the check and report (not verified)"]
+    Do -->|"grows"| Delegate["orca_delegate with a self-contained brief"]
+    Small -->|"no"| Split{"Decomposes into independent checkable pieces, needs investigation, is long-running, needs independent review or verification, or would bury the chat in tool noise?"}
+    Split -->|"yes"| Delegate
+    Split -->|"no"| A
+    FileCount["File count is not the criterion"] -.-> Small
+```
+
+Answer and plan-only work stay in the main session. One coherent piece that passes the
+concrete one-read test is direct work; running its check and reporting it is not a
+`verified` mission. Decomposable, investigative, long-running, or review-worthy work is a
+mission. If the ask is unclear, agree the scope once. File count is not the criterion.
+
+## Install and update
+
+### From a checkout
+
+Orca is installed from a local checkout, not from a registry version. Clone it and install
+dependencies:
+
+```bash
+git clone https://github.com/wukrit/opencode-orca.git
+cd opencode-orca
+bun install
+bun run build:gui
+```
+
+`dist/` is git-ignored. `bun run build:gui` produces `dist/gui-experimental.cjs`, which the
+package exports as `./gui-experimental` for the desktop **Orca Run** panel.
+
+### Configure
+
+Point the OpenCode config's `plugins` entry at the checkout's absolute path. A local path
+plugin has no registry version to pin:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-orca",
+      "options": {
+        "diagnostics": { "enabled": false }
+      }
+    }
+  ]
+}
+```
+
+A bare `"plugins": ["/absolute/path/to/opencode-orca"]` entry works when you need no options.
+Then select agent `orca` in the picker, or set `default_agent: "orca"`.
+
+Worker and coordinator models are currently set by the user under `agents.orca-*` in their
+own OpenCode config. Plugin-level model options are tracked in
+[issue #8](https://github.com/wukrit/opencode-orca/issues/8).
+
+### Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `maxOrders` | `8` | Hard cap on orders per dispatch. A fan-out wave uses `min(16, maxOrders)`. |
+| `defaultChecks` | none | Commands used when a write order declares no acceptance checks. |
+| `defaultAgent` | `orca-general` | Agent used only when an order omits `agent`. |
+| `reviewerAgent` | `orca-reviewer` | A custom id registers a read-only alias when new; it does not route reviews. |
+| `fanoutWaitMs` | `0` | Default `orca_fanout` collect wait; clamped to `120000`. |
+| `missionIsolation` | `shared` | Default isolation for `orca_delegate`; set `worktree` to change it. |
+| `coordinatorParent` | `false` | Experimental: coordinator as a native child of main. Incompatible with worktree isolation. |
+| `diagnostics.enabled` | `false` | Diagnostics are off unless this is exactly `true`. |
+| `diagnostics.level` | `info` | Minimum retained level: `debug`, `info`, `warn`, or `error`. |
+| `diagnostics.console` | `false` | Mirror each accepted event as one `[orca-diag]` JSON line. |
+| `diagnostics.maxEvents` | `1000` | Ring size; values above the hard cap of `5000` clamp. |
+
+See [Known limitations](#known-limitations-and-open-issues) for the declared-but-unimplemented
+`mobilePrefixEntry` and `command` options.
+
+### Update
+
+```bash
+git -C /absolute/path/to/opencode-orca pull --ff-only
+(cd /absolute/path/to/opencode-orca && bun install)
+(cd /absolute/path/to/opencode-orca && bun run build:gui)
+```
+
+Restart the OpenCode server or desktop that loaded the plugin. The `package` value is a
+filesystem path, not a git ref, so each computer needs its own checkout at the path you name.
+Do not point `package` at a git URL or a version number.
+
+## How to use it
+
+### Route each request
+
+Decide by decomposability and the need for independent review, not by file count:
+
+- **Answer** from the conversation and reads, or **plan only** yourself. Neither delegates.
+- **Do it yourself** for one coherent piece finishable this turn without investigation: a
+  concrete one-read test. "At most three files" is only a size guard, not the criterion. Run
+  the check and report what ran; it is not `verified` in the `orca_verify` sense.
+- **Delegate** when the work decomposes into independent, checkable pieces, needs
+  investigation, is long-running, needs independent review or verification, or would bury
+  the chat in tool noise.
+- If the ask is unclear, agree the scope once. If direct work grows, stop and delegate the
+  remainder with what you learned.
+
+### Delegating
+
+Call `orca_delegate({ goal, brief, acceptance?, isolation? })`. One mission per independent
+objective; several missions may run in parallel. The brief is self-contained:
+
+- objective and user-visible outcome;
+- constraints and decisions already made;
+- interfaces, files, or facts the workers cannot discover cheaply;
+- acceptance: what proves the work;
+- the authority actually granted: commit, push, delete, install, or external send. If none
+  was granted, say so and do not infer it.
+
+Orca composes `goal`, `files`, and `acceptance` into a dispatched child's prompt, and
+`goal`, `brief`, and `acceptance` into the coordinator's first prompt; do not repeat those
+fields in `prompt` or `brief`.
+
+### Decisions and finals
+
+A worker returns `needs-decision` for a material scope, acceptance, behavior, data, or
+authority question. The coordinator decides in-scope questions itself and resumes the same
+child with `subagent({ agent, description, prompt, sessionID: childSessionID })`, using the
+`agent` and `childSessionID` from the dispatch output, so no duplicate is spawned. Only a
+preference, scope or priority tradeoff, credential, budget, or authorization question is
+escalated, with at most five options.
+
+The main session restates an escalation in plain chat as a numbered question with a
+recommendation, without the `[orca]` envelope or ids. When the human answers, it passes that
+chosen option's full text to `orca_answer` once. Delivery is at-least-once, so a crash may
+repeat a message; the coordinator still sends its final only once. The mission ends with one
+`orca_escalate({ kind: "final", outcome, summary, evidence? })`; the main session reports the
+outcome and summary without ids.
+
+### Stalled and failed missions
+
+If the coordinator goes idle with no own background work, no open decision, and no final,
+the plugin nudges it once. A second quiet idle marks the mission stalled and sends one
+notice. A failed coordinator execution sends a failed notice instead. On either notice the
+main session tells the human; `orca_resume({ missionID, note })` works on a stalled **or**
+running mission, but a done or failed mission cannot be resumed.
+
+### Status
+
+Only when the human asks, the main session reads Code Mode:
 
 ```js
-const wave = await tools.orca.fanout({
-  orders: [
-    { goal: "Review the auth diff", agent: "orca-reviewer", prompt: "..." },
-    { goal: "Research the SDK wait API", agent: "orca-researcher", prompt: "..." },
-  ],
-})
-const reports = await tools.orca.fanout({ collect: wave.runID, waitMs: 30000 })
+const status = await tools.orca.status({})
 ```
 
-- **Authority.** Only a coordinator bound to a live (non-terminal) mission may call it. The
-  main session, workers, unbound coordinators and coordinators of finished missions are
-  rejected; lookup failures fail closed. The run root is always the calling coordinator.
-  `collect` re-resolves the caller after any wait and re-checks the live binding, run
-  ownership and the fan-out marker before returning reports. Read-only trust is re-read
-  immediately before each spawn.
-- **Input.** 1 to `min(maxOrders, 16)` orders of `{ goal, agent, prompt, id? }`. `agent`
-  must be in the plugin-trusted read-only set (`orca-reviewer`, `orca-researcher` by
-  default). `files`, `acceptance`, `model` and any other extra field are rejected, not
-  ignored; so are top-level `agent`/`sessionID` identity fields. An empty trust set rejects
-  every order. `collect` accepts only a safe ledger run id of the form `run_<token>`.
-- **Reports.** The start call returns the run id and per-order child ids immediately: a
-  native subagent is background work, so the call does not wait for completion. `collect`
-  reads the tracked orders and optionally waits up to `waitMs` (default 0, hard maximum
-  120 s; `fanoutWaitMs` sets the default). Every report carries `{ id, agent,
-  childSessionID, status, summary, timedOut }`. The summary comes from the durable tracked
-  report note, and the status prefers the child's reported footer token
-  (`done`/`blocked`/`needs-decision`/…) over its stage. Summaries are capped at 1200
-  characters, statuses and child session ids are clipped, and the whole result is capped at
-  30,000 JSON characters; `truncated` marks a partial view. `waitMs` bounds only the polling
-  wait for unfinished children: the initial and post-wait ledger reads each get their own
-  fixed 1 s budget, and every read is also raced against the abort signal. Total collect time
-  is therefore at most `waitMs` plus two read budgets (about 2 s), so a tiny `waitMs` cannot
-  turn a healthy store into a read timeout, and a hung store cannot hold the call open.
-  Children that miss the deadline stay normally tracked and report through the usual channel.
-- **Not verification evidence.** A fan-out run has no declared files or acceptance checks,
-  so it is never proof for a mission's `verified` final and never blocks one. A verified
-  final still needs at least one verified write run rooted at the coordinator and no blocking
-  run. `orca_verify` always reports a fan-out run as unverified and never runs checks for it.
-  Report-only `orca_dispatch` orders are different: they are `reviewed` once their report is
-  well formed, and their run is `reviewed` when it contains only such orders.
+No input, no invented namespace or filter. The read is bounded and strictly read-only; it
+never starts, resumes, or steers a worker. See [Usage and cost](#usage-and-cost) for its
+bounds and cost labels.
 
-## Report-only orders and scope
+### The Orca Run panel
 
-An `orca_dispatch` order sent to a plugin-trusted read-only agent (`orca-reviewer`,
-`orca-researcher`, or an Orca-registered reviewer alias) with no `files` is **report-only**.
-Once it returns a well-formed `done` report, `orca_verify` records the terminal outcome
-`reviewed` with no acceptance checks. A run with at least one write order is `verified` when
-it has a verified order that declares files, every write order verifies, and every
-report-only order is reviewed. A run made only of such reviewed orders is `reviewed`, never
-`verified`. It is neither proof nor a failure: `runFinalStanding` treats it as neutral, so
-it neither counts toward nor blocks a `verified` final, just like a fan-out run.
-A report-only order that failed, needs input, is still running, or returned a malformed
-report still blocks. Everything else stays fail-closed: an order with no files on an agent
-that is not trusted read-only never verifies, a write order without checks is still
-unverified, and a verified final needs at least one verified write run and no blocking run.
+The desktop **Orca Run** panel opens from the session panel's **+** menu. It shows one
+mission as a vertical timeline across three rails: main, coordinator, and workers. Lane
+headers name each role and its stored model; the worker lane reads `mixed` or
+`<model>, some unknown` when orders disagree or lack a model, and `unknown` when nothing was
+reported. Worker bars run from dispatch to return, sit side by side in up to three columns,
+and collapse further concurrent workers into one `+N` column. The event list marks the rows
+that wake the main session: a decision, a stalled or failed notice, or the final. Waits read
+`waiting` or `waiting on workers` with their duration.
 
-A verified final also requires every non-fan-out review-only run to describe the present
-tree: its stored fingerprint must match the current tree, and any unattributed path it
-recorded must lie inside a proof run's write scope. Practical rule for coordinators: re-run
-`orca_verify` on every run, including review-only runs, after the last change before a
-verified final. Fan-out runs remain neutral.
+Reviewed runs and reviewed report-only orders show `Reviewed`; a returned report not yet
+reviewed shows `Report`; an unverified review shows `Unverified`. Fan-out runs are labelled
+read-only. A worktree mission shows its branch and a truncated path, plus, while the mission
+is unfinished, commits ahead and an uncommitted marker when a bounded git read succeeds. The
+coordinator's cost appears with its label, and the total says whether it includes the
+coordinator.
 
-Each `files` entry is an exact file (`src/a.ts`), a directory prefix (`src` or `src/`), or a
-simple glob (`src/**`, `src/*.ts`, `src/**/*.ts`, `*.ts`). `*` matches within one path
-segment; `**` is only a whole segment. A scope must start with a literal segment, so bare
-`*`, bare `**`, and a leading `**/` are rejected. Braces, `?`, `[]`, `!`, absolute paths,
-and `..` are rejected at dispatch. Dispatch overlap validation and verification attribution
-share the matcher; overlap is conservative for globs and treats names that differ only by
-case or Unicode normalization as possibly the same file, while attribution itself stays
-exact. Two literal scopes overlap when they are equal or one is a parent (`src` and
-`src/a.ts`), and two globs overlap unless their literal prefixes already diverge (`src/*.ts`
-and `tests/*.ts` are disjoint). Unsupported patterns are rejected at dispatch with a clear
-error, and an unsupported stored scope makes verification fail closed.
+Worker bars and the collapsible worker details rows open that order's child session when one
+exists; the coordinator header and rail open the coordinator session. A mission list above
+the timeline is pinned once shown, switching sessions clears it, and a live `now` marker
+follows a running mission. Cached reads stay separate from fresh input, cost is marked
+`estimated` or `unknown`, and a hint line reports hidden older data.
 
-## Worktree isolation
+Recorded by hand: the panel was exercised once in a local headless harness with stubbed host
+UI; no harness or result artifact is checked in. The checked-in GUI tests cover formatting,
+the timeline model, the controller and the contract, not rendering. Real desktop and mobile
+sign-off is not recorded. Runs rooted at the main session (including pre-coordinator runs)
+are not shown.
 
-`orca_delegate({ goal, brief, acceptance?, isolation?: "shared" | "worktree" })` runs a
-mission in the base checkout by default (`shared`); the `missionIsolation` plugin option can
-change that default. With `worktree`, the plugin creates a linked git worktree on a new
-branch `orca/<short mission id>` from the main session's current `HEAD`, then locates the
-coordinator — and so its workers, baselines, and verification — there. The host-returned
-checkout is validated first: it must be a separate linked worktree of the same repository,
-not the base checkout, and not nested inside or around it; only then is the branch created
-inside it, and the plugin checks that the coordinator session actually opened there. Git runs
-with repository-locating `GIT_*` variables removed. A branch-name collision fails before
-creation, and `coordinatorParent` cannot be combined with worktree isolation. The mission
-records `worktree: { directory, branch, baseDirectory, baseBranch?, baseHead }`.
+## The tools
 
-The base checkout is never modified and uncommitted base changes are **not** included. The
-worktree path and branch appear in the coordinator's first prompt and in every final,
-stalled, or failed message. It fails closed, with no fallback to `shared`, when the project
-is not a git repo or the worktree cannot be created.
+Eight tools, split by authority:
 
-Landing is never done by the plugin. If the brief grants commit, the coordinator's protocol
-is verify → commit → `orca_verify` again → final; a commit after verify invalidates that
-verdict. A verified final in a worktree mission additionally requires the worktree to be on
-the recorded branch, the recorded `baseHead` to be an ancestor of HEAD, and every committed
-path from `baseHead..HEAD` to lie inside a verified write order's scope. The final then
-states:
+| Tool | Authority | Input |
+| --- | --- | --- |
+| `orca_delegate` | main only | `{ goal, brief, acceptance?, isolation? }` |
+| `orca_answer` | main only | `{ missionID, decisionID, answer }` |
+| `orca_resume` | main only | `{ missionID, note }` |
+| `orca_dispatch` | coordinator | `{ orders: [{ id?, goal, prompt, files?, acceptance?, agent?, model? }] }` |
+| `orca_verify` | coordinator; main only for a legacy run rooted at its own session | `{ runID? }` |
+| `orca_escalate` | coordinator | decision: `{ kind: "decision", question, options, recommendation? }`; final: `{ kind: "final", outcome, summary, evidence? }` |
+| `orca_status` | main or bound coordinator, Code Mode | `tools.orca.status({})`, no input |
+| `orca_fanout` | coordinator only, Code Mode | `{ orders: [{ id?, goal, agent, prompt }] }` or `{ collect: runID, waitMs? }` |
 
-```
-Worktree: '<directory>' (branch '<branch>').
-Commits ahead of base: <n|unknown>
-Uncommitted work: ...
+`orca_delegate` returns immediately with `{ missionID, coordinatorSessionID, isolation,
+worktree? }`. An omitted `runID` resolves to the session's active (most recently created)
+run; pass the run id from `orca_dispatch` whenever more than one run exists. A report-only
+`orca_dispatch` order has no `files` and uses a plugin-trusted read-only agent; it is
+`reviewed`, never `verified`. `orca_fanout` starts a bounded read-only wave and returns
+child ids immediately;
+`collect` reads the tracked reports, optionally waiting up to 120 s (default 0). It accepts
+only `id`, `goal`, `agent`, and `prompt`, uses a plugin-trusted read-only agent, and has no
+`files`, `acceptance`, or `model` override. Fan-out runs are neutral for a final.
+
+### Agent roster
+
+| Agent | Role | Contract |
+| --- | --- | --- |
+| `orca` | main session | May read, shell, ask the human, load the skill, and edit work files; cannot spawn subagents or dispatch. |
+| `orca-coordinator` | one mission | Plans, dispatches, verifies, resumes children; no work-file edits, no human question, no non-roster agent except configured custom grants. Shell is allowed by permission for read-only checks. |
+| `orca-builder` | worker | One or two files and their checks. |
+| `orca-general` | worker | Multi-step work across three or more files; commits only when authorized. |
+| `orca-reviewer` | read-only worker | Read, search, and fetch only; reports needed changes. |
+| `orca-researcher` | read-only worker | Read, search, and fetch only; reports findings. |
+
+A custom `defaultAgent` or `reviewerAgent` id is registered only when that id does not
+already exist. A writable `defaultAgent` claim wins over a `reviewerAgent` claim for the same
+id, so an empty-file order on a pre-existing writable agent fails closed. Read-only workers
+have no shell, write, edit, execute, or subagent capability.
+
+## Verification rules
+
+`orca_verify` checks a run against its baseline, attribution, and acceptance checks. Every
+order and the run as a whole get one of four outcomes:
+
+- **`verified`** — a write order with files, every write order's changed paths inside its
+  declared files, all its acceptance checks passing, nothing unattributed, and every
+  report-only order reviewed. A run also needs at least one file-scoped verified order.
+- **`reviewed`** — a report-only order returned a well-formed `done` report. It runs no
+  acceptance checks and is never proof. A run made only of reviewed report-only orders is
+  `reviewed`, never `verified`, and is neutral for a final.
+- **`unverified`** — missing evidence: a write order with no acceptance checks (and no
+  `defaultChecks`), ambiguous attribution, a running or queued order, a change outside every
+  scope, or a malformed report-only report.
+- **`failed`** — a check failed or a child failed. A failed order, including a report-only
+  order, makes the run `failed`.
+
+Checks run serially, each with a 120 s timeout. An incomplete check is missing evidence, not
+a failure. Report-only dispatch orders skip acceptance checks; fan-out runs are reported
+unverified and run none.
+
+### Scope patterns
+
+A `files` entry is project-relative with forward slashes:
+
+- exact file: `src/a.ts`;
+- directory prefix: `src` or `src/`;
+- simple glob: `src/**`, `src/*.ts`, `src/**/*.ts`, `*.ts`.
+
+`*` stays inside one path segment; `**` is a whole segment and matches zero or more
+segments. A supported scope may begin with a literal segment or a simple glob such as `*.ts`,
+but bare `*`, bare `**`, and a leading `**/` are rejected, along with braces, `?`, `[]`, `!`,
+absolute paths, drive-letter paths, home-relative `~` paths, and `..`. Dispatch overlap
+validation and verify attribution share the matcher in `src/orca/scope.ts`. Overlap is
+conservative for globs and folds ASCII case and Unicode normalization; attribution stays
+exact. Unsupported stored scopes make verification fail closed.
+
+### The final gate
+
+A `verified` final is proof, not a claim. Before it is delivered, the plugin requires:
+
+- at least one and at most 20 proof runs;
+- no blocking run;
+- at least one write order, every proof write order `verified`, and every report-only order
+  reviewed;
+- every proof run's write order fingerprint equal to the current mission tree;
+- for a worktree mission, the recorded branch, `baseHead` as an ancestor of HEAD, and every
+  committed path inside a verified write order's scope;
+- every non-fan-out review-only run current: its fingerprint matches the present tree, and
+  any unattributed path it recorded lies inside a proof run's write scope.
+
+Fan-out runs are neutral: they neither count toward nor block a final. A commit after
+verification changes the tree and invalidates the old fingerprints. The coordinator protocol
+is therefore verify → commit → `orca_verify` again → final, and it re-runs `orca_verify` on
+every run, including review-only runs, after the last change. The final gate compares stored
+fingerprints; it does not run the checks itself.
+
+### Durable acceptance checks
+
+Acceptance checks must stay true after later steps. Do not write point-in-time conditions
+such as `HEAD~1 is X` or "the config still points at the old path": the pre-final
+`orca_verify` pass re-runs every run's checks. Prefer checks that describe the finished
+state.
+
+### Write waves and fan-out
+
+A dispatch call creates one run and one parallel wave. Sequential or shared-context work
+goes to one `orca-general` worker, even when it covers several files. Split only pieces
+that share no context and have disjoint write scopes. The doctrine asks for at most four
+write orders per wave; `maxOrders` is the enforced cap and is never raised or bypassed.
+Independent read-only research or review may fan out wider, up to `min(16, maxOrders)`.
+
+## Mission isolation
+
+`shared` is the default: the mission runs in the checkout that called `orca_delegate`. The
+`missionIsolation` option can make `worktree` the default. With `worktree`, the plugin asks
+the host for a linked worktree, validates that it is a separate linked checkout of the same
+repository (not the base, not nested with it, not a repository root), then creates branch
+`orca/<short mission id>` from the main session's current `HEAD` there. Git runs with
+repository-locating `GIT_*` variables removed. A branch collision or a failed validation
+fails closed; there is no fallback to `shared`. The base checkout is never modified, and
+uncommitted base changes are not included. The mission records `{ directory, branch,
+baseDirectory, baseBranch?, baseHead }`.
+
+The final message carries `Worktree: '<directory>' (branch '<branch>').`, commits ahead of
+base, uncommitted work, and, when a base directory was recorded, a `Landing (not done by
+Orca):` line with:
+
+```bash
 git -C '<baseDirectory>' merge --ff-only '<branch>'
 ```
 
-Main or the human runs that land command from the base checkout. The merge line is exactly
-what `worktreeFinalLines` prints; a full landing, after reviewing the branch, is:
+To land and clean up, review the branch from the base checkout, fast-forward, remove the
+worktree, and delete the branch:
 
 ```bash
 git -C <baseDirectory> log --oneline <baseHead>..orca/<short id>
@@ -192,462 +458,137 @@ git -C <baseDirectory> worktree remove <worktreeDirectory>
 git -C <baseDirectory> branch -d orca/<short id>
 ```
 
-Orca never runs the merge and never removes the worktree or deletes the branch itself. A
-non-fast-forward merge is refused and left for you to resolve. Worktrees and branches are
-never auto-deleted. Worktree isolation is covered by unit tests, and the `worktree-mission`
-host-smoke scenario is built but has not yet been run on a real host. Use worktree isolation
-when another mission is active in the same project or the tree is dirty.
+Orca never merges, lands, removes the worktree, or deletes the branch. A non-fast-forward
+merge is refused and left for the human to resolve. Worktree isolation is unit-tested; the
+`worktree-mission` host-smoke scenario is built but has not been run on a real host. Making
+worktree isolation the default is [issue #10](https://github.com/wukrit/opencode-orca/issues/10).
 
-## Status
+## Usage and cost
 
-The current release candidate has the three-layer mission flow implemented and unit-tested:
-the eight tools above, the hidden coordinator agent, coordinator-bound dispatch and verify,
-escalation, resume and answer, stall nudging, and mission-aware status. The existing ledger,
-diagnostics, doctor, and read-only trust machinery are retained.
-
-What has and has not been run:
-
-- Provider-backed **end-to-end validation of the mission flow has not been run yet**. The
-  unit suite exercises the pieces; nothing here has yet watched a real model turn delegate,
-  dispatch, escalate, answer, and finish across the provider boundary.
-- The local `v0.1.0` tag marks the Foreman release after the Kimi K3.1 Pro gate at
-  `1c9ee8d`, and the local `v0.2.0` tag marks the Foreman→Orca rename. Neither tag is on
-  `origin` (it currently has no tags), and `package.json` is still `0.1.0`.
-- `bun run check` is typecheck, the full test suite, the GUI bundle build, and a bundle
-  assertion: one non-empty CommonJS file, panel CSS inlined, and no server modules.
-- The desktop GUI is built to `dist/gui-experimental.cjs` and exported as
-  `./gui-experimental`; `dist` ships in `files`. `bun run build:gui` builds the same bundle
-  directly.
-
-Other implemented pieces:
-
-- Report-only orders verify with the terminal `reviewed` outcome, `files` scopes use one
-  exact/prefix/glob matcher shared by dispatch and verification, and `orca_delegate` supports
-  an isolated linked worktree per mission.
-- Durable ledger (`ctx.storage`) with stages, child index, root-scoped queues, startup
-  reconciliation, and stale-verdict handling.
-- Session tracker for subagent reports, execution resume/failure, and pre-bind buffering.
-- `orca.state` and read-only `missions` RPCs, plus `changed` and `missionChanged` events.
-- Opt-in diagnostics with bounded in-memory retention, a closed event/data allowlist, hashed
-  session IDs, and a filtered `diagnosticsExport` RPC. Off unless `diagnostics.enabled` is
-  exactly `true`.
-- `doctor` RPC: bounded, no-model health checks for storage, agents, tools, skill, VCS, and
-  linked worktrees.
-- Bounded per-root run context in `instructions.entry`: one entry per root, capped at 8 runs
-  and 1800 characters, actionable runs first, with an honest overflow pointer. Old
-  `orca.run.*` entries are migrated on the first change or state access and removed in full.
-
-Known limitations:
-
-- Provider-backed mission end-to-end validation is still outstanding, as above.
-- The Orca Run panel has been checked in a headless harness with stubbed host `ctx.ui`
-  chrome, not inside the real desktop host. Its timeline also omits runs rooted at the main
-  session; see [Inspection and the Orca Run panel](#inspection-and-the-orca-run-panel).
-- Ignored-file mutations are outside VCS fingerprint coverage.
-- The `prune`/update race is dormant because `prune` has no production caller; fix it
-  before enabling prune.
-- A run's model-visible context is a bounded digest, not the full ledger: settled runs
-  beyond the run/character cap are omitted from `instructions.entry` and remain available
-  through `orca.state`. The digest says more runs exist rather than printing a unique total
-  it cannot know without unbounded id tracking.
-- Diagnostics are intentionally in-memory only per plugin context; export before a server
-  restart if you need to keep the events.
-- Final chat reports are point-in-time snapshots; the RPC shows when a verdict has gone
-  stale.
-
-### Status read bounds and omission
-
-From the main session, `orca_status` reads owned active missions first, each offered the
-full per-active-mission run cap rather than a fair share until the total budget runs out.
-It then reads finished missions newest first from whatever remains of one total run-body
-budget, giving each at least one body while budget lasts, and finally reads legacy
-main-rooted runs. One active mission may return up to `STATUS_ACTIVE_MISSION_RUN_CAP` = 60
-run bodies, the `STATUS_RUN_HARD_CAP` ceiling. Ordinary roots are still read at most
-`STATUS_RUN_LIMIT` = 20 bodies each, and the Orca Run panel timeline uses that same
-`STATUS_RUN_LIMIT` with no opt-in raise. The whole read shares
-`STATUS_TOTAL_RUN_BUDGET` = 60, `STATUS_MISSION_LIMIT` = 20 missions, and
-`STATUS_READ_DEADLINE_MS` = 2,500. The raise comes only from the ledger's opt-in
-`StatusReadPageOptions`: `maxLimit` up to `STATUS_RUN_HARD_CAP`, plus `offset` for a later
-page; the default clamp stays at `STATUS_RUN_LIMIT`.
-
-A mission whose own indexed runs exceed the per-mission cap is listed in
-`omitted.activeCapHit`. Its view also carries the exact `runsIndexed`, `runsOmitted` for
-the bodies not returned and `runsTruncated: true`, and `omitted.activeIncomplete` is true;
-`reason` is `cap` unless the deadline or total budget already explains the shortfall.
-
-The `omitted` block accounts for exactly what was not read: unread `missions` and
-`activeMissions`, known-but-omitted `runs`, `runsUnknownRoots`, `legacyRuns` (`null` when
-never read), `activeCapHit`, `activeIncomplete`, and one `reason` (`deadline`, `budget`,
-`cap`, `unreadable`, `missions`, or `none`). A root that was never read reports `null`
-counts, never a fabricated zero, and `summary.partial` is true whenever anything was
-omitted. Coordinator usage is read separately for rendered missions, one second per read,
-four at a time, inside the same deadline.
-
-### Usage and cost
-
-Orca records usage and cost per order, not just per mission. An order stores the host's
-five-part breakdown — `input` (excluding cached input), `output`, `reasoning`, `cacheRead`,
-and `cacheWrite` — plus the host-reported USD `cost`, while the `tokens` total is kept. A
-legacy total-only record has no breakdown, so `usage` is unknown; unknown is never shown as
-`0`, and stored values never regress when a later report is lower.
-
-`orca_status` exposes this on every order as `usage`, `cost`, `costSource` (`"host"` or
-`"estimated"`, or `null` with `costReason`), and `costBasis` (`"list-price"` when the
-estimate borrowed another provider's catalog price). Runs, missions, and the summary
-aggregate `usage` and `cost` with `known` and `unknown` counts (`cost` also counts
-`estimated`), so a partial total is marked rather than passed off as complete. The summary
-also keeps `tokens` with its own known/unknown counts.
+Orca records usage per order as the host's five-part breakdown: `input` (excluding cached
+input), `output`, `reasoning`, `cacheRead`, and `cacheWrite`, plus the host-reported USD
+`cost`. A legacy total-only record has no breakdown, so its usage is unknown; unknown is
+never shown as `0`, and stored values never regress when a later report is lower.
 
 Cost follows the host where it can. A non-zero host cost wins; an all-zero breakdown with a
-host `0` is a real zero. When the host reports `0` (or nothing) for spent tokens — observed
-for the `opencode-go` subscription provider — Orca estimates from the rates the host already
-exposes through its own model catalog (`model.list`; no network fetch by the plugin), labels
-the result `estimated`, and leaves cost unknown when a needed rate is missing. Reasoning
-tokens use the output rate, and context tiers use the model's base rate.
+host `0` is a real zero. When the host reports `0` or nothing for spent tokens and a complete
+five-part breakdown exists, Orca estimates from the rates the host already exposes through
+`model.list` and labels the result `estimated`. A total-only record has no breakdown to
+price, so cost stays unknown with a reason. A label of `estimated (list price)` means the
+model had no price under its own
+provider and Orca borrowed the catalog list price for the same model under another provider;
+that is a list price, not what a subscription user actually pays. If a needed rate is
+missing, cost stays unknown with a reason. Reasoning tokens use the output rate, and context
+tiers use the model's base rate.
 
-An estimate labelled `estimated (list price)` means the model has no price under its own
-provider in the host catalog, so Orca borrowed the catalog list price for the same model
-under another provider. That is a list price, not what a subscription user actually pays.
-When no needed rate exists, cost stays unknown with a short reason instead of becoming zero.
+`orca_status` exposes `usage`, `cost`, `costSource` (`host`, `estimated`, or `null`), and
+`costBasis` (`list-price` when borrowed). Runs, missions, and the summary keep known and
+unknown counts, so a partial total is marked. A mission's `cost` is workers only;
+`totalCost.includesCoordinator` says whether the coordinator is in the total. The final line
+prints the same labels, and an unreadable coordinator session may print just
+`Coordinator: unknown`.
 
-On a main-session status read, the coordinator's own session is resolved the same way and
-kept separate: each mission carries a `coordinator` view (`usage`, `cost`, `costSource`,
-`costBasis`, `costReason`), the summary carries `coordinatorCost`, and the final line prints
-the same `estimated`, `estimated (list price)`, or `cost unknown (<reason>)` label. A
-mission's `totalCost` and the summary `totalCost` carry `includesCoordinator` and `partial`,
-so a total never silently presents a workers-only figure as complete; the per-mission `cost`
-and `summary.cost` are workers only (`costIncludesCoordinator: false`).
+Status reads are bounded. One active mission may return up to 60 run bodies; ordinary roots
+get at most 20; the whole read shares a budget of 60 run bodies, 20 missions, and 2,500 ms.
+Coordinator usage is read separately, one second per read, four at a time, inside the same
+deadline. The `omitted` block names unread missions, runs, legacy runs, cap hits, and a
+reason (`deadline`, `budget`, `cap`, `unreadable`, `missions`, or `none`). A root that was
+never read reports `null` counts, never a fabricated zero, and `summary.partial` is true
+whenever anything was omitted. Constants live in `src/orca/status.ts` and
+`src/orca/ledger.ts`; pricing is in `src/orca/pricing.ts`, and the final line in
+`src/orca/final-usage.ts`.
 
-The mission final delivered to the main session carries a plugin-computed worker usage line
-and a labelled coordinator line from one bounded session read. Unknowns are explicit:
+## Diagnostics and doctor
 
-```
-Usage (2 workers, 1 unknown, partial): input 1k · output 0 · cost $0.05 partial
-Coordinator: input 2k · output 1k · cache read 4k · cost $0.25
-```
+### Diagnostics
 
-Reasoning is folded into the line's `output` figure; `cache read` and `cache write` appear
-only when non-zero.
+Diagnostics are opt-in and in memory. Unless `diagnostics.enabled` is exactly `true`, every
+call is a no-op. Retention is a ring of 1000 events by default (`maxEvents`, hard cap 5000);
+the oldest is evicted and counted in `dropped`. Nothing is persisted or uploaded. The event
+envelope is closed and versioned (`v: 1`), accepts only a small allowlist of counts, enums,
+and booleans, and has no field for prompts, messages, code, command output, file contents,
+paths, URLs, environment values, or raw errors. Session ids are replaced with the first 12
+hex characters of their SHA-256 hash. The `orca` RPC exposes `diagnosticsExport` with
+`runID`, `since`, `minLevel`, `limit` (default and maximum 1000), and `order`; disabled
+diagnostics export an empty `enabled: false` result.
 
-## Install from a checkout
+### Doctor
 
-Orca is installed from a local checkout rather than a registry version. Clone the
-repository (or use an existing clone), then install dependencies in that checkout:
+`doctor` is a bounded, no-model health probe: `{ ok, checks }`, one row per check, each in
+its own guard with a 2 s timeout. There are seven checks: `storage`, `storage_scan`,
+`agents`, `tools`, `skill`, `vcs`, and `worktree`. Failures use closed token codes such as
+`agent_missing`, `tool_codemode_enabled`, `vcs_evidence_unavailable`, or `timeout`, never
+paths, prompts, or raw errors.
 
-```bash
-git clone https://github.com/wukrit/opencode-orca.git
-cd opencode-orca
-bun install
-```
+### RPC
 
-The desktop **Orca Run** panel needs the prebuilt GUI bundle; build it once after
-installing:
+The `orca` RPC exposes `state`, `missions`, `diagnosticsExport`, and `doctor`, plus `changed`
+and `missionChanged` events. `state` returns open/active runs plus only the newest 10 settled
+runs for a root; it is not the full history. `missions` returns the bounded mission timeline
+for one main session. `changed` carries `rootSessionID`, `runID`, and `revision`;
+`missionChanged` carries `mainSessionID` and `missionID`.
 
-```bash
-bun run build:gui
-```
+## Host smokes
 
-The package exports that bundle as `./gui-experimental`, and OpenCode Desktop loads it for
-the listed plugin, so there is no separate GUI install step. Add the plugin to the global
-`opencode.json(c)` using that checkout's absolute path (the desktop reads its plugins from
-that file, not `cli.json`):
+`scripts/host-smoke.ts` drives the installed `opencode` CLI over raw loopback HTTP. It
+creates a disposable git repo under `$ORCA_SMOKE_ROOT` (else `$TMPDIR/opencode`), isolates
+all four XDG roots inside the scratch directory, starts `opencode serve` on `127.0.0.1` with
+an ephemeral port, and stops it in a `finally`. The preflight rejects a scratch root equal
+to, inside, or symlinked into a real OpenCode directory. For provider-backed scenarios, the
+harness reads the active `opencode` integration rows for `opencode-go` read-only, imports
+them into the scratch database, and removes the temporary credential file in a `finally`.
+On success the provider-backed scratch database is deleted; on failure it is scrubbed and
+retained with a `failure.json`. `doctor` imports no credentials, so its scratch database is
+left in place.
 
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    {
-      "package": "/absolute/path/to/opencode-orca",
-      "options": {
-        // Diagnostics are off unless this is exactly true. Omitting them is the same as false.
-        "diagnostics": { "enabled": false }
-      }
-    }
-  ]
-}
-```
+Each scenario has a hard budget of harness prompts sent to the main session. Coordinator and
+worker provider calls are spent beyond that budget.
 
-A bare `"plugins": ["/absolute/path/to/opencode-orca"]` entry also works when you need no
-options. Then select **Orca** in the agent picker (or set `default_agent: "orca"`).
-
-For a local development plugin, enable diagnostics explicitly. `level` is the minimum
-retained level (`debug`, `info`, `warn`, or `error`; default `info`): use `info` for
-lifecycle outcomes or `debug` for the most detail. `console` mirrors each accepted event as
-one `[orca-diag]` JSON line:
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "/absolute/path/to/opencode-orca",
-      "options": {
-        "diagnostics": {
-          "enabled": true,
-          "level": "debug",
-          "console": true,
-          "maxEvents": 2000
-        }
-      }
-    }
-  ]
-}
-```
-
-`maxEvents` defaults to 1000 and clamps to the hard cap of 5000. The other implemented
-options are `maxOrders` (default 8), `defaultChecks`, `defaultAgent` (default
-`orca-general`), `reviewerAgent` (default `orca-reviewer`), `fanoutWaitMs` (default 0,
-clamped to 120000 for `orca_fanout` collect), and `missionIsolation` (default `shared`;
-set it to `worktree` to change the delegate default). A dispatch with more orders than
-`maxOrders` is rejected; that cap is never raised or bypassed. Write waves stay at three to
-four orders, while `orca_fanout` uses the same option plus a hard ceiling of 16 for read-only
-work. Orca never raises or bypasses the option itself.
-
-Orca registers a custom `defaultAgent`/`reviewerAgent` alias only when that id does not
-already exist. A custom `reviewerAgent` counts as read-only only when Orca created the
-alias; a canonical or pre-existing agent named there keeps its own contract, so empty-file
-orders fail closed unless the agent is a registered read-only one.
-
-### Update or install on another computer
-
-The `package` value is a filesystem path, not a git ref or version pin, so each computer
-needs its own checkout at the path you name. To update an existing checkout:
+| Scenario | Prompts | What it proves |
+| --- | --- | --- |
+| `doctor` | 0 | Isolated server boots; `doctor` reports 7/7; diagnostics export has setup events and redacts paths and the password. |
+| `mission` | 1 | Main delegates once; coordinator dispatches two independent builders; both complete and verify; exactly one verified final reaches main. |
+| `decision` | 2 | One decision reaches main once; prompt 2 answers it; a second builder runs; both runs verify; main gets exactly decision + final. |
+| `stalled-resume` | 2 | A no-op mission is nudged once and stalls; prompt 2 resumes it; one builder writes the exact line, verifies, and sends one final. |
+| `failed` | 1 | Coordinator interrupted mid-execution; main gets exactly one failed notice and no decision or final. |
+| `restart` | 2 | An open decision survives a server stop and start on the same scratch data without redelivery; prompt 2 answers it once for one final. |
+| `canonical` | 1 | As written: one read-only `orca-researcher` order with no files or acceptance; the scenario expects the configured default check to pass and a verified final. Its recorded pass predates the report-only `reviewed` rule; the assertions have not been updated or re-run against current code. |
+| `worktree` | 1 | A builder writes in a linked worktree; an external edit makes the verdict stale without changing revision; restart preserves the stale view. |
+| `worktree-mission` | 1 | Two missions in one main session each use worktree isolation, commit on their own branch, verify again, and send one verified final with a land command. Built but not yet run on a real host. |
 
 ```bash
-git -C /absolute/path/to/opencode-orca pull --ff-only
-(cd /absolute/path/to/opencode-orca && bun install)
+bun run smoke:host -- --scenario doctor
+bun run smoke:host -- --scenario mission
+bun run smoke:host -- --scenario decision
+bun run smoke:host -- --scenario stalled-resume
+bun run smoke:host -- --scenario failed
+bun run smoke:host -- --scenario restart
+bun run smoke:host -- --scenario canonical
+bun run smoke:host -- --scenario worktree
+bun run smoke:host -- --scenario worktree-mission
 ```
 
-A clone made before the 2026-12-02 one-time history rewrite shares no history with the
-current `master`, so `pull --ff-only` fails there. In that clone, fetch and move `master` to
-the rewritten head instead; this discards local commits on `master`, so check `git status`
-first:
+`--plugin-dir <dir>` (or `ORCA_SMOKE_PLUGIN_DIR`) loads a frozen plugin checkout instead of
+this source worktree. `decision` writes `decision-observation.json`; `stalled-resume`,
+`failed`, and `restart` write `mission-observation.json`. `--replay <file>` accepts either
+and re-runs the classification offline with no server, credentials, or provider call.
 
-```bash
-git -C /absolute/path/to/opencode-orca fetch origin
-git -C /absolute/path/to/opencode-orca reset --hard origin/master
-```
+### Recorded results
 
-Then continue with the pull commands above. A fresh clone needs none of this.
+Results recorded on 2026-12-03 on provider model `opencode-go/deepseek-v4.1-flash`:
 
-Then restart the OpenCode server or desktop that loaded the plugin. To hold a fixed
-revision instead of following the checkout, clone a second copy, check out the commit or
-tag you want there, and point `package` at that clone; updating means changing that path or
-checking out a newer revision and reloading. Do not point `package` at a git URL or a
-version number.
+- `doctor` passed 7/7 with zero pre-existing sessions.
+- `mission` and `decision` passed on the then-current tree.
+- `stalled-resume`, `failed`, `restart`, `canonical`, and `worktree` passed against a frozen
+  snapshot of commit `bc9fd15`; `restart` passed on its one retry after a harness fix.
 
-## Use
+`worktree-mission` is absent because it has never been run on a real host. These results were
+recorded by hand; no result artifacts are checked in, and no result record names a commit
+later than `bc9fd15`. Some assertions were tightened after those runs, so
+`restart`, `failed`, and `worktree` have unit coverage for the newest checks but were not
+re-run. The scenarios are opt-in and are not part of `bun run check`.
 
-Ask Orca for an answer, a plan, or work. Route by deliverable, deciding by decomposability
-and the need for independent review rather than file count:
-
-- An **answer** or **plan only** stays in the main session from the conversation and reads.
-- **Do it yourself** when the work is one coherent piece you can finish in this turn without
-  investigation: a concrete one-read test, with no multi-step discovery. "At most three
-  files" is only a size guard, never the routing criterion. Run the relevant check and tell
-  you what it ran.
-- **Delegate a mission** when the work decomposes into independent, checkable pieces, needs
-  investigation, is long-running, or needs independent review or verification, or would
-  bury the chat in tool noise. The main session calls `orca_delegate` with a self-contained
-  brief: objective, constraints, decisions already made, acceptance, and any authority you
-  granted — commit, push, delete, install, or external send. If none was granted, it says so
-  and does not infer it. One mission per independent objective; several missions may run in
-  parallel. Pass `isolation: "worktree"` when another mission is active in the same project
-  or the checkout is dirty; see [Worktree isolation](#worktree-isolation).
-
-Each dispatch call spawns one parallel wave and creates one run. Sequential or shared-context
-work goes to one general worker; split only pieces that share no context and have disjoint
-write scopes, at most three to four write orders per wave, and split a larger independent set
-into further calls within the `maxOrders` hard cap, never raised or bypassed. Independent
-read-only research or review may fan out wider. Workers run in the background and report to the
-coordinator. The coordinator resolves in-scope questions itself and resumes the same child
-rather than spawning a duplicate.
-
-The main session does not monitor or poll. It stays available for other questions and
-direct work. If a mission needs a human decision, the main session restates the question and
-numbered options in plain chat without the `[orca]` envelope or ids; when you answer it
-passes that chosen option's full text to `orca_answer` and the coordinator resumes. When the
-mission finishes, the main session reports the outcome and summary without ids.
-
-To ask about progress, use the main session; only then does it read `orca_status` through
-Code Mode with `search('orca_status')`, then `tools.orca.status({})` with no input. Do not
-invent a namespace, syntax, or filter. Start or steer workers from the coordinator only;
-Code Mode never does either for writing work, never runs arbitrary scripts, and its
-`orca_fanout` path is read-only.
-
-Mission and run ids are internal tokens.
-
-## Decisions and worker models
-
-Workers execute the brief. Routine implementation, test, and tool choices are theirs; they
-do not ask for permission or re-plan. A worker stops only for a material decision or
-ambiguity that would change scope, acceptance, user-visible behavior, data, or needs
-authority it does not have, and returns `status: needs-decision` with the question, options,
-and a recommendation. The coordinator decides in-scope questions and resumes the same child
-with `subagent({ agent, description, prompt, sessionID: childSessionID })`, using the `agent`
-and `childSessionID` from the dispatch output and the answer or fix as `prompt`, so no
-duplicate child is spawned.
-
-The coordinator escalates only a preference, a scope or priority tradeoff, credentials,
-budget, or authorization, with at most five options. The main session restates the question
-and numbered options in plain chat without the `[orca]` envelope or ids, and passes the
-chosen option's full text to `orca_answer`. If the coordinator goes idle with nothing running
-and nothing escalated, the plugin nudges it once, then marks the mission stalled. On a
-stalled notice the main session tells the human; if they want it continued it calls
-`orca_resume({ missionID, note })`. Delivery is at-least-once, so a crash may repeat a
-message; the coordinator still sends its final only once.
-
-To run the roster cheaper or at a lower-reasoning variant, set the model on the worker
-agents only:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "agents": {
-    // Only the workers you want cheap. The main and coordinator keep their own model.
-    "orca-builder": { "model": "provider/model#low" },
-    "orca-general": { "model": "provider/model#low" }
-  }
-}
-```
-
-`#low` is only an example: use a variant the model actually advertises. If the model has no
-variant, omit the suffix; do not append `#low` blindly. Do not set the top-level `model`, a
-provider default, or a hardcoded model in Orca options or per-order `model` fields unless
-the user asked for it. A worker without this override inherits the mission model. No model
-is hardcoded for the main agent or the coordinator.
-
-## Inspection and the Orca Run panel
-
-The desktop **Orca Run** panel opens from the session panel's **+** menu. It shows one
-mission as a vertical rail timeline: time flows downward across three rails for the main
-session, the coordinator, and the workers. Lane headers name each role and its stored
-model; the worker lane reads `mixed` or `<model>, some unknown` when orders disagree or lack
-a model, and a wholly unreported model reads `unknown`. Worker bars run from dispatch to
-return. Parallel workers sit side by side in up to three columns, and any further
-concurrent workers collapse into one `+N` column. Events form an ordered list whose rows
-carry lane text and a `wakes main session` cue for a decision, a stalled or failed notice,
-or the final report; only those events cross from the coordinator to the main rail. Waits on
-the coordinator rail read `waiting` or `waiting on workers` with their duration.
-
-Reviewed runs and a reviewed report-only order show a `Reviewed` state distinct from
-Verified and Unverified; a returned report not yet reviewed shows `Report`, and one whose
-review was recorded as unverified shows `Unverified`. Fan-out runs are labelled as
-read-only fan-out. A worktree mission's line
-shows its branch and a truncated worktree path, with the full path in the tooltip. While the
-mission has not finished, that line also shows commits ahead of the base and an
-uncommitted-work marker when a quick bounded git read succeeds; when it does not, both are
-omitted rather than guessed. The coordinator's own cost appears with its label (`estimated`
-or `estimated (list price)`), and the total says whether it includes the coordinator.
-
-The bars on the rails are mouse targets; the rows in the collapsible **N workers details**
-list are the keyboard and screen-reader controls. Both open that order's child session when
-one exists. The coordinator header, and the coordinator rail as a mouse target, open the
-coordinator session. A compact mission list above the timeline covers this chat's missions. Its default
-is pinned once shown, so a newly started mission does not steal the view until the pinned
-mission disappears or you select another; switching sessions clears the previous session's
-list and selection. A live `now` marker follows a running mission. Tokens show cached reads
-separately from fresh input, and cost is marked `estimated` when it was computed locally and
-`unknown` when nothing is known; unknown is never rendered as zero. One hint line below the
-timeline reports hidden older missions, runs, workers, decisions, or events and whether the
-view may be incomplete.
-
-Honest limitations:
-
-- coordinator waiting stretches are inferred from the gaps between recorded events, not
-  measured idle time;
-- the vertical scale is compressed: order is preserved and a longer gap takes more room,
-  but each gap is clamped, so it is not linear time; equal-timestamp events stack into
-  separate rows;
-- runs created before the coordinator refactor, or otherwise rooted at the main session,
-  are not shown;
-- the panel has been checked in a headless harness with stubbed host `ctx.ui` chrome, not
-  inside the real desktop host;
-- the GUI API is experimental (`./gui-experimental`) and may change between releases.
-
-To enable the panel, build the bundle with `bun run build:gui` and list the plugin in the
-global `opencode.json(c)`; the desktop app loads `./gui-experimental` for every listed
-plugin automatically. There is no separate GUI install step. **Settings > Extensions >
-Plugins** lists the plugin and can turn its GUI off. See the [GUI plugin
-docs](https://opencode.ai/docs/build/plugins/gui).
-
-### Mission timeline read model
-
-The panel reads `missions({ mainSessionID })`: read-only, bounded in time and row counts,
-and scoped to missions owned by that main session. `mainSessionID` is a caller-supplied
-selector over the local host RPC, like `state({ rootSessionID })`, not an authorization
-boundary; the method returns only less-sensitive projections. When the shared deadline or a
-cap cuts the read short, the result says so with `partial`, `missionsTruncated`,
-`runsTruncated`, or `decisionsTruncated`. Every open decision is kept, and remaining room
-goes to the newest closed ones. The deadline covers rate loading too: if rates do not arrive
-in time, cost stays unknown, never zero. It carries clipped display goals and decision
-questions, but no prompts, briefs, answers, option text, or check output. A `missionChanged`
-event (`{ mainSessionID, missionID }`) asks the panel to refetch; the older run-level
-`changed` event is treated as an extra trigger. Run `verdict`/`verifiedAt` and mission
-`resumedAt` are additive persisted fields, and resuming a verified order clears that run's
-verdict and verification time. A run verdict may also be `reviewed`, the terminal outcome
-for report-only orders; the panel shows it as `Reviewed`, not unverified. Readers tolerate
-records written before these fields existed, deriving a run verdict from per-order
-verification when no run verdict is stored. An order's
-`stale` flag is declared in the contract but this read never sets it; staleness is observable
-only on the full `state` view.
-
-Other inspection paths remain: OpenCode's native subagent view for a coordinator's worker
-children, `orca_status` from the main session or a coordinator, and the `orca.state` RPC for
-desktop tooling.
-
-## Diagnostics
-
-Diagnostics are opt-in. Unless `diagnostics.enabled` is exactly `true`, every diagnostics
-call is a no-op. `level` is the minimum retained level and `console` (default `false`) adds
-one console line per accepted event.
-
-Retention is bounded and in memory, per plugin context: a ring of 1000 events by default
-(`maxEvents`, hard cap 5000). When it is full, the oldest event is evicted and counted in
-`dropped`. Events are never persisted and never uploaded; export before restarting the
-server if you need to keep them.
-
-The envelope is closed and versioned (`v: 1`). Data is a small per-event allowlist of
-counts, enums, and booleans. Prompts, messages, code, command text or output, file contents,
-paths, URLs, environment values, and raw `Error` objects have no field to travel in. Session
-IDs are replaced with the first 12 hex characters of their SHA-256 hash
-(`rootSessionIDHash`, `childSessionIDHash`); run and order IDs must be internal tokens.
-
-`diagnosticsExport` accepts `runID`, `since` (inclusive epoch milliseconds), `minLevel` (or
-the `level` alias), `limit` (default and maximum 1000), and `order` (`"newest"` by default,
-or `"oldest"`). The result states `v`, `enabled`, `order`, `events`, `total` before the limit
-was applied, `truncated`, and `dropped`. Disabled diagnostics export an empty,
-`enabled: false` result. Returned envelopes are copies, so a caller cannot mutate the
-buffer.
-
-## Doctor and RPC
-
-The `orca` RPC exposes `state`, `missions`, `diagnosticsExport`, and `doctor`, plus
-`changed` and `missionChanged` events. `state` returns `{ runs }` views for a root session;
-`missions` returns the bounded timeline for one main session. `changed` carries
-`rootSessionID`, `runID`, and `revision`; `missionChanged` carries `mainSessionID` and
-`missionID`.
-
-`doctor` is a bounded, no-model health probe. It makes no provider or model call and
-returns `{ ok, checks }`, one row per check, each with a closed `name` and, on failure, a
-token `code`:
-
-- `storage` — set, get, remove roundtrip
-- `storage_scan` — durable scan used by startup reconciliation
-- `agents` — `orca`, `orca-coordinator`, and the four roster ids registered
-- `tools` — `orca_delegate`, `orca_resume`, `orca_escalate`, and `orca_answer` present
-  direct-only; `orca_dispatch` and `orca_verify` present direct-only; and the read-only
-  `orca_status` and `orca_fanout` present with Code Mode enabled (exactly those two)
-- `skill` — the `orca` skill registered and readable
-- `vcs` — a provider and readable tree-fingerprint evidence
-- `worktree` — a coherent location, and a linked worktree listed in the project inventory
-
-Each check has a 2 s timeout and its own guard, so one failure does not hide the rest. Codes
-such as `agent_missing`, `tool_codemode_enabled`, `tool_codemode_disabled`,
-`vcs_evidence_unavailable`, `worktree_not_listed`, and `timeout` name the failure without
-exposing paths, host values, prompts, or raw errors. A healthy report has `ok: true` with
-every check `ok`.
-
-## Develop
+## Development
 
 Run the local gate before committing:
 
@@ -655,252 +596,221 @@ Run the local gate before committing:
 bun run check
 ```
 
-`check` runs the typecheck, all tests, the GUI bundle build, and
-`scripts/check-gui-bundle.ts`, which asserts the result is one non-empty CommonJS file with
-the panel CSS inlined and no server modules leaked into it. `test/gui-contract.test.ts`
-keeps the GUI contract types and enums in lockstep with the RPC schema. The individual
-steps remain available:
+`check` is typecheck (`tsc --noEmit`), `bun test`, the GUI bundle build, and
+`check:gui-bundle`, which asserts one non-empty CommonJS file with the panel CSS inlined and
+no server modules leaked. The CI workflow at `.github/workflows/ci.yml` runs the same command
+on Bun 1.4.4.
 
-```bash
-bun run typecheck
-bun test
-bun run build:gui
-bun run check:gui-bundle
-```
-
-### Host smoke
-
-`scripts/host-smoke.ts` drives the installed `opencode` CLI over raw loopback HTTP. It
-creates a disposable git repo under `$ORCA_SMOKE_ROOT`, else `$TMPDIR/opencode` (use a roomy
-`TMPDIR` such as `/var/tmp` when `/tmp` is small), writes a project `opencode.json` that
-points at this source worktree and enables diagnostics (`info`, a 2000-event bounded buffer,
-console off), starts `opencode serve` with all four XDG roots inside the scratch directory
-on `127.0.0.1` and an ephemeral port, and stops the server in a `finally`.
-
-Data isolation is enforced before anything is created or spawned:
-
-- `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` all resolve
-  inside the scratch directory; inherited real values and `OPENCODE_DB` overrides are
-  stripped from the child environment.
-- A hard preflight rejects a scratch root that is equal to, inside, or symlinked into a real
-  OpenCode directory. It runs before `mkdir`/`mkdtemp` and again before every child.
-- Each run starts from a fresh scratch database. Before any prompt, an unscoped
-  `/api/session` listing must return zero sessions, so no pre-existing database or session
-  can leak in.
-- For provider-backed scenarios only, the harness reads the active rows for the `opencode`
-  integration behind `opencode-go` from the real database strictly read-only, writes only
-  those rows to a `0600` temporary file, and imports it with
-  `opencode auth import <file> --standalone` into the scratch database. The file is removed
-  in a `finally`; no other credential is copied, and its values are held only to scrub the
-  retained server log.
-- On success the scratch database is deleted. On failure or signal it is scrubbed (every
-  credential row deleted with `secure_delete`, checkpointed, vacuumed, and byte-checked) and
-  retained; `failure.json` records its path. The retained `server.log` is redacted and the
-  announced password is never printed.
-
-```bash
-bun run smoke:host -- --scenario doctor
-bun run smoke:host -- --scenario mission
-bun run smoke:host -- --scenario decision
-bun run smoke:host -- --scenario worktree
-bun run smoke:host -- --scenario worktree-mission
-bun run smoke:host -- --scenario canonical --plugin-dir /path/to/frozen-plugin
-```
-
-`--plugin-dir <dir>` (or `ORCA_SMOKE_PLUGIN_DIR`) loads the plugin from a frozen directory
-instead of this source worktree. The path is resolved and must already be a directory; an
-empty, missing, or non-directory path is rejected before any scratch or provider work. The
-default remains the checkout that owns the script.
-
-Every scenario has a hard budget of harness prompts sent to the main session; the
-coordinator and workers spend their own provider calls beyond it, and the budget guard
-throws before an extra prompt is sent.
-
-| Scenario | Budget | What it proves |
-| --- | --- | --- |
-| `doctor` | 0 | The isolated server boots; `doctor` reports healthy 7/7; the diagnostics export has setup events and redacts paths and the password. |
-| `mission` | 1 | Main delegates once; the coordinator dispatches two independent orca-builder orders, both completions reach it, both files verify, and exactly one verified final reaches main with no worker, coordinator-idle, or dropped-diagnostic leakage. |
-| `decision` | 2 | Prompt 1 dispatches one builder (`decision-a.txt`), escalates one decision, and proves it reaches main once while main stays isolated and the coordinator is not nudged or stalled. Prompt 2 answers `beta`; a second builder (`decision-b.txt`) runs, both runs verify, and main gets exactly two unsolicited deliveries (decision + final). |
-| `stalled-resume` | 2 | Prompt 1 delegates a no-op mission that is nudged once and stalls, sending one stalled notice. Prompt 2 resumes with `RESUME-NOTE`; one builder writes the exact `stalled-resume.txt` line, verifies, and sends one final. |
-| `failed` | 1 | The harness interrupts the coordinator mid-execution with a non-shutdown reason; main gets exactly one failed notice and no decision or final. |
-| `restart` | 2 | A decision stays open while the isolated server stops and starts on the same scratch data; it is not redelivered, the coordinator is not nudged or stalled, and prompt 2 answers it once for one final. |
-| `canonical` | 1 | One read-only orca-researcher order verifies with the non-mutating default check (`git status --porcelain`) and no unattributed changes; main receives only the final. |
-| `worktree` | 1 | A builder writes `smoke.txt` in a linked worktree; an external edit makes the stored verdict stale with its revision unchanged; a restart preserves doctor, storage, and the stale view with zero replayed deliveries or run events. |
-| `worktree-mission` | 1 | One main prompt in one main session delegates two missions with worktree isolation; each coordinator verifies its file, commits it on its own `orca/<id>` branch, verifies again, then sends one verified final. Asserts the base checkout is untouched (HEAD, branch, status, index), worktrees are outside the base, each file exists only on its own branch, and each final carries the land command. Built but not yet run on a real host. |
-
-The first order in `decision` declares `["decision-a.txt","decision-b.txt"]` while its
-worker writes only `decision-a.txt`. This is a workaround for sequential runs in one
-worktree: verification is whole-tree, so `attribute()` (`src/orca/verify.ts`) would report
-the later file as unattributed in the earlier run, or `toView` (`src/orca/types.ts`) would
-mark the earlier verdict stale after the later write. The verified-final check
-(`src/orca/mission.ts`) requires every run's stored fingerprint to match the current tree,
-so the earlier run's scope must cover later files. The mission `needs-decision` state is not
-exposed by the `orca.state` RPC or the diagnostics export, so the scenario asserts its
-observable consequences instead: one decision delivery, no answer before prompt 2, and no
-nudge or stall while it is open.
-
-Each decision-shaped run (`decision`, `stalled-resume`, `failed`, `restart`) writes
-`decision-observation.json` with the raw merged-channel deliveries. A failed or finished run
-can be re-classified without spending again:
-
-```bash
-bun run smoke:host -- --replay /path/to/scratch/decision-observation.json
-```
-
-`--replay` reads only that file: no server, credentials, or provider call. It re-runs the
-same classification and stage assertions offline.
-
-Results recorded on 2026-12-03, all on provider model
-`opencode-go/deepseek-v4.1-flash`:
-
-- `doctor` **passed** 7/7 checks with zero pre-existing sessions.
-- `mission` and `decision` **passed** on the then-current tree.
-- `stalled-resume`, `failed`, `restart`, `canonical`, and `worktree` **passed** against a
-  frozen snapshot of commit `bc9fd15`; `restart` passed on its one retry after a harness
-  fix.
-
-The isolated `decision` run used exactly its two-harness-prompt budget in one provider run
-with no retry and printed:
+Layout:
 
 ```
-decision: verified (2 runs, 2 builder orders, 2 files)
-coordinator worker completions: 2/2, answers=1, nudges=0
-main unsolicited deliveries: 2 (decision=1, final=1 verified, worker=0, coordinator-idle=0, stalled=0, failed=0, other=0)
-diagnostics: dropped=0, dispatch.ok=2, verify.ok=2
+src/index.ts                  server plugin: registration, RPC, tracking
+src/rpc.ts                    state / missions / diagnosticsExport / doctor + events
+src/gui.tsx                   desktop GUI entry: Orca Run panel + menu item
+src/gui/contract.ts           GUI-side mission timeline contract
+src/gui/controller.ts         fetch, follow, coalesce, stale-drop
+src/gui/timeline-model.ts     scale, rails, worker bars, waits, mission selection
+src/gui/format.ts             token, duration, model, and cost formatting
+src/gui/panel.tsx             three-rail timeline rendering and mission list
+src/gui/panel.css             panel styles, inlined into the GUI bundle
+src/orca/agents.ts            main agent, hidden coordinator, roster, skill registration
+src/orca/authority.ts         which role may call which Orca tool
+src/orca/context.ts           host context and registration contracts
+src/orca/mission.ts           re-export facade only; implementation in mission/*.ts
+src/orca/mission/             delivery, lifecycle, store-mutations, store, tools, types, util, worktree
+src/orca/ledger.ts            durable StorageLedger and status/panel bounds
+src/orca/dispatch.ts          orca_dispatch, validation, baseline, child spawn
+src/orca/scope.ts             files scope parsing and matching
+src/orca/verify.ts            baselines, checks, attribution, fingerprints
+src/orca/report-only.ts       report-only detection and reviewed standing
+src/orca/fanout.ts            read-only orca_fanout Code Mode tool
+src/orca/status.ts            read-only orca_status Code Mode tool
+src/orca/pricing.ts           local cost estimates from the host catalog
+src/orca/usage.ts             host session usage normalization
+src/orca/final-usage.ts       worker and coordinator usage line
+src/orca/diagnostics.ts       opt-in bounded redacted events + export
+src/orca/doctor.ts            no-model health checks
+src/orca/timeline.ts          bounded missions read model and projections
+src/orca/track.ts             subagent report correlation
+src/orca/summary.ts           bounded per-root instructions.entry context
+skill/SKILL.md                the doctrine
+scripts/host-smoke.ts         real-host scenario harness: isolation, budgets, replay
+scripts/check-gui-bundle.ts   one-file/CSS/server-leak assertion
 ```
 
-`decision-b.txt` contained exactly `choice=beta`. The run added no `Failed to drain Session`
-line to the real log.
+## References and rationale
 
-Known limits:
+Orca is a design choice, not a measured result. The sources below support parts of the
+design; none measures this exact three-layer system.
 
-- `restart`, `failed`, and `worktree` were not re-run after the last assertion tightening;
-  those newest checks are unit-tested only.
-- `worktree-mission` is built but has **not** been run on a real host; it is absent from the
-  recorded results above.
-- `failed` skips the dispatch-rejected assertion because exercising it needs a second
-  provider prompt.
-- No scenario has been run against `64c463b` or later.
-- `mergeDeliveryChannels` drops a pending observation when a message already carries the
-  same payload, so a still-queued redelivery with identical text could be hidden. This is
-  flagged for audit.
+### Why three layers
 
-These scenarios are opt-in and are not part of `bun run check`. Run them on the target host
-and read the printed verdict; each prints its scenario verdict and delivery counts.
+**Choice:** keep worker completions out of the human's chat; the main session is a thin
+layer, and a human-owned question is asked once instead of being buried in progress noise.
 
-## Release readiness
+**Why and sources:** Ryan Vogel's personal workflow posts describe the same shape: "the main
+session ... only gets notified when a response is needed so it stays extremely clean and not
+noisy" ([post](https://x.com/ryanvogel/status/2128290510133444669)), and "the main session is
+a thin layer over the orchestrator, the orchestrator gets all the noise ... the main session
+gets passed up stuff that only I (the human) needs to see"
+([post](https://x.com/ryanvogel/status/2128307153882476663)). A third
+[video post](https://x.com/ryanvogel/status/2128309830775374302) is linked for context; its
+spoken reasoning was not transcribed, so no claim is attributed to it.
 
-This records the readiness of the current checkout on the development host. It is not a
-GitHub CI run and not a complete release sign-off.
+**Evidence kind:** personal workflow posts, with no measurement. The mechanism also matches
+product documentation: LangChain's subagents pattern says subagents work in clean contexts
+and return results to the main agent, not the user, and OpenAI's handoffs docs note that a
+handoff passes the whole conversation history unless filtered — the contrast case that
+motivates subagent-as-tool isolation.
 
-### Verified on this checkout
+### Why a verifying hub
 
-- [x] `bun run check` passes: typecheck, the full test suite, the GUI bundle build, and the
-      single-file/CSS/server-leak bundle assertion.
-- [x] Deterministic lifecycle, restart reconciliation, plugin setup, RPC, GUI controller,
-      and timeline tests pass.
-- [x] Guardrails prove `orca_dispatch` and `orca_verify` are registered `codemode: false`
-      and coordinator-bound, the main agent cannot launch subagents, and the roster stays
-      read-only restricted.
-- [x] `orca_status` and `orca_fanout` are the only read-only Code Mode tools. Status never
-      starts or steers a worker; fanout starts only trusted read-only workers and has no
-      write or verification path.
-- [x] Policy tests cover direct coherent work, delegated independent or review-worthy work,
-      and plan-only requests that use neither.
-- [x] `doctor` reports healthy on an isolated no-provider host, including storage, agents,
-      tools, skill, VCS, and worktree checks.
-- [x] Diagnostics stay disabled unless `diagnostics.enabled` is exactly `true`; export is
-      bounded, filtered, and redacted by construction.
-- [x] The run context remains bounded per root and historical after compaction.
+**Choice:** a coordinator owns dispatch, verification, and fixes; workers report to it.
 
-### Provider-backed host smoke (recorded 2026-12-03)
+**Why and sources:** Google's controlled study reports that architectures without
+centralized verification propagate errors more than centralized ones: independent systems
+amplified trace-level errors 17.2× versus 4.4× for centralized coordination, while
+task-level amplification was only about 1.1–1.3× ("Towards a science of scaling agent
+systems", [paper](https://arxiv.org/abs/2512.08296v3),
+[blog](https://research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/)).
+The paper spans 260 configurations, six benchmarks, five architectures, and three model
+families. Anthropic's engineering write-up also describes a lead agent that synthesizes
+subagent findings, with subagents storing work externally and passing lightweight references
+back ([post](https://www.anthropic.com/engineering/multi-agent-research-system)). That post
+also reports agents using about 4× the tokens of chat and multi-agent systems about 15×, and
+token usage explaining 80% of the variance on BrowseComp.
 
-- [x] `bun run smoke:host -- --scenario mission`: main delegated, the coordinator dispatched
-      two independent orders, both workers reported, verification ran, and exactly one final
-      reached the main session.
-- [x] `bun run smoke:host -- --scenario decision`: the decision round-trip passed within its
-      two-prompt budget.
-- [x] `stalled-resume`, `failed`, `restart`, `canonical`, and `worktree` passed against the
-      frozen `bc9fd15` snapshot. See [Host smoke](#host-smoke) for the recorded results and
-      known limits.
-- [ ] `worktree-mission` is built but has not yet been run on a real host.
+**Evidence kind:** controlled benchmark study plus a vendor engineering write-up of an
+internal research system. The Anthropic post is not a coding study: it reports that most
+coding tasks have fewer truly parallelizable pieces than research, and that domains needing
+shared context or many dependencies are a poor fit.
 
-### Deferred: manual desktop sign-off (blocked on desktop access)
+### Why split by independence with a small wave size
 
-The timeline model, formatting, and controller are unit-tested, and the panel was checked in
-a headless harness with stubbed host `ctx.ui` chrome. Opening it in the real desktop host
-remains unverified:
+**Choice:** split only pieces with no shared context and disjoint write scopes; sequential
+or shared-context work goes to one general worker; a wave is small (doctrine: at most four
+write orders; `maxOrders` is the enforced cap).
 
-- [ ] `bun run build:gui`, reload the desktop plugin, and open **Orca Run** from the session
-      panel.
-- [ ] Delegate a mission: delegated and dispatched labels run downward, and each lane header
-      shows its role and stored model, `unknown`, or the worker lane's `mixed` / `some
-      unknown`.
-- [ ] Dispatch a parallel wave: workers sit side by side, and a fourth concurrent worker
-      collapses into the `+N` column while the worker list still shows every order.
-- [ ] Click a worker bar and activate its details row to open the child session; use the
-      coordinator header and rail for the coordinator session.
-- [ ] Ask and answer a decision: the decision crosses to the main rail, then answered and
-      resumed labels appear.
-- [ ] Finish and stall missions: the final and stalled notices cross to the main rail, and
-      the `now` marker follows a running mission.
-- [ ] Confirm cached token reads are separate from fresh input, and cost is marked
-      `estimated` or `unknown` honestly.
-- [ ] Switch sessions and confirm the previous session's data clears; restart or reconnect
-      the server and confirm the panel follows it and refetches.
-- [ ] Confirm a legacy run rooted at the main session does not appear in a mission timeline.
+**Why and sources:** the Google study finds performance ranges from +80.8% on decomposable
+financial reasoning to −70.0% on sequential planning, and all multi-agent variants were
+−39% to −70% on PlanCraft under a fixed budget; it also reports that "per-agent reasoning
+capacity becomes prohibitively thin beyond 3–4 agents". MASS uses one backbone per
+configuration across QA, reasoning, and coding benchmarks; it finds that prompts are a
+critical design lever alongside topology, and that influential topologies are only a small
+fraction of the search space ([paper](https://arxiv.org/abs/2502.02533)). This doctrine is
+Orca's own adaptation, recorded in closed
+[issue #9](https://github.com/wukrit/opencode-orca/issues/9).
 
-### Deferred: manual mobile sign-off (human phone check)
+**Evidence kind:** controlled benchmark study and an ICLR 2026 paper; neither tests a
+four-order wave, and Orca's wave size is a design choice, not a measured optimum.
 
-1. Delegate a mission from desktop or TUI, then open the same session on the phone.
-2. Confirm one decision arrives as plain chat with numbered options and a recommendation,
-   and that answering it resumes the mission.
-3. Confirm the final report is readable: outcome first, then decisions, then evidence, and
-   the last 500 characters still carry the bottom line.
-4. Confirm the main session did not receive worker progress messages.
+### Why cheaper workers with a reviewer
 
-Pass evidence: screenshots of the decision and final report, plus one note on the phone
-model and app version.
+**Choice:** use a smaller/cheaper model for mechanical worker pieces and keep an independent
+reviewer, rather than assuming cheap workers are free.
 
-## Follow-ups
+**Why and sources:** Foreman, the design precedent, routes mechanical pieces to a cheaper
+model and lower effort and treats "done" as a claim, not proof
+([repository](https://github.com/ilkemerol/foreman)). The Google paper cautions the other
+way: its main sweep used the same model in every role, and a 13-configuration heterogeneous
+side experiment on BrowseComp-Plus found centralized mixed-model teams 12.6 percentage
+points below strong homogeneous teams. Anthropic's Research system used Opus 4 as lead and
+Sonnet 4 as subagents and reports +90.2% over single-agent Opus 4 on an internal research
+eval, but the post does not report a cost-matched comparison, and the eval is research, not
+coding.
 
-- [ ] Re-run all nine host-smoke scenarios against the current checkout (`64c463b` or
-      later), including the new `worktree-mission` scenario and the tightened `restart`,
-      `failed`, and `worktree` assertions.
-- [ ] Audit `mergeDeliveryChannels` for a still-queued redelivery hidden by identical text.
-- [ ] Run the manual mobile check above when a phone is available.
-- [ ] Run the manual desktop GUI sign-off above when desktop access is available.
+**Evidence kind:** open-source design precedent with no measurement; controlled benchmark
+evidence against assuming heterogeneous teams are free; one vendor internal eval. These
+point in different directions, which is why Orca exposes model choice instead of hardcoding
+a cheap-worker policy ([issue #12](https://github.com/wukrit/opencode-orca/issues/12),
+[issue #13](https://github.com/wukrit/opencode-orca/issues/13)).
 
-## Layout
+### Why worktree isolation exists
 
-```
-src/index.ts             server plugin: registration, RPC, tracking
-src/rpc.ts               state / missions / diagnosticsExport / doctor + event schemas
-src/gui.tsx              desktop GUI entry: Orca Run panel + menu item
-src/gui/contract.ts      GUI-side mission timeline contract
-src/gui/controller.ts    run data controller: fetch, follow, coalesce, stale-drop
-src/gui/timeline-model.ts  time scale, rails, worker bars, waits, mission selection
-src/gui/format.ts        token, duration, model and cost formatting
-src/gui/panel.tsx        three-rail timeline rendering and mission list
-src/gui/panel.css        panel styles, inlined into the GUI bundle
-src/orca/timeline.ts     bounded missions read model and projections
-src/orca/types.ts        shared contracts and plugin options
-src/orca/agents.ts       main agent, hidden coordinator, roster agents, skill registration
-src/orca/authority.ts    which role may call which Orca tool
-src/orca/mission.ts      missions: delegate, escalate, answer, coordinator session
-src/orca/mission/worktree.ts  linked worktree creation and location for isolated missions
-src/orca/ledger.ts       durable StorageLedger
-src/orca/dispatch.ts     orca_dispatch + baseline/validation
-src/orca/scope.ts        files scope parsing and matching shared by dispatch and verify
-src/orca/verify.ts       orca_verify: baselines, checks, attribution, fingerprints
-src/orca/report-only.ts  report-only order detection and the reviewed outcome
-src/orca/diagnostics.ts  opt-in bounded redacted events + export
-src/orca/doctor.ts       no-model health checks
-src/orca/status.ts       read-only orca_status Code Mode tool
-src/orca/fanout.ts       read-only orca_fanout Code Mode tool
-src/orca/track.ts        subagent report correlation
-src/orca/summary.ts      bounded per-root instructions.entry context
-skill/SKILL.md           the doctrine
-scripts/host-smoke.ts    real-host scenario smoke harness: isolation, budgets, replay
-scripts/check-gui-bundle.ts  one-file/CSS/server-leak assertion for the built GUI
-```
+**Choice:** an opt-in linked worktree per mission, with the base checkout untouched.
+
+**Why and sources:** Anthropic's observational multiagent study reports collisions when
+agents share a repository: "18 out of 30 agents" created the same branch name, and the
+fraction of merged pull requests varied with swarm size as agents shared a repository
+([post](https://www.anthropic.com/research/multiagent-systems)). Foreman likewise runs
+pieces that touch the same file in their own git worktree. Orca's worktree support gives a
+parallel writer its own checkout and a branch to land explicitly.
+
+**Evidence kind:** observational experiments and an open-source design precedent. No source
+measures Orca's worktree flow, and Orca never lands or deletes the branch.
+
+### Evidence limits
+
+Most of the evidence comes from short benchmark tasks with one model in every role, not long
+repository work with a strong planner and cheaper workers. The one repository-coding
+benchmark (SWE-bench Verified, a 20-instance subset) showed no multi-agent gain: every
+variant was slightly below the single agent (−2.1% to −14.9%), and the overall mean across
+the paper's six benchmarks was −0.3% (95% CI −58.7% to +77.2%). No source measures this
+three-layer
+design, a four-order wave size, or git worktrees. The blog reports an earlier
+180-configuration snapshot (+80.9% on the finance task); its numbers are not mixed with the
+paper's 260-configuration results.
+
+Our own observations are anecdotal from one day of use and unmeasured: the coordinator's
+estimated list-price cost exceeded its workers' combined cost, and reviews found real
+defects. Treat them as prompts for measurement, not results. Related open experiments:
+[#11](https://github.com/wukrit/opencode-orca/issues/11) executed check output for reviewers,
+[#12](https://github.com/wukrit/opencode-orca/issues/12) a cheaper coordinator with stronger
+workers, [#13](https://github.com/wukrit/opencode-orca/issues/13) a reviewer on a different
+model family, and [#14](https://github.com/wukrit/opencode-orca/issues/14) an effort budget
+and stop condition per order.
+
+## Known limitations and open issues
+
+- [#1](https://github.com/wukrit/opencode-orca/issues/1) Activation should not be performed
+  by the coordinator it reloads.
+- [#2](https://github.com/wukrit/opencode-orca/issues/2) A project-level standing brief.
+- [#3](https://github.com/wukrit/opencode-orca/issues/3) Granted authority as a mission field.
+- [#4](https://github.com/wukrit/opencode-orca/issues/4) What a coordinator may do about a
+  stuck worker process.
+- [#5](https://github.com/wukrit/opencode-orca/issues/5) Workers leave scratch files they
+  cannot delete.
+- [#6](https://github.com/wukrit/opencode-orca/issues/6) Tell the human when a mission runs
+  unusually long.
+- [#7](https://github.com/wukrit/opencode-orca/issues/7) Show the coordinator in the native
+  subagent view.
+- [#8](https://github.com/wukrit/opencode-orca/issues/8) Configure worker and coordinator
+  models through plugin options.
+- [#10](https://github.com/wukrit/opencode-orca/issues/10) Make worktree isolation the
+  default.
+- [#11](https://github.com/wukrit/opencode-orca/issues/11) Give reviewers executed check
+  output.
+- [#12](https://github.com/wukrit/opencode-orca/issues/12) Experiment: cheaper coordinator
+  with stronger workers.
+- [#13](https://github.com/wukrit/opencode-orca/issues/13) Experiment: reviewer on a
+  different model family.
+- [#14](https://github.com/wukrit/opencode-orca/issues/14) Effort budget and stop condition
+  per order.
+
+[#9](https://github.com/wukrit/opencode-orca/issues/9), the split-by-independence doctrine,
+is closed and cited in [References and rationale](#references-and-rationale).
+
+Other limits:
+
+- `mobilePrefixEntry` and `command` are declared in `src/orca/types.ts` but unimplemented.
+- Shell for the main session and coordinator is allowed by permission. "Read-only" is a
+  doctrine rule, not a sandbox.
+- Manual desktop and mobile sign-off is not recorded. The panel's one headless exercise was
+  recorded by hand; no harness or result artifact is checked in, and the checked-in GUI
+  tests do not cover rendering.
+- The `canonical` host-smoke scenario still expects a files-empty researcher order to pass
+  the default check and reach a verified final; it needs updating for the report-only
+  `reviewed` rule and has not been re-run.
+- Ignored-file mutations are outside VCS fingerprint coverage.
+- Diagnostics are in-memory per plugin context; export before a server restart.
+- Final reports are point-in-time snapshots; the RPC shows when a verdict has gone stale.
+- `package.json` declares MIT, but the repository has no `LICENSE` file yet.
+
+## Acknowledgments
+
+The orchestration doctrine was originally inspired by
+[Foreman for Claude Code](https://github.com/ilkemerol/foreman), an MIT-licensed plugin
+(repository history supports this: an earlier README carried the credit and the project was
+named Foreman before the rename to Orca). The three-layer inbox design also draws on Ryan
+Vogel's posts about keeping the main session thin and passing up only what the human needs
+to see.

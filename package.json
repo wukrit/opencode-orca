@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "license": "MIT",
-  "description": "Three-layer orchestration for OpenCode: the main session routes and does small work, coordinators dispatch and verify, workers execute.",
+  "description": "Three-layer orchestration for OpenCode: the main session talks to the human and routes work (answering, planning or doing one coherent piece itself), mission coordinators dispatch and verify, workers execute.",
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
